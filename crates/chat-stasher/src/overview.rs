@@ -1085,11 +1085,12 @@ pub fn overview_json_with_freshness(
         today,
         day_of,
     );
-    let stale = freshness
-        .iter()
-        .any(|machine| machine["health"] == "stale");
+    let stale = freshness.iter().any(|machine| machine["health"] == "stale");
     if let Some(object) = value.as_object_mut() {
-        object.insert("healthy".into(), serde_json::Value::Bool(exit_code == 0 && !stale));
+        object.insert(
+            "healthy".into(),
+            serde_json::Value::Bool(exit_code == 0 && !stale),
+        );
     }
     if let Some(machines) = value
         .get_mut("machines")
