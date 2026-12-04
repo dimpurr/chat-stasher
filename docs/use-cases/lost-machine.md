@@ -74,7 +74,7 @@ chat-stasher overview --destination offsite --json --summary
     },
     {
       "display": "desk-mini (unnamed)",
-      "health": "healthy",
+      "health": "stale",
       "machine": "desk-mini",
       "newest_snapshot_unix": 1790738957,
       "silence_after_days": 7
@@ -83,6 +83,8 @@ chat-stasher overview --destination offsite --json --summary
 ```
 
 `machine` is what you pass to `--machine`. `display` is what a human reads, and `attic-laptop (01234567)` means the partition is a generated id and somebody wrote a name for it. Where `unnamed` appears, nobody has, and the id is all there is.
+
+A machine whose latest snapshot is at least seven local days old is marked `stale`; a quiet machine inside that week remains healthy. `overview --json --summary` still exits `0` when it read the archive successfully, while the top-level `healthy` field is false if any machine is stale.
 
 A name is written down by a machine that is still here, because a name reaches the destination the same way everything else does: through a stage and a `push`. On the surviving machine:
 
