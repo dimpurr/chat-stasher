@@ -9504,7 +9504,7 @@ fn cmd_run_once(
     keep_ssh_masters: bool,
 ) -> ExitCode {
     let started = std::time::Instant::now();
-    let (code, mut state) = run_once_pass_catching_panic(|| {
+    let (code, state) = run_once_pass_catching_panic(|| {
         run_once_pass(
             stage,
             machine,
