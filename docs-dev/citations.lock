@@ -817,46 +817,44 @@ crates/chat-stasher/src/main.rs:3051-3057  8fa007df76e5  lines=7
   <- docs-dev/install.md:484  :: // Before the manifests, because this is the half the host …
 crates/chat-stasher/src/main.rs:3435-3448  016136448a8d  lines=14
   <- docs-dev/privacy.md:516  :: /// The row's `session_provenance` stamp, written identical…
-crates/chat-stasher/src/main.rs:7884-7899  71bc360695ef  lines=16
-  <- docs-dev/install.md:662  :: println!("  - {rejection}");
-crates/chat-stasher/src/main.rs:7889-7914  12c435612440  lines=26
-  <- docs-dev/install.md:666  :: touched, and no observation of these conversations exists."
-crates/chat-stasher/src/main.rs:7889-7897  56d34c8a57e0  lines=9
-  <- docs-dev/install.md:701  :: touched, and no observation of these conversations exists."
-crates/chat-stasher/src/main.rs:7898-7910  96c3f3280cb5  lines=13
-  <- docs-dev/install.md:698  :: "newly archived"
-crates/chat-stasher/src/main.rs:8012-8020  bc0056c35062  lines=9
-  <- docs-dev/threat-model.md:891  :: );
-crates/chat-stasher/src/main.rs:10504-10534  94cb6adecda9  lines=31
-  <- docs-dev/install.md:978  :: /// measured in the same validation round that motivated th…
-crates/chat-stasher/src/main.rs:10729-10734  2dd34b8b3d60  lines=6
-  <- docs-dev/privacy.md:1294  :: }
-crates/chat-stasher/src/main.rs:10864-10869  8351485b6ab8  lines=6
-  <- docs-dev/privacy.md:925  :: }
-crates/chat-stasher/src/main.rs:11347-11350  a5381e9346b3  lines=4
-  <- docs-dev/install.md:611  :: /// ADR-013 product rule: **there is no default destination…
-crates/chat-stasher/src/main.rs:11572-11588  ee660dea7b3d  lines=17
-  <- SECURITY.md:70, docs-dev/threat-model.md:880  :: anyhow::bail!(
-crates/chat-stasher/src/main.rs:11723-11728  d108507263f8  lines=6
-  <- SECURITY.md:70, docs-dev/threat-model.md:878  :: None => chat_stasher::collect::inspect_stage_for_push(&conf…
-crates/chat-stasher/src/main.rs:12735-12767  9e65dc725452  lines=33
-  <- docs-dev/threat-model.md:942  :: return ExitCode::FAILURE;
-crates/chat-stasher/src/main.rs:17864-17915  98438d46f3c0  lines=52
-  <- docs-dev/install.md:306  :: let stage = dir.path().join("stage");
-crates/chat-stasher/src/main.rs:17864-17875  1f0751399d2e  lines=12
-  <- docs-dev/install.md:1088  :: let stage = dir.path().join("stage");
-crates/chat-stasher/src/main.rs:18389-18390  27d99013b3a0  lines=2
-  <- docs-dev/install.md:629  :: // its declaration can count. The unknown wording is
-crates/chat-stasher/src/main.rs:18761-18775  eca60d5575c5  lines=15
-  <- docs-dev/install.md:630  :: let credentials = setup_remote_credentials(&remote);
-crates/chat-stasher/src/main.rs:22471  ab76a50b667e  lines=1
-  <- docs-dev/install.md:1033  :: // never by reading the prose back.
-crates/chat-stasher/src/main.rs:22562-22569  361be23c5c03  lines=8
-  <- docs-dev/install.md:1077  :: // the script. `docs-dev/install.md` promises exactly this …
-crates/chat-stasher/src/main.rs:23129-23133  740a00714557  lines=5
-  <- docs-dev/install.md:1064  :: "scanner": scanner_value,
-crates/chat-stasher/src/main.rs:23138-23139  86a0ad5c71b2  lines=2
-  <- docs-dev/install.md:1028  :: json_string(&value)
+crates/chat-stasher/src/main.rs:7884-7899  0a80b41b55c1  lines=16
+  <- docs-dev/install.md:662  :: }
+crates/chat-stasher/src/main.rs:7889-7914  03557907ba0a  lines=26
+  <- docs-dev/install.md:666  :: );
+crates/chat-stasher/src/main.rs:7889-7897  9e92b6f57349  lines=9
+  <- docs-dev/install.md:701  :: );
+crates/chat-stasher/src/main.rs:7898-7910  7cbcafcfc0c6  lines=13
+  <- docs-dev/install.md:698  :: } else {
+crates/chat-stasher/src/main.rs:8012-8020  05544b1278b3  lines=9
+  <- docs-dev/threat-model.md:891  :: println!("[import] sessions seen   : {}", report.sessions_s…
+crates/chat-stasher/src/main.rs:10504-10534  b8a1117e98be  lines=31
+  <- docs-dev/install.md:978  :: /// install` there wrote **systemd** user unit files into t…
+crates/chat-stasher/src/main.rs:10729-10734  66ed0b3b23d3  lines=6
+  <- docs-dev/privacy.md:1294  :: Err(error) => {
+crates/chat-stasher/src/main.rs:10864-10869  23c7a77995b2  lines=6
+  <- docs-dev/privacy.md:925  :: println!("[schedule] install is NOT automatic.");
+crates/chat-stasher/src/main.rs:11347-11350  41f24a797126  lines=4
+  <- docs-dev/install.md:611  :: /// declares any named destination, a command that reaches …
+crates/chat-stasher/src/main.rs:11572-11588  60811f7fe657  lines=17
+  <- SECURITY.md:70, docs-dev/threat-model.md:880  :: "cannot parse masterkey file {}: {error:#}; do not delete t…
+crates/chat-stasher/src/main.rs:11723-11728  9d50497274f2  lines=6
+  <- SECURITY.md:70, docs-dev/threat-model.md:878  :: };
+crates/chat-stasher/src/main.rs:12735-12767  7c2fb210f79a  lines=33
+  <- docs-dev/threat-model.md:942  :: }
+crates/chat-stasher/src/main.rs:17864-17915  1b2faadd7e9a  lines=52
+  <- docs-dev/install.md:306  :: let machine = "mbp-test";
+crates/chat-stasher/src/main.rs:17864-17875  ea47a43ce35f  lines=12
+  <- docs-dev/install.md:1088  :: let machine = "mbp-test";
+crates/chat-stasher/src/main.rs:18389-18390  2e027a04fb67  lines=2
+  <- docs-dev/install.md:629  :: // `doctor`/`status`'s to carry.
+crates/chat-stasher/src/main.rs:18761-18775  fbe88d6e192b  lines=15
+  <- docs-dev/install.md:630  :: // Whether the destination's key file was on this disk **be…
+crates/chat-stasher/src/main.rs:22562-22569  c57a05c06109  lines=8
+  <- docs-dev/install.md:1077  :: // non-zero when judged 'unhealthy'"), and says why in the …
+crates/chat-stasher/src/main.rs:23152-23156  49081fe0160b  lines=5
+  <- docs-dev/install.md:1064  :: /// Default (`sessions = false`) is deliberately *fixed-siz…
+crates/chat-stasher/src/main.rs:23161-23162  15fe28d563a0  lines=2
+  <- docs-dev/install.md:1028  :: /// Only ids, paths, sizes, mtimes and flags ever reach std…
 crates/chat-stasher/src/metahash.rs:1-12  8855f2242e16  lines=12
   <- docs-dev/privacy.md:447, docs-dev/threat-model.md:722  :: //! ADR-022: content-addressed hash tracking for stage meta…
 crates/chat-stasher/src/mirror.rs:1-16  fe152090ebb3  lines=16
@@ -977,10 +975,10 @@ crates/chat-stasher/src/orphans.rs:904-906  feae1a035ea6  lines=3
   <- docs-dev/orphan-packs.md:209  :: let (verified, torn) = match verify_for_adoption(backends, …
 crates/chat-stasher/src/orphans.rs:916-927  cf95f16075e5  lines=12
   <- docs-dev/orphan-packs.md:211  :: hold_after_survey();
-crates/chat-stasher/src/overview.rs:702-708  faf6ea16553b  lines=7
-  <- docs-dev/threat-model.md:818  :: snapshot_times
-crates/chat-stasher/src/overview.rs:722-779  bfe9c91fa724  lines=58
-  <- docs-dev/privacy.md:432, docs-dev/threat-model.md:818  :: .and_then(|value| chrono::DateTime::parse_from_rfc3339(valu…
+crates/chat-stasher/src/overview.rs:726-731  cc5743fa6fe4  lines=6
+  <- docs-dev/threat-model.md:818  :: /// A report is stale when its timestamp is unreadable or i…
+crates/chat-stasher/src/overview.rs:750-846  990b4c27c064  lines=97
+  <- docs-dev/privacy.md:432, docs-dev/threat-model.md:818  :: /// EXT-13 · Two things an aggregated list of per-install r…
 crates/chat-stasher/src/packcheck.rs:136  bda148c6d69d  lines=1
   <- docs-dev/orphan-packs.md:64  :: pub fn verify_pack(
 crates/chat-stasher/src/provenance.rs:22-55  a5096e190884  lines=34
@@ -1001,6 +999,8 @@ crates/chat-stasher/src/runstate.rs:738-889  a85589a7fe45  lines=152
   <- docs-dev/install.md:1034  :: /// false → `status` must exit non-zero.
 crates/chat-stasher/src/runstate.rs:752-760  109067636f30  lines=9
   <- docs-dev/install.md:1348  :: }
+crates/chat-stasher/src/runstate.rs:762-844  c9650e8d25b0  lines=83
+  <- docs-dev/install.md:1033  :: line: "No run has ever been recorded: run-once has never co…
 crates/chat-stasher/src/scanner.rs:4476-4536  9db74cb60f65  lines=61
   <- docs-dev/privacy.md:1231  :: /// through the ordinary whole-file collector.
 crates/chat-stasher/src/scanner.rs:4538-4599  d8480d0822d0  lines=62
