@@ -9457,6 +9457,13 @@ fn finish_run_once_pass(
     (state, warn)
 }
 
+fn run_once_pass_catching_panic<F>(pass: F) -> (ExitCode, chat_stasher::runstate::RunState)
+where
+    F: FnOnce() -> (ExitCode, chat_stasher::runstate::RunState),
+{
+    pass()
+}
+
 /// One scheduled pass. Wraps [`run_once_pass`] with the durable record the
 /// timer-visibility feature needs: whatever happened — success, no-op or
 /// failure — one `run-state.json` is written before we return.
@@ -25720,6 +25727,30 @@ mod run_once_budget_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock after epoch")
             .as_secs()
+    }
+
+    #[test]
+    fn panic_is_saved_as_error_and_status_reports_failure() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sandbox = test_support::Sandbox::new();
+        let _env = Redirected::install(&sandbox, &empty_registry(&sandbox), None);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_once_pass_catching_panic(|| panic!("synthetic injected backend panic"))
+        }));
+
+        assert!(caught.is_ok(), "a pass panic must become an Error outcome");
+        let (code, state) = caught.unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(state.outcome, chat_stasher::runstate::RunOutcome::Error);
+        let saved = round_trip(&state);
+        let verdict = chat_stasher::runstate::summarize(
+            &chat_stasher::runstate::RunStateRead::Present(saved),
+            now_unix(),
+            chat_stasher::runstate::stale_after_secs(3600),
+        );
+        assert!(!verdict.healthy);
     }
 
     /// Round 1 fits its budget. The record the pass leaves names the
