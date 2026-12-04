@@ -1025,12 +1025,12 @@ chat-stasher status
 
 `status` is read-only. The source states its output boundary as: only ids,
 paths, sizes, mtimes, and flags go to standard output; conversation content
-does not (`crates/chat-stasher/src/main.rs:23138-23139`). This is the
+does not (`crates/chat-stasher/src/main.rs:23161-23162`). This is the
 source's self-description; we have not exhaustively verified every output path.
 
 Its timer and scan output has two parts. **The first line** is the timer health conclusion,
 from the record left by the last `run-once`
-(`crates/chat-stasher/src/main.rs:22471`). These are the conclusions defined
+(`crates/chat-stasher/src/runstate.rs:762-844`). These are the conclusions defined
 verbatim in the source (`crates/chat-stasher/src/runstate.rs:738-889`):
 
 - No timer installed / never run successfully:
@@ -1061,7 +1061,7 @@ verdict this section documents above.
 
 **The second part** is the scan result. By default it is a fixed summary of a
 few lines and does not flood the screen
-(`crates/chat-stasher/src/main.rs:23129-23133`, the *fixed-size* rule):
+(`crates/chat-stasher/src/main.rs:23152-23156`, the *fixed-size* rule):
 
 - When there are sessions: `[scan] N session(s) (N compressed): <source> N · <source> N`
 - When none are found: `[scan] No sessions were found on this machine.`

@@ -429,7 +429,7 @@ keep the identity they were sealed with
 `apps/extension/entrypoints/background.ts:3338-3351`). This is also why a shared
 `install_id` on two *different* machines cannot be noticed by either machine: it
 becomes visible only where both records are read together, in your archive
-(`crates/chat-stasher/src/overview.rs:722-779`).
+(`crates/chat-stasher/src/overview.rs:750-846`).
 
 **One more thing leaves this browser besides captures: a status report.** It is
 sent at the end of a backfill tick: the install id, the browser, the

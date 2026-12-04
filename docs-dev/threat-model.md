@@ -815,7 +815,7 @@ kept separate and never merged or averaged, because neither copy may be assumed
 to be the original. A pre-migration flat status file is superseded by the keyed
 one for the same `(machine, install_id)`, so one profile is not listed twice, and
 a record that has not reported for more than 48 hours is marked stale — never as
-zero (`crates/chat-stasher/src/overview.rs:702-708`, `:722-779`).
+zero (`crates/chat-stasher/src/overview.rs:750-846`, `:726-731`).
 
 ### Anyone else on the network between you and your destination
 
