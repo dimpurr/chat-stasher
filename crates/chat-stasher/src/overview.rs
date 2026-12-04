@@ -2922,6 +2922,25 @@ mod tests {
     }
 
     #[test]
+    fn seven_day_old_machine_snapshot_is_not_healthy() {
+        let today = NaiveDate::from_ymd_opt(2026, 5, 8).unwrap();
+        let snapshots = BTreeMap::from([("air".to_string(), D1)]);
+        let writer = crate::sidecar::MachineWriterStatus {
+            machine: "air".to_string(),
+            chat_stasher_version: Some("1.0.0".to_string()),
+            version_recorded: true,
+            version_unreadable: false,
+            behind_newest_writer: Some(false),
+        };
+        let result = overview_summary_json(
+            &[], &snapshots, &[], &[writer], &BTreeMap::new(), 0, today, &day_of_offset(0),
+        );
+
+        assert_eq!(result["machines"][0]["health"], "stale");
+        assert_eq!(result["healthy"], false);
+    }
+
+    #[test]
     fn overview_json_adds_by_machine_without_bumping_schema_version() {
         let (snap, idx, decl) = machines(&["air"], &["air"], &["air"]);
         let display = BTreeMap::from([("air".to_string(), "Studio Mac".to_string())]);
