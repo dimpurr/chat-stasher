@@ -125,6 +125,19 @@ fn failure_words(stage: &str, error: &opendal::Error) -> anyhow::Error {
     anyhow!("{stage} failed: {cause}{transient}")
 }
 
+fn backend_call<T>(
+    stage: &str,
+    call: impl FnOnce() -> Result<T, opendal::Error>,
+) -> anyhow::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(failure_words(stage, &error)),
+        Err(_) => Err(anyhow!(
+            "{stage} failed: destination backend panicked while completing the operation"
+        )),
+    }
+}
+
 /// [`PackIo`] over an opendal operator (`fs` for the local-directory family,
 /// `sftp` for the remote one).
 pub struct OperatorIo {
@@ -172,35 +185,27 @@ fn not_found(error: &opendal::Error) -> bool {
 
 impl PackIo for OperatorIo {
     fn write(&self, path: &str, bytes: Bytes) -> anyhow::Result<()> {
-        self.op
-            .write(path, bytes)
-            .map(|_| ())
-            .map_err(|e| failure_words("writing the temporary file", &e))
+        backend_call("writing the temporary file", || self.op.write(path, bytes)).map(|_| ())
     }
 
     fn read(&self, path: &str) -> anyhow::Result<Bytes> {
-        self.op
-            .read(path)
+        backend_call("reading the temporary file back", || self.op.read(path))
             .map(|buffer| buffer.to_bytes())
-            .map_err(|e| failure_words("reading the temporary file back", &e))
     }
 
     fn exists(&self, path: &str) -> anyhow::Result<bool> {
-        self.op
-            .exists(path)
-            .map_err(|e| failure_words("checking whether the file already exists", &e))
+        backend_call("checking whether the file already exists", || self.op.exists(path))
     }
 
     fn rename(&self, from: &str, to: &str) -> anyhow::Result<()> {
-        self.op
-            .rename(from, to)
-            .map_err(|e| failure_words("renaming the temporary file into place", &e))
+        backend_call("renaming the temporary file into place", || {
+            self.op.rename(from, to)
+        })
+        .map(|_| ())
     }
 
     fn delete(&self, path: &str) -> anyhow::Result<()> {
-        self.op
-            .delete(path)
-            .map_err(|e| failure_words("deleting a file", &e))
+        backend_call("deleting a file", || self.op.delete(path)).map(|_| ())
     }
 
     fn list_files(&self, dir: &str) -> anyhow::Result<Vec<FileEntry>> {
@@ -208,10 +213,17 @@ impl PackIo for OperatorIo {
             recursive: true,
             ..Default::default()
         };
-        let entries = match self.op.list_options(dir, options) {
-            Ok(entries) => entries,
-            Err(e) if not_found(&e) => return Ok(Vec::new()),
-            Err(e) => return Err(failure_words("listing the destination", &e)),
+        let entries = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.op.list_options(dir, options)
+        })) {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(e)) if not_found(&e) => return Ok(Vec::new()),
+            Ok(Err(e)) => return Err(failure_words("listing the destination", &e)),
+            Err(_) => {
+                return Err(anyhow!(
+                    "listing the destination failed: destination backend panicked while completing the operation"
+                ));
+            }
         };
         let mut out = Vec::new();
         for entry in entries {
@@ -1043,6 +1055,18 @@ mod tests {
     use super::*;
 
     const ID: &str = "ab00000000000000000000000000000000000000000000000000000000000001";
+
+    /// L1: an unexpected panic from an SFTP-backed OpenDAL call becomes an
+    /// error so the atomic writer can retry on a fresh operator.
+    #[test]
+    fn backend_call_contains_panics_as_errors() {
+        let error = backend_call::<()>("checking destination metadata", || {
+            panic!("synthetic injected backend panic")
+        })
+        .expect_err("backend panics must be returned to the caller");
+
+        assert!(error.to_string().contains("backend panicked"));
+    }
 
     #[test]
     fn a_tmp_name_round_trips_and_nothing_else_parses() {

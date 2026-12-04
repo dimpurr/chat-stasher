@@ -9461,7 +9461,22 @@ fn run_once_pass_catching_panic<F>(pass: F) -> (ExitCode, chat_stasher::runstate
 where
     F: FnOnce() -> (ExitCode, chat_stasher::runstate::RunState),
 {
-    pass()
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass)) {
+        Ok(result) => result,
+        Err(_) => {
+            use chat_stasher::runstate::{RunOutcome, RunState};
+            eprintln!("[run-once] result: ERROR exit_code=1 step=unexpected-panic");
+            (
+                ExitCode::FAILURE,
+                RunState::new(
+                    RunOutcome::Error,
+                    Some("unexpected-panic"),
+                    UNRESOLVED_MACHINE,
+                    0,
+                ),
+            )
+        }
+    }
 }
 
 /// One scheduled pass. Wraps [`run_once_pass`] with the durable record the
@@ -9489,18 +9504,20 @@ fn cmd_run_once(
     keep_ssh_masters: bool,
 ) -> ExitCode {
     let started = std::time::Instant::now();
-    let (code, mut state) = run_once_pass(
-        stage,
-        machine,
-        shard_bucket_cap,
-        destination,
-        repo,
-        key_file,
-        connections,
-        options,
-        verify,
-        keep_ssh_masters,
-    );
+    let (code, mut state) = run_once_pass_catching_panic(|| {
+        run_once_pass(
+            stage,
+            machine,
+            shard_bucket_cap,
+            destination,
+            repo,
+            key_file,
+            connections,
+            options,
+            verify,
+            keep_ssh_masters,
+        )
+    });
     // W1084: the three budget fields and the WARN judgment pass through
     // `finish_run_once_pass`, the one place the finished duration meets
     // the budget, so the pass-level seam tests exercise exactly what the
@@ -25729,6 +25746,7 @@ mod run_once_budget_tests {
             .as_secs()
     }
 
+    /// L1: a pass panic persists an Error record that `status` judges unhealthy.
     #[test]
     fn panic_is_saved_as_error_and_status_reports_failure() {
         let _guard = ENV_LOCK

@@ -27,6 +27,11 @@ const DENSITY: [char; 9] = ['.', ':', '-', '=', '+', '*', '#', '%', '@'];
 const EMPTY: char = ' ';
 const UNKNOWN: char = '?';
 
+/// A machine snapshot older than one full week is stale. A weekly window
+/// leaves room for a quiet machine while matching the existing critical
+/// freshness horizon used by the backup health check.
+const MACHINE_STALE_AFTER_DAYS: i64 = 7;
+
 /// Whether a session's time is attested as exact, inferred, or unavailable.
 ///
 /// `Serialize` carries the exact tagged shape of [`crate::activity::TimeSource`]
@@ -658,6 +663,7 @@ fn machine_health(
     machine: &str,
     missing_index: &[String],
     writers: &[crate::sidecar::MachineWriterStatus],
+    stale: bool,
 ) -> &'static str {
     if missing_index.contains(&machine.to_string()) {
         return "missing_index";
@@ -668,9 +674,20 @@ fn machine_health(
         .and_then(|status| status.behind_newest_writer)
     {
         Some(true) => "writer_behind",
+        Some(false) if stale => "stale",
         Some(false) => "healthy",
+        None if stale => "stale",
         None => "unknown",
     }
+}
+
+fn snapshot_is_stale(
+    snapshot_unix: i64,
+    today: NaiveDate,
+    day_of: &dyn Fn(i64) -> Option<NaiveDate>,
+) -> bool {
+    day_of(snapshot_unix)
+        .is_some_and(|snapshot_day| (today - snapshot_day).num_days() >= MACHINE_STALE_AFTER_DAYS)
 }
 
 /// Additive per-machine freshness records for the menubar client. Missing
@@ -685,7 +702,7 @@ pub fn machine_freshness_json(
     snapshot_times
         .iter()
         .map(|(machine, unix)| {
-            let health = machine_health(machine, missing_index, writers);
+            let health = machine_health(machine, missing_index, writers, false);
             serde_json::json!({
                 "machine": display_name(machine, display_names),
                 "newest_snapshot_unix": unix,
@@ -975,7 +992,12 @@ pub fn overview_summary_json(
                 "machine": machine,
                 "display": display_name(machine, display_names),
                 "newest_snapshot_unix": unix,
-                "health": machine_health(machine, missing_index, writers),
+                "health": machine_health(
+                    machine,
+                    missing_index,
+                    writers,
+                    snapshot_is_stale(*unix, today, day_of),
+                ),
                 "silence_after_days": silence_after_days(
                     rows.iter().filter(|row| row.machine == *machine),
                     day_of,
@@ -991,7 +1013,10 @@ pub fn overview_summary_json(
         "schema_version": 1,
         "command": "overview",
         "variant": "summary",
-        "healthy": exit_code == 0,
+        "healthy": exit_code == 0
+            && !machines
+                .iter()
+                .any(|machine| machine["health"] == "stale"),
         "exit_code": exit_code,
         "no_index_anywhere": rows.is_empty(),
         "totals": {
@@ -2921,22 +2946,34 @@ mod tests {
         assert_eq!(rows[2]["newest_snapshot_unix"], 1_700_000_004);
     }
 
+    /// L1: a 7-day snapshot gap is stale while a 6-day quiet machine stays healthy.
     #[test]
     fn seven_day_old_machine_snapshot_is_not_healthy() {
         let today = NaiveDate::from_ymd_opt(2026, 5, 8).unwrap();
-        let snapshots = BTreeMap::from([("air".to_string(), D1)]);
-        let writer = crate::sidecar::MachineWriterStatus {
-            machine: "air".to_string(),
+        let snapshots = BTreeMap::from([
+            ("air".to_string(), D1),
+            ("quiet".to_string(), D1 + 86_400),
+        ]);
+        let writer = |machine: &str| crate::sidecar::MachineWriterStatus {
+            machine: machine.to_string(),
             chat_stasher_version: Some("1.0.0".to_string()),
             version_recorded: true,
             version_unreadable: false,
             behind_newest_writer: Some(false),
         };
         let result = overview_summary_json(
-            &[], &snapshots, &[], &[writer], &BTreeMap::new(), 0, today, &day_of_offset(0),
+            &[],
+            &snapshots,
+            &[],
+            &[writer("air"), writer("quiet")],
+            &BTreeMap::new(),
+            0,
+            today,
+            &day_of_offset(0),
         );
 
         assert_eq!(result["machines"][0]["health"], "stale");
+        assert_eq!(result["machines"][1]["health"], "healthy");
         assert_eq!(result["healthy"], false);
     }
 
@@ -3056,9 +3093,9 @@ mod tests {
             ),
         ];
         let times = BTreeMap::from([
-            ("air".to_string(), 1_700_000_001),
-            ("pro".to_string(), 1_700_000_002),
-            ("ghost".to_string(), 1_700_000_003),
+            ("air".to_string(), D1),
+            ("pro".to_string(), D1 + 1),
+            ("ghost".to_string(), D1 + 2),
         ]);
         let missing = vec!["pro".to_string()];
         let writer = |machine: &str, behind| crate::sidecar::MachineWriterStatus {
@@ -3116,7 +3153,7 @@ mod tests {
             serde_json::json!({
                 "machine": "air",
                 "display": "Studio Mac",
-                "newest_snapshot_unix": 1_700_000_001,
+                "newest_snapshot_unix": D1,
                 "health": "healthy",
                 "silence_after_days": 7,
             })
