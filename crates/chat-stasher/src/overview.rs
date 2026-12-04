@@ -2950,10 +2950,8 @@ mod tests {
     #[test]
     fn seven_day_old_machine_snapshot_is_not_healthy() {
         let today = NaiveDate::from_ymd_opt(2026, 5, 8).unwrap();
-        let snapshots = BTreeMap::from([
-            ("air".to_string(), D1),
-            ("quiet".to_string(), D1 + 86_400),
-        ]);
+        let snapshots =
+            BTreeMap::from([("air".to_string(), D1), ("quiet".to_string(), D1 + 86_400)]);
         let writer = |machine: &str| crate::sidecar::MachineWriterStatus {
             machine: machine.to_string(),
             chat_stasher_version: Some("1.0.0".to_string()),

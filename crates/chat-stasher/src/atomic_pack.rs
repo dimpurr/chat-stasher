@@ -194,7 +194,9 @@ impl PackIo for OperatorIo {
     }
 
     fn exists(&self, path: &str) -> anyhow::Result<bool> {
-        backend_call("checking whether the file already exists", || self.op.exists(path))
+        backend_call("checking whether the file already exists", || {
+            self.op.exists(path)
+        })
     }
 
     fn rename(&self, from: &str, to: &str) -> anyhow::Result<()> {
