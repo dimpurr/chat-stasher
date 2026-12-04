@@ -677,9 +677,9 @@ The machine × tool activity matrix and heatmap for one destination, in the term
 | `--destination <name>` | Required (or `--repo`). |
 | `--width <n>` | Terminal width. Default 100. |
 | `--json` | The full document. |
-| `--json --summary` | Totals, one record per machine and per tool, and the last 30 local days. No per-session list. A machine snapshot at least 7 local days old has `health: "stale"`, and the top-level `healthy` is false; this freshness verdict does not change the read exit code. |
+| `--json --summary` | Totals, one record per machine and per tool, and the last 30 local days. No per-session list. |
 
-Exit codes: `0` rendered · `1` read in full, no activity index anywhere · `3` could not read in full · `2` usage error. Exit `0` means the archive was read successfully; check `healthy` for the summary's machine freshness verdict.
+In either JSON shape, a machine snapshot at least 7 local days old has `health: "stale"` (`machines.by_machine` in the full document, `machines` in the summary), and top-level `healthy` is false. Seven days leaves a quiet machine nearly a full week before it is marked stale. Exit codes: `0` rendered · `1` read in full, no activity index anywhere · `3` could not read in full · `2` usage error. Exit `0` means the archive was read successfully; check `healthy` for the machine freshness verdict.
 
 ### `index`
 

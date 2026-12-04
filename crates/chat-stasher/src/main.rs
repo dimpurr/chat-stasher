@@ -5559,20 +5559,17 @@ fn cmd_overview(
             .collect();
         let exit_code = if rows.is_empty() { 1 } else { 0 };
         let missing = sidecar::missing_index_machines(&snapshot_machines, &index_machines);
+        // The local calendar day and archived timestamp mapping both use the
+        // machine's own zone; overview stays pure by receiving them here.
+        let today = chrono::Local::now().date_naive();
+        let day_of = |unix: i64| -> Option<chrono::NaiveDate> {
+            use chrono::TimeZone;
+            chrono::Local
+                .timestamp_opt(unix, 0)
+                .earliest()
+                .map(|dt| dt.date_naive())
+        };
         let value = if summary {
-            // The local calendar day, and the mapping from an archived unix
-            // second to it, both come from the machine's own zone; `overview`
-            // is pure, so they are handed in rather than read there. `earliest`
-            // resolves a repeated wall-clock time (the autumn fall-back) the
-            // same way `schedule`'s next-run probe does.
-            let today = chrono::Local::now().date_naive();
-            let day_of = |unix: i64| -> Option<chrono::NaiveDate> {
-                use chrono::TimeZone;
-                chrono::Local
-                    .timestamp_opt(unix, 0)
-                    .earliest()
-                    .map(|dt| dt.date_naive())
-            };
             let value = overview::overview_summary_json(
                 &rows,
                 &snapshot_times,
@@ -5594,6 +5591,8 @@ fn cmd_overview(
                 exit_code,
                 &snapshot_times,
                 &writer_status,
+                today,
+                &day_of,
             );
             if let Some(object) = value.as_object_mut() {
                 object.insert(
