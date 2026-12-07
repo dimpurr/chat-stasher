@@ -9357,28 +9357,8 @@ fn print_collect_report(
             );
         }
     }
-    let quiet_sessions = report
-        .outcomes
-        .iter()
-        .filter(|outcome| !collect_outcome_is_active(outcome))
-        .count();
-    for outcome in &report.outcomes {
-        if !collect_outcome_is_active(outcome) {
-            continue;
-        }
-        println!(
-            "  + session={} path_sha256={} source_bytes={} read_bytes={} prefix_bytes={} lines={} shard={} reset={} compressed={}",
-            outcome.session_prefix, outcome.source_path_sha256, outcome.source_bytes,
-            outcome.bytes_read, outcome.prefix_bytes_validated, outcome.lines_written,
-            outcome.shard.as_deref().unwrap_or("none"), outcome.reset, outcome.compressed,
-        );
-    }
-    if quiet_sessions > 0 {
-        println!(
-            "[collect] quiet: {} session(s) unchanged, nothing read",
-            quiet_sessions
-        );
-    }
+    write_collect_session_lines(&report.outcomes, &mut std::io::stdout().lock())
+        .expect("failed to write collect session lines");
     // ADR-053 D4: a machine log's own counters, on its own line — never summed
     // into the session counters above. One line per declared log that exists on
     // this machine, so `run-once` narrates it the way it narrates a session.
@@ -26147,7 +26127,14 @@ fn write_collect_session_lines(
     outcomes: &[chat_stasher::collect::CollectOutcome],
     out: &mut impl Write,
 ) -> std::io::Result<()> {
+    let quiet_sessions = outcomes
+        .iter()
+        .filter(|outcome| !collect_outcome_is_active(outcome))
+        .count();
     for outcome in outcomes {
+        if !collect_outcome_is_active(outcome) {
+            continue;
+        }
         writeln!(
             out,
             "  + session={} path_sha256={} source_bytes={} read_bytes={} prefix_bytes={} lines={} shard={} reset={} compressed={}",
@@ -26160,6 +26147,13 @@ fn write_collect_session_lines(
             outcome.shard.as_deref().unwrap_or("none"),
             outcome.reset,
             outcome.compressed,
+        )?;
+    }
+    if quiet_sessions > 0 {
+        writeln!(
+            out,
+            "[collect] quiet: {} session(s) unchanged, nothing read",
+            quiet_sessions
         )?;
     }
     Ok(())

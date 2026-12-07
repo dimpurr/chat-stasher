@@ -875,9 +875,9 @@ Two enforcement points exist in the code:
   repository; it succeeds only when stage, scanner, collector and audit all
   agree, and otherwise exits non-zero with an explicit refusal rather than
   writing an empty snapshot
-  (`crates/chat-stasher/src/main.rs:11731-11736`). It also fails closed when it
+  (`crates/chat-stasher/src/main.rs:11711-11716`). It also fails closed when it
   cannot even establish stage safety
-  (`crates/chat-stasher/src/main.rs:11580-11596`).
+  (`crates/chat-stasher/src/main.rs:11560-11576`).
 - **A destination that cannot be consulted is not an empty destination.**
   `dest-init` classifies each source destination into three states, not two:
   `Consulted`, `KnownEmpty` (nothing there *and* no local record of ever having
@@ -939,7 +939,7 @@ a real limitation of the current code.
    back into a harness's own directories does not exist**. `read` reports
    **one session at a time** with its length and SHA-256, without printing
    conversation content
-   (`crates/chat-stasher/src/main.rs:596-599,12743-12775`). `export --out <dir>`
+   (`crates/chat-stasher/src/main.rs:596-599,12723-12755`). `export --out <dir>`
    writes **many** sessions to files in one command, laid out as
    `<out>/<machine>/<harness>/<session-id>.jsonl`, and its directory is
    **plaintext** (`crates/chat-stasher/src/main.rs:906-1010`) — see exposure 5
