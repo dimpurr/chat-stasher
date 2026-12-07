@@ -70,6 +70,8 @@ L1 is split into three groups:
 - **G1 archive path** protects collect, atomic pack, run-state, and overview:
   `cargo test -p chat-stasher --test collect_test --test w1055_atomic_pack_test --test b84_runstate_test`
   and `cargo test -p chat-stasher --lib collect:: atomic_pack:: runstate:: overview::`.
+  Run the panic/status anchor in the binary test target too:
+  `cargo test -p chat-stasher --bin chat-stasher panic_is_saved_as_error_and_status_reports_failure`.
 - **G2 parsers** protects scanner and normalization:
   `cargo test -p chat-stasher --lib scanner:: normalize::`.
 

@@ -26143,9 +26143,31 @@ fn collect_outcome_is_active(outcome: &chat_stasher::collect::CollectOutcome) ->
     outcome.shard.is_some() || outcome.bytes_read != 0 || outcome.reset
 }
 
+fn write_collect_session_lines(
+    outcomes: &[chat_stasher::collect::CollectOutcome],
+    out: &mut impl Write,
+) -> std::io::Result<()> {
+    for outcome in outcomes {
+        writeln!(
+            out,
+            "  + session={} path_sha256={} source_bytes={} read_bytes={} prefix_bytes={} lines={} shard={} reset={} compressed={}",
+            outcome.session_prefix,
+            outcome.source_path_sha256,
+            outcome.source_bytes,
+            outcome.bytes_read,
+            outcome.prefix_bytes_validated,
+            outcome.lines_written,
+            outcome.shard.as_deref().unwrap_or("none"),
+            outcome.reset,
+            outcome.compressed,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod collect_log_tests {
-    use super::collect_outcome_is_active;
+    use super::{collect_outcome_is_active, write_collect_session_lines};
     use chat_stasher::collect::CollectOutcome;
 
     fn outcome(
@@ -26185,5 +26207,29 @@ mod collect_log_tests {
                 .collect::<Vec<_>>(),
             [false, false, true, true, true]
         );
+    }
+
+    /// L1: emitted output keeps active detail and folds unchanged sessions into one count.
+    #[test]
+    fn collect_log_output_folds_quiet_sessions_and_keeps_active_details() {
+        let outcomes = [
+            outcome("synthetic-a1", 0, None, false),
+            outcome("synthetic-b2", 0, None, false),
+            outcome("synthetic-c3", 1, None, false),
+            outcome("synthetic-d4", 0, Some("000001.jsonl"), false),
+            outcome("synthetic-e5", 0, None, true),
+        ];
+        let mut output = Vec::new();
+
+        write_collect_session_lines(&outcomes, &mut output).unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("  + session=").count(), 3);
+        assert!(output.contains("session=synthetic-c3"));
+        assert!(output.contains("session=synthetic-d4"));
+        assert!(output.contains("session=synthetic-e5"));
+        assert!(output.contains("[collect] quiet: 2 session(s) unchanged, nothing read"));
+        assert!(!output.contains("session=synthetic-a1"));
+        assert!(!output.contains("session=synthetic-b2"));
     }
 }
