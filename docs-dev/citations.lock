@@ -827,33 +827,33 @@ crates/chat-stasher/src/main.rs:7898-7910  7cbcafcfc0c6  lines=13
   <- docs-dev/install.md:698  :: } else {
 crates/chat-stasher/src/main.rs:8012-8020  05544b1278b3  lines=9
   <- docs-dev/threat-model.md:891  :: println!("[import] sessions seen   : {}", report.sessions_s…
-crates/chat-stasher/src/main.rs:10504-10534  b8a1117e98be  lines=31
+crates/chat-stasher/src/main.rs:10512-10542  b8a1117e98be  lines=31
   <- docs-dev/install.md:978  :: /// install` there wrote **systemd** user unit files into t…
-crates/chat-stasher/src/main.rs:10729-10734  66ed0b3b23d3  lines=6
+crates/chat-stasher/src/main.rs:10737-10742  66ed0b3b23d3  lines=6
   <- docs-dev/privacy.md:1294  :: Err(error) => {
-crates/chat-stasher/src/main.rs:10864-10869  23c7a77995b2  lines=6
+crates/chat-stasher/src/main.rs:10872-10877  23c7a77995b2  lines=6
   <- docs-dev/privacy.md:925  :: println!("[schedule] install is NOT automatic.");
-crates/chat-stasher/src/main.rs:11347-11350  41f24a797126  lines=4
+crates/chat-stasher/src/main.rs:11355-11358  41f24a797126  lines=4
   <- docs-dev/install.md:611  :: /// declares any named destination, a command that reaches …
-crates/chat-stasher/src/main.rs:11572-11588  60811f7fe657  lines=17
+crates/chat-stasher/src/main.rs:11580-11596  60811f7fe657  lines=17
   <- SECURITY.md:70, docs-dev/threat-model.md:880  :: "cannot parse masterkey file {}: {error:#}; do not delete t…
-crates/chat-stasher/src/main.rs:11723-11728  9d50497274f2  lines=6
+crates/chat-stasher/src/main.rs:11731-11736  9d50497274f2  lines=6
   <- SECURITY.md:70, docs-dev/threat-model.md:878  :: };
-crates/chat-stasher/src/main.rs:12735-12767  7c2fb210f79a  lines=33
+crates/chat-stasher/src/main.rs:12743-12775  7c2fb210f79a  lines=33
   <- docs-dev/threat-model.md:942  :: }
-crates/chat-stasher/src/main.rs:17864-17915  1b2faadd7e9a  lines=52
+crates/chat-stasher/src/main.rs:17872-17923  1b2faadd7e9a  lines=52
   <- docs-dev/install.md:306  :: let machine = "mbp-test";
-crates/chat-stasher/src/main.rs:17864-17875  ea47a43ce35f  lines=12
+crates/chat-stasher/src/main.rs:17872-17883  ea47a43ce35f  lines=12
   <- docs-dev/install.md:1088  :: let machine = "mbp-test";
-crates/chat-stasher/src/main.rs:18389-18390  2e027a04fb67  lines=2
+crates/chat-stasher/src/main.rs:18397-18398  2e027a04fb67  lines=2
   <- docs-dev/install.md:629  :: // `doctor`/`status`'s to carry.
-crates/chat-stasher/src/main.rs:18761-18775  fbe88d6e192b  lines=15
+crates/chat-stasher/src/main.rs:18769-18783  fbe88d6e192b  lines=15
   <- docs-dev/install.md:630  :: // Whether the destination's key file was on this disk **be…
-crates/chat-stasher/src/main.rs:22562-22569  c57a05c06109  lines=8
+crates/chat-stasher/src/main.rs:22570-22577  c57a05c06109  lines=8
   <- docs-dev/install.md:1077  :: // non-zero when judged 'unhealthy'"), and says why in the …
-crates/chat-stasher/src/main.rs:23152-23156  49081fe0160b  lines=5
+crates/chat-stasher/src/main.rs:23160-23164  49081fe0160b  lines=5
   <- docs-dev/install.md:1064  :: /// Default (`sessions = false`) is deliberately *fixed-siz…
-crates/chat-stasher/src/main.rs:23161-23162  15fe28d563a0  lines=2
+crates/chat-stasher/src/main.rs:23169-23170  15fe28d563a0  lines=2
   <- docs-dev/install.md:1028  :: /// Only ids, paths, sizes, mtimes and flags ever reach std…
 crates/chat-stasher/src/metahash.rs:1-12  8855f2242e16  lines=12
   <- docs-dev/privacy.md:447, docs-dev/threat-model.md:722  :: //! ADR-022: content-addressed hash tracking for stage meta…

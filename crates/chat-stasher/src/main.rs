@@ -9357,18 +9357,26 @@ fn print_collect_report(
             );
         }
     }
+    let quiet_sessions = report
+        .outcomes
+        .iter()
+        .filter(|outcome| !collect_outcome_is_active(outcome))
+        .count();
     for outcome in &report.outcomes {
+        if !collect_outcome_is_active(outcome) {
+            continue;
+        }
         println!(
             "  + session={} path_sha256={} source_bytes={} read_bytes={} prefix_bytes={} lines={} shard={} reset={} compressed={}",
-            outcome.session_prefix,
-            outcome.source_path_sha256,
-            outcome.source_bytes,
-            outcome.bytes_read,
-            outcome.prefix_bytes_validated,
-            outcome.lines_written,
-            outcome.shard.as_deref().unwrap_or("none"),
-            outcome.reset,
-            outcome.compressed,
+            outcome.session_prefix, outcome.source_path_sha256, outcome.source_bytes,
+            outcome.bytes_read, outcome.prefix_bytes_validated, outcome.lines_written,
+            outcome.shard.as_deref().unwrap_or("none"), outcome.reset, outcome.compressed,
+        );
+    }
+    if quiet_sessions > 0 {
+        println!(
+            "[collect] quiet: {} session(s) unchanged, nothing read",
+            quiet_sessions
         );
     }
     // ADR-053 D4: a machine log's own counters, on its own line — never summed
@@ -26128,5 +26136,54 @@ mod collect_exit_tests {
         };
         assert_eq!(collect_exit_code(&partial_with_unknown), ExitCode::from(3));
         assert!(collect_narrates_unknown(&partial_with_unknown));
+    }
+}
+
+fn collect_outcome_is_active(outcome: &chat_stasher::collect::CollectOutcome) -> bool {
+    outcome.shard.is_some() || outcome.bytes_read != 0 || outcome.reset
+}
+
+#[cfg(test)]
+mod collect_log_tests {
+    use super::collect_outcome_is_active;
+    use chat_stasher::collect::CollectOutcome;
+
+    fn outcome(
+        session_prefix: &str,
+        bytes_read: u64,
+        shard: Option<&str>,
+        reset: bool,
+    ) -> CollectOutcome {
+        CollectOutcome {
+            session_prefix: session_prefix.to_string(),
+            source_path_sha256: "a".repeat(64),
+            source_bytes: 10,
+            bytes_read,
+            prefix_bytes_validated: 0,
+            lines_written: 0,
+            shard: shard.map(str::to_string),
+            reset,
+            compressed: false,
+        }
+    }
+
+    /// L1: only outcomes with a shard, bytes read, or reset keep per-session detail.
+    #[test]
+    fn collect_log_activity_matches_the_per_session_detail_rule() {
+        let outcomes = [
+            outcome("synthetic-a1", 0, None, false),
+            outcome("synthetic-b2", 0, None, false),
+            outcome("synthetic-c3", 1, None, false),
+            outcome("synthetic-d4", 0, Some("000001.jsonl"), false),
+            outcome("synthetic-e5", 0, None, true),
+        ];
+
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(collect_outcome_is_active)
+                .collect::<Vec<_>>(),
+            [false, false, true, true, true]
+        );
     }
 }

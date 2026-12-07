@@ -54,6 +54,28 @@ CJK anywhere, a re-typed copy included, fire.
 
 ## Local checks
 
+### L1 and L2 test tiers
+
+For each change, run the L1 checks below and the checks specific to the change.
+Run the full suite as L2 before merging to main (about 675 seconds; see
+`CS-M3PANIC-OUT`). Mark new tests with `/// L1:` or `/// L2:` and a sentence
+explaining what regression or invariant the test guards.
+
+L1 is split into three groups:
+
+- **G0 isolation guards** protect real machine data:
+  `cargo test -p chat-stasher --test w306_test_isolation_test`,
+  `bash scripts/dev/test-test-isolation-guard.sh`, and
+  `bash scripts/dev/test-cache-isolation-guard.sh`.
+- **G1 archive path** protects collect, atomic pack, run-state, and overview:
+  `cargo test -p chat-stasher --test collect_test --test w1055_atomic_pack_test --test b84_runstate_test`
+  and `cargo test -p chat-stasher --lib collect:: atomic_pack:: runstate:: overview::`.
+- **G2 parsers** protects scanner and normalization:
+  `cargo test -p chat-stasher --lib scanner:: normalize::`.
+
+If L1 exceeds five minutes, omit G2 normalization first, then G2 scanner, and
+record the omitted group and measured durations. Never omit G0 or G1.
+
 From the repository root, run:
 
 ```sh
