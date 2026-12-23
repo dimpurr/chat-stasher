@@ -2471,7 +2471,7 @@ pub fn collect_scan_report_with_relocation(
     // the pre-scan below, the per-record proof paths and the JSONL reads,
     // persisted once at the pass's end.
     let mut hash_cache = HashCache::load(state_dir);
-    let mut records = scan.records.clone();
+    let (mut records, unjudged_copies) = separate_forked_rollouts(scan.records.clone(), &debts);
     records.sort_by(|a, b| a.absolute_path.cmp(&b.absolute_path));
     let mut wanted = BTreeSet::new();
     for record in &records {
@@ -2547,6 +2547,9 @@ pub fn collect_scan_report_with_relocation(
     // not failed — resolution runs once at the end of the loop, when every
     // sibling sighting of the same store has had its turn.
     let mut vanished_sources: Vec<SessionRecord> = Vec::new();
+    for record in &unjudged_copies {
+        collector.record_error(record);
+    }
     for mut record in records {
         match collector.process_record(&mut record) {
             Ok(RecordFate::Processed) => {
@@ -2917,7 +2920,19 @@ impl<'a> PassCollector<'a> {
         #[cfg(test)]
         tests_support::before_record(record);
         let key = state_key(record);
-        let stored = self.debts.get(&key).cloned();
+        let stored = self
+            .debts
+            .get(&key)
+            // A Codex copy that has since diverged from the rollout it was
+            // once identical to is filed under its own id now; the cursor it
+            // earned under the shared id says nothing about that new slot.
+            .filter(|entry| {
+                !record
+                    .id
+                    .strip_prefix(&entry.session_id)
+                    .is_some_and(|rest| rest.starts_with("-fork-"))
+            })
+            .cloned();
         // A stored cursor is a claim, not a fact. It is only reused once it has
         // discharged itself against the stage, the local reclaim manifest, or
         // this destination's own archive.
@@ -6679,6 +6694,168 @@ fn is_grok_bot_session(session_id: &str) -> bool {
         .next()
         .and_then(crate::models::HarnessSource::from_id)
         .is_some_and(|source| source == crate::models::HarnessSource::GrokBot)
+}
+
+/// How two copies of one rollout relate, by their decompressed bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CopyRelation {
+    Same,
+    /// The first is a strict prefix of the second.
+    FirstIsPrefix,
+    /// The second is a strict prefix of the first.
+    SecondIsPrefix,
+    /// Neither contains the other. Carries the digest of the first copy's
+    /// first line that differs: it names the branch, and stays the same while
+    /// the branch grows or moves to another directory.
+    Diverged(String),
+}
+
+fn open_rollout(path: &Path) -> std::io::Result<Box<dyn std::io::BufRead>> {
+    let file = fs::File::open(path)?;
+    Ok(if is_zstd_path(path) {
+        Box::new(std::io::BufReader::new(zstd::stream::read::Decoder::new(
+            file,
+        )?))
+    } else {
+        Box::new(std::io::BufReader::new(file))
+    })
+}
+
+/// Compare two copies line by line, holding one line of each at a time.
+fn copy_relation(first: &Path, second: &Path) -> std::io::Result<CopyRelation> {
+    use std::io::BufRead;
+    let mut first = open_rollout(first)?;
+    let mut second = open_rollout(second)?;
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    loop {
+        a.clear();
+        b.clear();
+        first.read_until(b'\n', &mut a)?;
+        second.read_until(b'\n', &mut b)?;
+        if a == b {
+            if a.is_empty() {
+                return Ok(CopyRelation::Same);
+            }
+            continue;
+        }
+        // Only a copy's last line can lack its newline, so a line that is a
+        // prefix of the other and unterminated is where that copy ends.
+        if !a.ends_with(b"\n") && b.starts_with(&a) {
+            return Ok(CopyRelation::FirstIsPrefix);
+        }
+        if !b.ends_with(b"\n") && a.starts_with(&b) {
+            return Ok(CopyRelation::SecondIsPrefix);
+        }
+        return Ok(CopyRelation::Diverged(sha256_hex(&a)));
+    }
+}
+
+/// The session id this destination already collected `record`'s path under.
+fn filed_as<'a>(debts: &'a BTreeMap<String, DebtEntry>, record: &SessionRecord) -> Option<&'a str> {
+    debts
+        .get(&state_key(record))
+        .map(|entry| entry.session_id.as_str())
+}
+
+/// Give every Codex rollout that exists as **different** copies at once its own
+/// archive slot, and drop copies another one already contains.
+///
+/// A rollout's id is its file name, so two homes (or two directories of one)
+/// can hold the same id. Identical copies are one session, as a moved file is.
+/// A copy that is a stale prefix of another adds no bytes and is left out, so
+/// it cannot be sealed on top of the longer one. Copies that diverged are two
+/// conversations: one keeps the id — the one already collected under it, else
+/// the one the scan listed first (the default home) — and each other branch is
+/// filed as `<id>-fork-<8 hex>`, never appended to the first.
+///
+/// Returns the records to collect and the copies that could not be compared,
+/// which the caller reports as unread rather than merging on a guess.
+fn separate_forked_rollouts(
+    records: Vec<SessionRecord>,
+    debts: &BTreeMap<String, DebtEntry>,
+) -> (Vec<SessionRecord>, Vec<SessionRecord>) {
+    let mut kept = Vec::new();
+    let mut shared: BTreeMap<String, Vec<SessionRecord>> = BTreeMap::new();
+    for record in records {
+        if record.source == crate::models::HarnessSource::Codex && record.sqlite_layout.is_none() {
+            shared.entry(record.id.clone()).or_default().push(record);
+        } else {
+            kept.push(record);
+        }
+    }
+    let mut unjudged = Vec::new();
+    for (id, mut copies) in shared {
+        let fork_prefix = format!("{id}-fork-");
+        // A branch keeps the id it was first filed under, even once the other
+        // copy is gone.
+        for record in &mut copies {
+            if let Some(filed) =
+                filed_as(debts, record).filter(|filed| filed.starts_with(&fork_prefix))
+            {
+                record.id = filed.to_string();
+            }
+        }
+        let (branches, plain): (Vec<_>, Vec<_>) =
+            copies.into_iter().partition(|record| record.id != id);
+        let mut slots: BTreeMap<String, Vec<SessionRecord>> = BTreeMap::new();
+        for record in branches {
+            slots.entry(record.id.clone()).or_default().push(record);
+        }
+        let mut plain = plain;
+        if let Some(position) = plain
+            .iter()
+            .position(|record| filed_as(debts, record) == Some(id.as_str()))
+        {
+            let holder = plain.remove(position);
+            plain.insert(0, holder);
+        }
+        let mut rest = plain.into_iter();
+        if let Some(holder) = rest.next() {
+            let holder_path = holder.absolute_path.clone();
+            slots.entry(id.clone()).or_default().push(holder);
+            for mut record in rest {
+                match copy_relation(&record.absolute_path, &holder_path) {
+                    Ok(CopyRelation::Diverged(line)) => {
+                        record.id = format!("{fork_prefix}{}", &line[..8]);
+                    }
+                    Ok(_) => {}
+                    // Gone since the scan: the ordinary vanished-source path
+                    // answers for it.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        unjudged.push(record);
+                        continue;
+                    }
+                }
+                slots.entry(record.id.clone()).or_default().push(record);
+            }
+        }
+        for copies in slots.into_values() {
+            // The ordinary case, one file per id, reads nothing here.
+            if copies.len() < 2 {
+                kept.extend(copies);
+                continue;
+            }
+            let contained: Vec<bool> = copies
+                .iter()
+                .map(|record| {
+                    copies.iter().any(|other| {
+                        matches!(
+                            copy_relation(&record.absolute_path, &other.absolute_path),
+                            Ok(CopyRelation::FirstIsPrefix)
+                        )
+                    })
+                })
+                .collect();
+            kept.extend(
+                copies
+                    .into_iter()
+                    .zip(contained)
+                    .filter_map(|(record, contained)| (!contained).then_some(record)),
+            );
+        }
+    }
+    (kept, unjudged)
 }
 
 fn state_key(record: &SessionRecord) -> String {

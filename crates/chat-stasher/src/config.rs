@@ -113,6 +113,12 @@ pub struct Config {
     /// does not exist still probes as missing and still reports an unknown
     /// session count, never `0`.
     pub harness_roots: BTreeMap<String, String>,
+    /// Additional homes of a tool, scanned **beside** its normal store, keyed
+    /// by registry harness id: `codex = ["~/.other-codex-home"]`. Each entry is
+    /// what the tool's own home variable (`CODEX_HOME`) would name, so a Codex
+    /// entry brings both its `sessions/` and `archived_sessions/`. A declared
+    /// home that is missing or unreadable makes the count unknown, never `0`.
+    pub harness_extra_roots: BTreeMap<String, Vec<String>>,
     /// Local rustic repository that `push`/`read` operate on.
     ///
     /// Default: `$XDG_DATA_HOME/chat-stasher/repo` (falls back to
@@ -715,6 +721,16 @@ impl Config {
             .filter(|value| !value.is_empty())
     }
 
+    /// The additional homes the user declared for registry harness `id`
+    /// (`[harness_extra_roots]`). Empty when none were declared.
+    pub fn extra_harness_roots(&self, id: &str) -> &[String] {
+        self.harness_extra_roots
+            .get(id)
+            .map(Vec::as_slice)
+            // reason: no key in the table is the user declaring no extra home, a fact and not an unknown
+            .unwrap_or_default()
+    }
+
     /// Write a documented, commented template config file if one does not
     /// already exist. Never overwrites an existing file.
     ///
@@ -1136,6 +1152,27 @@ impl Config {
         }
         for id in bad_harness_roots {
             self.harness_roots.remove(&id);
+        }
+
+        // A relative entry would resolve against whatever directory the
+        // scheduled job happens to start in, so only absolute homes are taken.
+        for (id, homes) in &mut self.harness_extra_roots {
+            homes.retain_mut(|home| match expand_and_verify(home) {
+                Ok(path) if path.is_absolute() => {
+                    *home = path.to_string_lossy().into_owned();
+                    true
+                }
+                Ok(_) => {
+                    problems.push(format!(
+                        "harness_extra_roots.{id}: an entry must be an absolute path (or start with `~/`)"
+                    ));
+                    false
+                }
+                Err(e) => {
+                    problems.push(format!("harness_extra_roots.{id}: {e}"));
+                    false
+                }
+            });
         }
 
         for (name, dest) in &mut self.destinations {
@@ -2195,6 +2232,16 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# chat-stasher configuration
 # cursor = "~/.config/Cursor/User/globalStorage/state.vscdb"
 # grok = "~/.grok/sessions/session_search.sqlite"
 # opencode = "~/.local/share/opencode/opencode.db"
+
+# ---------------------------------------------------------------- harness_extra_roots
+# A second (third, ...) home of a tool, scanned IN ADDITION to the normal one:
+# for example another CODEX_HOME that some other program runs Codex with. Each
+# entry is the home directory itself, so a Codex entry brings its sessions/ and
+# archived_sessions/. A listed home that is missing or unreadable makes that
+# tool's count "unknown", never 0. The tool still has to be "on" in [sources].
+#
+# [harness_extra_roots]
+# codex = ["~/path/to/another-codex-home"]
 
 # ---------------------------------------------------------------- destinations
 # Named destinations. Declare as many as you keep copies in. Each one is a

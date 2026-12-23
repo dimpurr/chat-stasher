@@ -2042,6 +2042,12 @@ pub fn root_presence(config: &Config, harness: &RegistryHarness) -> RootPresence
             root.paths.cell_for(platform),
         );
     }
+    candidates.extend(
+        config
+            .extra_harness_roots(&harness.id)
+            .iter()
+            .map(|home| expand_tilde(home)),
+    );
     let mut unknown = candidates.is_empty();
     for path in &candidates {
         match fs::metadata(path) {
@@ -2260,7 +2266,8 @@ fn probe_harness(
     machine: &str,
     report: &mut ScanReport,
 ) -> HarnessProbe {
-    if h.source_roots.is_empty() {
+    let extra_homes = config.extra_harness_roots(&h.id);
+    if h.source_roots.is_empty() && extra_homes.is_empty() {
         return probe_harness_single(config, h, platform, machine, report);
     }
 
@@ -2445,6 +2452,46 @@ fn probe_harness(
         let _ = cell;
         subprobes.push(probe);
         subprobe_root_ids.push(root.id.clone());
+    }
+    // `[harness_extra_roots]`: every declared home is one more copy of this
+    // entry's whole layout. Rows are named by position (`extra-1`), never by
+    // path, because a path can carry a username.
+    for (index, home) in extra_homes.iter().enumerate() {
+        let label = format!("extra-{}", index + 1);
+        let probed: Vec<PathBuf> = subprobes
+            .iter()
+            .filter_map(|probe| probe.root.as_deref())
+            .filter_map(|root| fs::canonicalize(root).ok())
+            .collect();
+        let family = probe_extra_home(
+            config,
+            h,
+            platform,
+            machine,
+            &expand_tilde(home),
+            &label,
+            &probed,
+        );
+        for (row_id, primary_shaped, movable, probe, local) in family {
+            if primary_probeable {
+                source_rows.push(source_root_row(
+                    row_id.clone(),
+                    false,
+                    if primary_shaped {
+                        family_movable
+                    } else {
+                        movable
+                    },
+                    &probe,
+                    &local,
+                ));
+            }
+            total.records.extend(local.records);
+            total.missing_roots.extend(local.missing_roots);
+            total.indeterminate_roots.extend(local.indeterminate_roots);
+            subprobes.push(probe);
+            subprobe_root_ids.push(row_id);
+        }
     }
     let any_unknown = subprobes.iter().any(HarnessProbe::not_probed_p)
         || subprobes
@@ -2633,6 +2680,140 @@ fn probe_harness(
             .collect(),
         note,
     }
+}
+
+/// One probed root of a declared extra home: row id, whether it has the shape
+/// of the entry's primary store, movability, its probe and what it found.
+type ExtraRootProbe = (String, bool, bool, HarnessProbe, ScanReport);
+
+/// Probe one `[harness_extra_roots]` home: the entry's primary store and every
+/// source root, each re-anchored at `home` the way the tool's own home
+/// variable would move it, with the same provenance and movability the default
+/// home's roots carry.
+///
+/// A home that cannot be looked at, or that holds none of the layout's
+/// directories, yields one `Indeterminate` root: the user declared that there
+/// is something there, so finding nothing is an unknown and never a zero.
+/// `probed` names the canonical roots already walked, so a home declared twice
+/// (or naming the default one) is not walked twice.
+fn probe_extra_home(
+    config: &Config,
+    h: &RegistryHarness,
+    platform: &str,
+    machine: &str,
+    home: &Path,
+    label: &str,
+    probed: &[PathBuf],
+) -> Vec<ExtraRootProbe> {
+    let unknown = |note: String| {
+        let probe = HarnessProbe {
+            id: h.id.clone(),
+            display_name: h.display_name.clone(),
+            root: Some(home.to_path_buf()),
+            confidence: Confidence::Unascertained,
+            state: ProbeState::Indeterminate,
+            unverified_roots: Vec::new(),
+            source_roots: Vec::new(),
+            record_count: None,
+            candidate_count: None,
+            unreadable_count: None,
+            unreadable_entry_count: None,
+            earliest: None,
+            latest: None,
+            bytes: None,
+            recognized_files: Vec::new(),
+            note,
+        };
+        let local = ScanReport {
+            indeterminate_roots: vec![home.to_path_buf()],
+            ..ScanReport::default()
+        };
+        vec![(label.to_string(), true, false, probe, local)]
+    };
+
+    let mut layout = Vec::new();
+    let entry_cells = std::iter::once((label.to_string(), None, &h.paths)).chain(
+        h.source_roots
+            .iter()
+            .map(|root| (format!("{}@{label}", root.id), Some(root), &root.paths)),
+    );
+    for (row_id, root, cells) in entry_cells {
+        let Some(cell) = cells.cell_for(platform) else {
+            continue;
+        };
+        let rebased = match (cell.env_override.as_deref(), cell.format.as_str()) {
+            (Some(_), format) if format != "sqlite" => root_under_home(cell, home.as_os_str()),
+            _ => None,
+        };
+        let Some((path, false)) = rebased else {
+            return unknown(
+                "harness_extra_roots is not supported for this tool; count unknown, not 0"
+                    .to_string(),
+            );
+        };
+        layout.push((row_id, root, cells, path));
+    }
+    if let Err(error) = fs::read_dir(home) {
+        return unknown(format!(
+            "declared extra home cannot be read ({}); count unknown, not 0",
+            error.kind()
+        ));
+    }
+
+    let mut out = Vec::new();
+    for (row_id, root, cells, path) in layout {
+        if fs::canonicalize(&path).is_ok_and(|canonical| probed.contains(&canonical)) {
+            continue;
+        }
+        let mut one = h.clone();
+        one.paths = cells.clone();
+        // The exported home variable names the default home's replacement; it
+        // must not pull a declared extra home back onto that one.
+        for cell in [
+            &mut one.paths.macos,
+            &mut one.paths.linux,
+            &mut one.paths.windows,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cell.env_override = None;
+        }
+        one.source_roots.clear();
+        let mut root_config = config.clone();
+        root_config
+            .harness_roots
+            .insert(h.id.clone(), path.to_string_lossy().into_owned());
+        let mut local = ScanReport::default();
+        let mut probe = probe_harness_single(&root_config, &one, platform, machine, &mut local);
+        probe.note = probe.note.replace(
+            &format!("config harness_roots.{}; ", h.id),
+            &format!("config harness_extra_roots.{}; ", h.id),
+        );
+        if let Some(root) = root {
+            for record in &mut local.records {
+                crate::provenance::merge(&mut record.provenance, &root.provenance);
+                record.movable_root = root.movable;
+                if let Some(facts) = record.session_dir.as_mut() {
+                    facts.root_id = Some(root.id.clone());
+                }
+            }
+        }
+        out.push((
+            row_id,
+            root.is_none(),
+            root.is_some_and(|root| root.movable),
+            probe,
+            local,
+        ));
+    }
+    if !out.is_empty() && out.iter().all(|row| row.3.state == ProbeState::Missing) {
+        return unknown(
+            "declared extra home holds none of the tool's session directories; count unknown, not 0"
+                .to_string(),
+        );
+    }
+    out
 }
 
 /// Build one [`SourceRootProbe`] row from a root's own subprobe and the same
@@ -4300,6 +4481,13 @@ fn path_kind(md: &fs::Metadata) -> &'static str {
 fn root_from_env_override(cell: &RegistryCell) -> Option<(PathBuf, bool)> {
     let variable = cell.env_override.as_deref()?;
     let value = env::var_os(variable).filter(|value| !value.is_empty())?;
+    root_under_home(cell, &value)
+}
+
+/// Where `cell`'s store is when the variable named by its `env_override` holds
+/// `value`. Shared by the exported variable and by a declared extra home.
+fn root_under_home(cell: &RegistryCell, value: &std::ffi::OsStr) -> Option<(PathBuf, bool)> {
+    let variable = cell.env_override.as_deref()?;
     if variable == "OPENCODE_DB" {
         let value = PathBuf::from(value);
         if value == Path::new(":memory:") {

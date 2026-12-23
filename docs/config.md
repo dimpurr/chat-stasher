@@ -84,6 +84,23 @@ opencode = "~/.local/share/opencode/opencode.db"
 
 [support.md](support.md) lists the path the registry uses for each tool and system.
 
+## `[harness_extra_roots]`
+
+Homes of a tool that are scanned **in addition to** its normal store. Use it when another program runs the tool with a home of its own, for example a second `CODEX_HOME`:
+
+```toml
+[harness_extra_roots]
+codex = ["~/path/to/another-codex-home"]
+```
+
+- Each entry is the home directory itself, what the tool's home variable would name. A Codex entry brings its `sessions/` and `archived_sessions/`, and moving a thread between the two behaves as in the default home.
+- The default store, `[harness_roots]` and `CODEX_HOME` keep working as before. An exported `CODEX_HOME` moves the default home only, never a home listed here.
+- A listed home that is missing, unreadable or holds neither directory makes that tool's count **unknown** (shown as a lower bound beside the other roots), never `0`.
+- The same rollout in two places is one session when the copies are identical or one is a shorter beginning of the other. Copies that have diverged are two sessions: one keeps the rollout's id, the other is archived as `<id>-fork-<8 hex>`. Neither is appended to the other.
+- Entries must be absolute or start with `~/`.
+- The list does not turn a tool on: it still needs `"on"` under `[sources]` (or a `[harness_roots]` path).
+- Supported for tools whose registry entry names a home variable and keeps one file per session (Codex is the tested case). For any other tool the entry is reported as unknown, not ignored.
+
 ## `[destinations.<name>]`
 
 One table per place a copy of your archive lives. Each is a **full copy with its own key**, never a share of one. Setup for each kind is in [destinations.md](destinations.md).
