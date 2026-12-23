@@ -400,7 +400,7 @@ digest (HMAC-SHA256, over a domain- and platform-separated message) of the
 platform's stable account id, computed in the extension with a random
 32-byte salt that is generated once per install, kept in `storage.local`, and
 never synced (`apps/extension/lib/account-fingerprint.ts:156-191`,
-`:198-222`). It exists so a capture made after an account switch is
+`:241-265`). It exists so a capture made after an account switch is
 distinguishable from one made before it, which the identity above cannot always
 do. Two limits are worth stating rather than leaving to be discovered: the
 fingerprint value is not the input id, and no email is ever used as input, so

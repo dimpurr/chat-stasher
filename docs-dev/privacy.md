@@ -272,7 +272,7 @@ is, the conversation itself (`apps/extension/entrypoints/background.ts:269-272`;
 **account fingerprint** beside the identity described below: not the account id
 and not an email, but a keyed digest of the platform's account id, computed
 in the extension with a random per-install salt
-(`apps/extension/lib/account-fingerprint.ts:422-441`;
+(`apps/extension/lib/account-fingerprint.ts:465-484`;
 `apps/extension/lib/contract.ts:1334-1343`). Its purpose is to make two accounts
 distinguishable in your archive; unlike the identity, it cannot be turned back
 into the account id, and when no account id is available the bundle says so
