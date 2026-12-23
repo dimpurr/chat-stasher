@@ -160,14 +160,22 @@ A successful pass ends with `result: COMPLETED` (a new snapshot) or `result: NOO
 
 ## The weekly stage clean-up (optional)
 
-The stage keeps a full local copy of everything it has sealed, so it only grows. A second, optional timer removes staged copies once **every** declared destination proves it holds those exact bytes:
+The stage keeps sealed shard bodies until an optional clean-up proves they are archived. A second timer can remove them:
 
 ```sh
 chat-stasher reclaim-stage --stage ~/stash/chat-stasher/stage           # dry run: shows what it would remove
 chat-stasher schedule install --unit reclaim-stage --stage ~/stash/chat-stasher/stage
 ```
 
-It runs weekly, on Sunday at 03:17 local time on macOS, and around then on Linux (with up to 15 minutes of random delay). It is one timer for all destinations, so it takes no `--destination`. If any destination cannot be reached or does not hold a session, nothing is removed that week. The reason is in its log (`reclaim-stage.log`), and it is also what `chat-stasher status` and `doctor` report: a blocked clean-up names the destination it waits for and how much it holds back, and the menu bar app posts a system notification once it has been blocked twice in a row. `schedule install --unit reclaim-stage` warns on the spot when a declared destination is pushed by no installed hourly timer — a destination that never receives pushes keeps the clean-up blocked for the whole machine.
+It runs weekly, on Sunday at 03:17 local time on macOS, and around then on Linux (with up to 15 minutes of random delay). It is one timer for all destinations, so it takes no `--destination`.
+
+Each destination's health comes from this machine's last recorded successful push. A push within its threshold is **healthy**; a push older than the threshold is **degraded** (`lagging` in JSON). No push on record is also degraded (`never-pushed` in JSON); it does not prove a push never happened, since older versions did not keep this record. The default threshold is seven days, configurable with `[reclaim] degrade_after_days` or a per-destination `degrade_after_days`. A successful push restores healthy status. Health is based on push age, not a live reachability check; degraded destinations still receive pushes.
+
+The clean-up consults every healthy destination and, fail-safe, any destination whose push record is unreadable (health `unknown`). It does not consult degraded destinations. Each consulted destination must prove every candidate's shard count, bytes and SHA-256 against the stage. If there are candidates but no destination left to prove, or any required proof fails or cannot be read completely, the entire run is blocked: it deletes nothing and exits `1`. An enabled mirror of a consulted destination can also hold a run back until its completed copy covers the proof snapshot. A dry run removes nothing; use `reclaim-stage --apply` to remove proven bodies.
+
+`reclaim-stage` lists each destination's health and proof role. Its log (`reclaim-stage.log`), `chat-stasher status`, `doctor`, and the menu bar app surface the clean-up and destination alerts. A blocked clean-up reports its reason and known hold-back; the reclaim alert turns red and the menu bar app posts a system notification once it has been blocked for two consecutive runs — the threshold is the `BLOCKED_STREAK_ALARM` constant, and a successful run resets the streak (a refused run, which ended before the destinations were consulted, counts toward it instead). The destination whose push no installed hourly timer covers is reported by `status` and `doctor` (a declared destination with no scheduled push stays degraded and is never consulted, so the clean-up stays blocked on its account), and `schedule install --unit run-once` warns at install time when the timer it just wrote does not push every declared destination. Repair its push or remove the destination from the config if it is no longer wanted.
+
+The stage-cap alarm defaults to **10 GiB** of shard-body bytes in the sessions tree, excluding metadata. Above the cap, `reclaim-stage` warns and `status`, `doctor`, and the menu bar show an alert. Set `[reclaim] stage_cap_bytes` to change the threshold. It is an alarm only: it does not block collection or clean-up and does not force a reclaim. If the stage cannot be measured, its size is unknown, not zero.
 
 Run the dry run by hand first, so you see what it would do.
 

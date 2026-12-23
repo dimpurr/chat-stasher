@@ -33,7 +33,7 @@ chat-stasher <command> --help
 | [`overview`](#overview) | Machine × tool activity matrix, in the terminal or as JSON | No |
 | [`index`](#index) | Builds, checks or deletes the local full-text index | Local index |
 | [`cache`](#cache) | Shows or clears the local body cache | Local cache (`clear`) |
-| [`reclaim-stage`](#reclaim-stage) | Removes staged copies every destination proves it holds | Stage (with `--apply`) |
+| [`reclaim-stage`](#reclaim-stage) | Removes staged copies after the health-gated proof | Stage (with `--apply`) |
 | [`prune-orphans`](#prune-orphans) | Reports the archive packs no index file names | No |
 | [`mirror`](#mirror) | Keeps a byte-exact local copy of one declared destination's repository | Mirror copy under the data directory (see [config.md](config.md#mirror)) |
 | [`install-native-host`](#install-native-host) | Registers the browser host | Browser manifests, config |
@@ -260,7 +260,7 @@ keeps the original data in place.
 
 ### `reclaim-stage`
 
-Removes staged copies, but only for sessions that **every** declared destination proves it holds, byte for byte. An unreachable destination blocks it. On a machine whose `[mirror]` is enabled it is also hold-back gated by the copy: a session is refused — `not-mirrored` — until the mirror's completed-round record holds the proof's snapshot closure-complete, so a completed `mirror sync` round is what frees it (the mirror rows name the count it holds back).
+Removes staged copies only after every healthy destination and every destination with unknown health proves it holds each candidate, byte for byte. Degraded destinations are not consulted; if candidates exist, at least one destination must prove. A failed or incomplete required proof blocks the entire run. See [the weekly stage clean-up](schedule.md#the-weekly-stage-clean-up-optional) for health and the stage-cap alarm. If an enabled `[mirror]` copies a consulted destination, the run is also hold-back gated by the copy: a session is refused — `not-mirrored` — until the mirror's completed-round record holds the proof's snapshot closure-complete, so a completed `mirror sync` round is what frees it (the mirror rows name the count it holds back).
 
 | Flag | Meaning |
 |---|---|
@@ -422,7 +422,7 @@ and `matched` is `null` rather than a count — so a caller that reads `matched`
 an integer fails here instead of being handed a `0` that was never measured.
 `--scan` answers such a query by matching the conversations themselves.
 
-Without `--text`, search reads metadata only and never downloads a conversation. It walks **every snapshot** of a machine — not just the newest one — so a session whose local bodies have been reclaimed (`reclaim-stage` deletes them once every destination has proved it holds them) is still found, reported against the snapshot that actually holds it. The run says `snapshots scanned: N of M`, and names the shortfall when there is one (`2 of 3, 1 unreadable`); a snapshot that could not be walked is a set of sessions that was never looked for, so `not in this destination`, exit `1`, is printed only when all M were walked, and anything less is exit `3` — an unknown, never a negative.
+Without `--text`, search reads metadata only and never downloads a conversation. It walks **every snapshot** of a machine — not just the newest one — so a session whose local bodies have been reclaimed (`reclaim-stage` deletes them after the required destinations have proved they hold them) is still found, reported against the snapshot that actually holds it. The run says `snapshots scanned: N of M`, and names the shortfall when there is one (`2 of 3, 1 unreadable`); a snapshot that could not be walked is a set of sessions that was never looked for, so `not in this destination`, exit `1`, is printed only when all M were walked, and anything less is exit `3` — an unknown, never a negative.
 
 A session whose dates are unknown is listed separately, never dropped. While any remain and a date filter is active, "0 matched" exits `3`, not `1`.
 

@@ -261,7 +261,7 @@ Most Linux and Windows tool paths come from each tool's source code or documenta
 | Other S3-compatible services (`opendal:s3`) | Same options as R2. Not tested. |
 | A rustic REST server (`rest:…`) | Accepted by the config. Not verified. |
 
-Setup for each is in [destinations.md](destinations.md).
+Setup for each is in [destinations.md](destinations.md). For this machine’s destination health, clean-up blocks, and stage-cap alerts, use `chat-stasher status`, `doctor`, or the menu bar app. [The weekly stage clean-up](schedule.md#the-weekly-stage-clean-up-optional) explains the health states and what they mean for reclamation.
 
 ## The browser extension
 
