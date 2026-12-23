@@ -1,4 +1,4 @@
-**27 platforms.** Local AI tools, agent platforms, and web chats.
+**28 platforms.** Local AI tools, agent platforms, and web chats.
 
 | Surface | Platform | Status | Last verified |
 |---|---|---|---|
@@ -7,6 +7,7 @@
 | Local | Gemini CLI | verified end-to-end | 2026-09-25 |
 | Local | Google Antigravity | verified end-to-end | 2026-10-03 |
 | Local | opencode | verified end-to-end | 2026-09-25 |
+| Local | Kilo | supported | - |
 | Agent platform | OpenClaw | supported | - |
 | Agent platform | Hermes Agent | verified end-to-end | 2026-10-06 |
 | Local | Cursor | verified end-to-end | 2026-09-25 |

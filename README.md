@@ -161,7 +161,7 @@ The first line is the verdict, for example `[run-once] Healthy: last run 12 minu
 These tables are generated from the registry that ships inside the CLI and from the extension's own platform list, so they cannot drift from what the scanner reads and what the extension captures. **Supported** means a scanner path is documented or the extension captures that tool. **Experimental** means the platform is enabled in the development build only. A date in **Last verified** appears only where a real session was archived end to end on a maintainer's machine, with the date of that check recorded; every other row shows a dash, because these tools change their storage without notice and a permanent checkmark would be a claim nobody has re-made. For local tools, the full table scopes a verification to the OS where it was run; other OS cells keep their own confidence-based status. A date older than 90 days is shown as **needs re-check (DATE)** instead — the recorded run is real, but it has been long enough that nothing should rely on it being still true.
 
 <!-- support-matrix:short:start -->
-**27 platforms.** Local AI tools, agent platforms, and web chats.
+**28 platforms.** Local AI tools, agent platforms, and web chats.
 
 | Surface | Platform | Status | Last verified |
 |---|---|---|---|
@@ -170,6 +170,7 @@ These tables are generated from the registry that ships inside the CLI and from 
 | Local | Gemini CLI | verified end-to-end | 2026-09-25 |
 | Local | Google Antigravity | verified end-to-end | 2026-10-03 |
 | Local | opencode | verified end-to-end | 2026-09-25 |
+| Local | Kilo | supported | - |
 | Agent platform | OpenClaw | supported | - |
 | Agent platform | Hermes Agent | verified end-to-end | 2026-10-06 |
 | Local | Cursor | verified end-to-end | 2026-09-25 |
