@@ -719,11 +719,14 @@ fn strip_parts(message: &Value) -> Value {
     }
 }
 
-/// Does this session id belong to the opencode snapshot source? Only opencode
-/// sessions assemble in this module (D5: opencode first); every other
+/// Does this session id belong to the opencode snapshot layout? Only opencode
+/// and its fork Kilo assemble in this module (D5: opencode first); every other
 /// harness keeps its raw-concat growth-log body.
 pub fn harness_is_opencode(session_id: &str) -> bool {
-    crate::sidecar::infer_harness(session_id).as_deref() == Some("opencode")
+    matches!(
+        crate::sidecar::infer_harness(session_id).as_deref(),
+        Some("opencode" | "kilo")
+    )
 }
 
 /// The native opencode session id (the part after the second dot of

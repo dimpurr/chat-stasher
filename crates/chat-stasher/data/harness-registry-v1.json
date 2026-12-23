@@ -477,6 +477,37 @@
       }
     },
     {
+      "id": "kilo",
+      "display_name": "Kilo",
+      "dev_priority": "normal",
+      "paths": {
+        "macos": {
+          "template": "$XDG_DATA_HOME/kilo/kilo.db",
+          "env_override": "KILO_DB",
+          "format": "sqlite",
+          "confidence": "measured-locally",
+          "source": "measured locally on macOS, read-only, 2026-12-23: ~/.local/share/kilo/kilo.db with project/session/message/part columns identical to opencode.db; @kilocode/cli 7.8.3 reads KILO_DB (absolute, or relative to its data directory)"
+        },
+        "linux": {
+          "template": "$XDG_DATA_HOME/kilo/kilo.db",
+          "env_override": "KILO_DB",
+          "format": "sqlite",
+          "confidence": "unascertained",
+          "source": "unverified: no install of Kilo on this platform has been measured"
+        },
+        "windows": {
+          "template": "$XDG_DATA_HOME/kilo/kilo.db",
+          "env_override": "KILO_DB",
+          "format": "sqlite",
+          "confidence": "unascertained",
+          "source": "unverified: no install of Kilo on this platform has been measured"
+        }
+      },
+      "notes": "A fork of opencode (@kilocode/cli), read by the opencode reader under its own source id. Kilo's additional tables kilo_board, kilo_board_message, kilo_continuation_intent and kilo_session_billing are not collected. The event table is trimmed by local jobs and is not read.",
+      "seal_policy": "not-applicable",
+      "seal_source": "single SQLite database in WAL mode, not an append-only jsonl: no active file to rename"
+    },
+    {
       "id": "openclaw",
       "display_name": "OpenClaw",
       "product_group": "agent-platforms",

@@ -347,6 +347,7 @@ const DEDICATED_PROBER: &[(&str, &str)] = &[
 /// raw whole-file copy of a live database.
 const SQLITE_WITH_READER: &[&str] = &[
     "opencode",
+    "kilo",
     "hermes-agent",
     "cursor",
     "grok",

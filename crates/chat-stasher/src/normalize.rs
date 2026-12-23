@@ -317,6 +317,7 @@ fn harness_has_a_reader(harness: &str) -> bool {
             | "google-antigravity"
             | "kimi-code"
             | "opencode"
+            | "kilo"
             | "openclaw"
             | "hermes-agent"
             | "cursor"
@@ -374,7 +375,7 @@ fn normalize_value(harness: &str, value: &Value, conversation: &mut Conversation
         "gemini-cli" => gemini_cli::document(value, conversation),
         "google-antigravity" => antigravity::normalize_line(value, conversation),
         "kimi-code" => kimi_code::record_or_count(value, conversation),
-        "opencode" => opencode::normalize_session(value, conversation),
+        "opencode" | "kilo" => opencode::normalize_session(value, conversation),
         "openclaw" => openclaw::normalize_session(value, conversation),
         "hermes-agent" => hermes_agent::normalize_session(value, conversation),
         "cursor" => cursor::normalize_session(value, conversation),

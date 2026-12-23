@@ -135,6 +135,7 @@ const CODING_AGENT_HARNESSES: &[&str] = &[
     "github-copilot-cli",
     "google-antigravity",
     "kimi-code",
+    "kilo",
     "opencode",
     "openclaw",
     "zed",

@@ -15,6 +15,9 @@ pub enum HarnessSource {
     GeminiCli,
     GoogleAntigravity,
     OpenCode,
+    /// Kilo, a fork of opencode: the same SQLite session tables in its own
+    /// database, read by the same reader under its own source id.
+    Kilo,
     OpenClaw,
     HermesAgent,
     Cursor,
@@ -69,6 +72,7 @@ impl HarnessSource {
             HarnessSource::GeminiCli => "gemini-cli",
             HarnessSource::GoogleAntigravity => "google-antigravity",
             HarnessSource::OpenCode => "opencode",
+            HarnessSource::Kilo => "kilo",
             HarnessSource::OpenClaw => "openclaw",
             HarnessSource::HermesAgent => "hermes-agent",
             HarnessSource::Cursor => "cursor",
@@ -99,6 +103,7 @@ impl HarnessSource {
             "gemini-cli" => Some(HarnessSource::GeminiCli),
             "google-antigravity" => Some(HarnessSource::GoogleAntigravity),
             "opencode" => Some(HarnessSource::OpenCode),
+            "kilo" => Some(HarnessSource::Kilo),
             "openclaw" => Some(HarnessSource::OpenClaw),
             "hermes-agent" => Some(HarnessSource::HermesAgent),
             "cursor" => Some(HarnessSource::Cursor),

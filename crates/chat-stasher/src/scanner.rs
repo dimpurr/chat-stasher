@@ -3063,7 +3063,7 @@ fn probe_harness_single(
                             probe.note = format!(
                                 "{env_note}SQLite read-only enumeration of {expected} (bytes include .db+-wal+-shm); before filter {candidate_count} / after {count} sessions"
                             );
-                            if h.id == "opencode" {
+                            if h.id == "opencode" || h.id == "kilo" {
                                 match enumerate_opencode_sessions(&root) {
                                     Ok(rows) => {
                                         let records: Vec<SessionRecord> = rows
@@ -4488,7 +4488,7 @@ fn root_from_env_override(cell: &RegistryCell) -> Option<(PathBuf, bool)> {
 /// `value`. Shared by the exported variable and by a declared extra home.
 fn root_under_home(cell: &RegistryCell, value: &std::ffi::OsStr) -> Option<(PathBuf, bool)> {
     let variable = cell.env_override.as_deref()?;
-    if variable == "OPENCODE_DB" {
+    if variable == "OPENCODE_DB" || variable == "KILO_DB" {
         let value = PathBuf::from(value);
         if value == Path::new(":memory:") {
             return Some((value, true));
@@ -4497,7 +4497,13 @@ fn root_under_home(cell: &RegistryCell, value: &std::ffi::OsStr) -> Option<(Path
             if value.is_absolute() {
                 value
             } else {
-                xdg_data_home().join(value)
+                // Kilo hangs a relative name below its own data
+                // directory; opencode's resolution is left as it was.
+                if variable == "KILO_DB" {
+                    xdg_data_home().join("kilo").join(value)
+                } else {
+                    xdg_data_home().join(value)
+                }
             },
             true,
         ));

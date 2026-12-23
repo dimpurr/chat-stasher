@@ -13,6 +13,7 @@ One page per source chat-stasher can archive: what it is, what we collect from i
 | [Gemini CLI](gemini-cli.md) | cli | verified end-to-end | 2026-09-25 |
 | [Google Antigravity](google-antigravity.md) | cli, ide, desktop app | verified end-to-end | 2026-10-03 (macOS) |
 | [opencode](opencode.md) | cli | verified end-to-end | 2026-09-25 |
+| [Kilo](kilo.md) | cli | supported | not yet verified end to end |
 | [OpenClaw](openclaw.md) | cli | supported | not yet verified end to end |
 | [Hermes Agent](hermes-agent.md) | cli | verified end-to-end | 2026-10-06 (macOS) |
 | [Cursor](cursor.md) | ide | verified end-to-end | 2026-09-25 |

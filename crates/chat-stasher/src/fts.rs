@@ -596,7 +596,7 @@ pub fn extract_index_document_for(harness: &str, raw: &[u8]) -> Result<DocText> 
             // CLI's SQLite row and the browser extension's bundle), and handing
             // a CLI export to the bundle reader is how a session came back
             // "indexed" with an empty body.
-            match export_reader(&text).and_then(|reader| reader_document(&reader, &text)) {
+            match export_reader(harness, &text).and_then(|reader| reader_document(&reader, &text)) {
                 Some(document) => document,
                 None => structural_walk(harness, &text, shape),
             }
@@ -675,6 +675,7 @@ const HARNESS_SOURCE_FORMATS: &[(&str, &str)] = &[
     ("gemini-cli", "json"),
     ("google-antigravity", "jsonl"),
     ("opencode", FORMAT_SQLITE),
+    ("kilo", FORMAT_SQLITE),
     ("openclaw", FORMAT_SQLITE),
     ("hermes-agent", FORMAT_SQLITE),
     ("cursor", FORMAT_SQLITE),
@@ -774,10 +775,13 @@ fn export_schema(value: &serde_json::Value) -> Option<&str> {
 /// needs, and it is written into the shard by the same code that read it
 /// (`sqlite_probe.rs`). `None` for a table no reader of this build knows, so
 /// the caller keeps the id's harness rather than inventing one.
-fn export_reader(raw: &str) -> Option<String> {
+fn export_reader(harness: &str, raw: &str) -> Option<String> {
     let first = raw_non_blank_lines(raw).next()?;
     let value = serde_json::from_str::<serde_json::Value>(first).ok()?;
     match export_schema(&value)? {
+        // Kilo is a fork of opencode and is exported by the same reader, so
+        // the schema names the shape, not the producer: the id does that.
+        "chat-stasher.opencode.session.v1" if harness == "kilo" => Some("kilo".to_string()),
         "chat-stasher.opencode.session.v1" => Some("opencode".to_string()),
         "chat-stasher.openclaw.session.v1" => Some("openclaw".to_string()),
         "chat-stasher.hermes-agent.session.v1" => Some("hermes-agent".to_string()),
@@ -2398,6 +2402,15 @@ mod tests {
             .contains("refusing to adopt a non-empty unmarked FTS directory"));
     }
 
+    /// L1: the export schema says `opencode` for a Kilo body too (one reader
+    /// writes both), so it must not relabel the session the id names.
+    #[test]
+    fn a_kilo_export_keeps_the_kilo_reader() {
+        let body = r#"{"schema":"chat-stasher.opencode.session.v1","session":{"id":"s1"},"messages":[],"orphan_parts":[]}"#;
+        assert_eq!(export_reader("kilo", body).as_deref(), Some("kilo"));
+        assert_eq!(export_reader("opencode", body).as_deref(), Some("opencode"));
+    }
+
     /// A build that meets an index file another process has created but not yet
     /// filled in must adopt it and finish.
     ///
@@ -2777,6 +2790,12 @@ mod tests {
             (
                 "opencode",
                 br#"{"schema":"chat-stasher.opencode.session.v1","session":{"id":"s1","time_created":1770000000000,"time_updated":1770000000001},"messages":[{"id":"m1","session_id":"s1","time_created":1770000000000,"time_updated":1770000000000,"data":{"role":"user"},"parts":[{"id":"p1","message_id":"m1","session_id":"s1","time_created":1770000000000,"time_updated":1770000000000,"data":{"type":"text","text":"synthetic question"}}]}],"orphan_parts":[]}"#,
+                Expected::Text("synthetic question"),
+            ),
+            (
+                // Kilo's export is opencode's shape under its own id.
+                "kilo",
+                br#"{"schema":"chat-stasher.opencode.session.v1","session":{"id":"s1"},"messages":[{"id":"m1","data":{"role":"user"},"parts":[{"id":"p1","data":{"type":"text","text":"synthetic question"}}]}],"orphan_parts":[]}"#,
                 Expected::Text("synthetic question"),
             ),
             (

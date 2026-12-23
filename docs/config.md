@@ -66,6 +66,7 @@ Tells the scanner where a tool keeps its sessions, when that is not where the bu
 | `cursor` | Cursor | | `continue` | Continue |
 | `grok` | Grok (xAI CLI) | | `kimi-code` | Kimi Code |
 | `grok-bot` | Grok Bot desktop app | | `hermes-agent` | Hermes Agent |
+| `kilo` | Kilo | | | |
 
 ```toml
 [harness_roots]

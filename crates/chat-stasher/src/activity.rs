@@ -636,6 +636,7 @@ const SUPPORTED_HARNESSES: &[&str] = &[
     "claude-code",
     "codex",
     "opencode",
+    "kilo",
     "cursor",
     "gemini-cli",
     "google-antigravity",
@@ -1207,7 +1208,7 @@ fn line_time(harness: &str, value: &serde_json::Value) -> LineTime {
     }
     match harness {
         "claude-code" | "codex" => top_level_timestamp(value),
-        "opencode" => opencode_time(value),
+        "opencode" | "kilo" => opencode_time(value),
         "cursor" => cursor_time(value),
         "gemini-cli" => gemini_time(value),
         "google-antigravity" => antigravity_time(value),
@@ -2401,7 +2402,7 @@ fn session_dimensions(harness: &str, lines: &[&str]) -> crate::provenance::Sessi
                 fold_cbc_event_dimensions(&mut dimensions, &record);
             }
         }
-        "opencode" => {
+        "opencode" | "kilo" => {
             // The same JSONL-shaped body as Claude Code's, one sealed export
             // envelope per line, so the same per-line loop — only the fold the
             // lines go through differs.

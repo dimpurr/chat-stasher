@@ -7,6 +7,7 @@
     "gemini-cli": "cli",
     "google-antigravity": "cli, ide, desktop app",
     "opencode": "cli",
+    "kilo": "cli",
     "openclaw": "cli",
     "hermes-agent": "cli",
     "cursor": "ide",

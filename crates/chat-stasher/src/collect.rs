@@ -2411,7 +2411,7 @@ pub fn collect_scan_report_with_relocation(
         scanned_opencode_records: scan
             .records
             .iter()
-            .filter(|record| record.source == crate::models::HarnessSource::OpenCode)
+            .filter(|record| record.sqlite_layout == Some(SqliteSessionLayout::OpenCode))
             .count(),
         scanned_cursor_records: scan
             .records

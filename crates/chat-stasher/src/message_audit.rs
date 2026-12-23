@@ -365,7 +365,7 @@ pub fn project_body(body: &[u8], meta: &BodyMetadata, key: &JoinPolicy) -> Resul
     };
     if !matches!(
         meta.harness.as_str(),
-        "claude-code" | "codex" | "opencode" | "letta"
+        "claude-code" | "codex" | "opencode" | "kilo" | "letta"
     ) {
         outcome.status = ExtractionStatus::Unsupported;
     } else if body.iter().any(|b| !b.is_ascii_whitespace()) {
@@ -405,6 +405,10 @@ pub fn project_body(body: &[u8], meta: &BodyMetadata, key: &JoinPolicy) -> Resul
     p.outcomes.push(outcome);
     Ok(p)
 }
+/// Whether `harness` writes opencode's message rows (Kilo is its fork).
+fn opencode_layout(harness: &str) -> bool {
+    matches!(harness, "opencode" | "kilo")
+}
 fn extract_records(
     v: &Value,
     position: &str,
@@ -423,7 +427,7 @@ fn extract_records(
                 .map(|a| ("/records", a))
         })
         .or_else(|| {
-            if meta.harness == "opencode" {
+            if opencode_layout(&meta.harness) {
                 v.get("messages")
                     .and_then(Value::as_array)
                     .map(|a| ("/messages", a))
@@ -552,7 +556,7 @@ fn extract_event(
                 event_time(v.get("timestamp"), "timestamp", false),
             )
         }
-        "opencode" => {
+        "opencode" | "kilo" => {
             let e = v.get("data").filter(|x| x.is_object()).unwrap_or(v);
             if !matches!(e["role"].as_str(), Some("assistant" | "user" | "system")) {
                 return None;
@@ -642,7 +646,7 @@ fn extract_event(
     for (name, observed) in [
         (
             "provider",
-            if meta.harness == "opencode" {
+            if opencode_layout(&meta.harness) {
                 event.get("providerID")
             } else if meta.harness == "claude-code" {
                 v["message"].get("provider")
@@ -670,7 +674,7 @@ fn extract_event(
         ("parent", v.get("parentUuid")),
         (
             "cwd",
-            if meta.harness == "opencode" {
+            if opencode_layout(&meta.harness) {
                 event["path"].get("cwd")
             } else {
                 event.get("cwd")
@@ -680,7 +684,7 @@ fn extract_event(
             "model",
             if meta.harness == "claude-code" {
                 v["message"].get("model")
-            } else if meta.harness == "opencode" {
+            } else if opencode_layout(&meta.harness) {
                 event.get("modelID")
             } else {
                 event
