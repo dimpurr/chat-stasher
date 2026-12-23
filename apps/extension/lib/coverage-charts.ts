@@ -21,6 +21,11 @@
  *     returns `null` when there is nothing to draw — no empty axis that reads
  *     as an empty history, which is exactly the claim `coverage.months.none`
  *     exists to deny.
+ *   · Sums of counts are overflow-proof: every count is finite, but
+ *     `Number.MAX_VALUE + Number.MAX_VALUE` is `Infinity`, and an infinite
+ *     total or max would draw a month that measurably has conversations as
+ *     nothing at all (or as NaN). One common scale keeps every sum, max and
+ *     height finite without moving a single proportion.
  */
 
 /** The four things a count bar can be made of. `remainder` is the part a known total holds beyond what has been listed so far. */
@@ -41,18 +46,39 @@ export interface BarCounts {
 }
 
 /**
+ * The factor every count of one chart is scaled by when their sum would
+ * overflow. `1` — no scaling — whenever the counts can be summed as they
+ * are. Ratios are all a chart needs, so the fallback multiplies every
+ * count by the same factor: no proportion moves, and no total, max or
+ * height can leave the finite range.
+ */
+function overflowScale(counts: number[]): number {
+  let total = 0;
+  for (const count of counts) total += count;
+  if (Number.isFinite(total)) return 1;
+  // The largest count bounds every scaled count, and how many there are
+  // bounds their sum, so the scaled total stays at or below half the
+  // largest finite number — rounding cannot push it over.
+  return Number.MAX_VALUE / (2 * counts.length) / Math.max(...counts);
+}
+
+/**
  * Lay a count bar out on `width`. Exact proportions, fractional widths allowed
  * (the paint code passes them to SVG/CSS as-is), zero counts dropped so no
  * empty sliver reads as a measurement, and `[]` for a total of zero.
  */
 export function barGeometry(counts: BarCounts, width: number): BarSegmentGeometry[] {
   if (width <= 0) return [];
-  const segments: Array<{ tone: BarTone; count: number }> = ([
+  const raw = ([
     { tone: 'archived', count: Math.max(0, counts.archived) },
     { tone: 'owed', count: Math.max(0, counts.owed) },
     { tone: 'failed', count: Math.max(0, counts.failed) },
     { tone: 'remainder', count: Math.max(0, counts.remainder) },
-  ] as Array<{ tone: BarTone; count: number }>).filter((segment) => segment.count > 0);
+  ] as Array<{ tone: BarTone; count: number }>);
+  const scale = overflowScale(raw.map((segment) => segment.count));
+  const segments = raw
+    .map((segment) => ({ tone: segment.tone, count: segment.count * scale }))
+    .filter((segment) => segment.count > 0);
   const total = segments.reduce((n, segment) => n + segment.count, 0);
   if (total === 0) return [];
   // Scale, then clamp: rounding up could make the bar exceed its track, and a
@@ -117,7 +143,10 @@ export interface MonthsOptions {
 
 /** A gross-value helper callers use to decide whether the unknown column belongs on the chart at all. */
 export function unknownTimeTotal(unknown: { archived: number; pending: number }): number {
-  return Math.max(0, unknown.archived) + Math.max(0, unknown.pending);
+  const archived = Math.max(0, unknown.archived);
+  const pending = Math.max(0, unknown.pending);
+  const scale = overflowScale([archived, pending]);
+  return archived * scale + pending * scale;
 }
 
 /**
@@ -132,11 +161,22 @@ export function monthsGeometry(
   unknownTime: { archived: number; pending: number },
   options: MonthsOptions,
 ): MonthsGeometry | null {
-  const rows = months
+  const sanitized = months
     .filter((row) => row.month.length > 0)
-    .map((row) => ({ month: row.month, archived: Math.max(0, row.archived), pending: Math.max(0, row.pending) }))
+    .map((row) => ({ month: row.month, archived: Math.max(0, row.archived), pending: Math.max(0, row.pending) }));
+  const unknownRaw = { archived: Math.max(0, unknownTime.archived), pending: Math.max(0, unknownTime.pending) };
+  // One scale for every count at once — the months and the unknown
+  // bucket together — so an overflow-proof sum cannot skew one column
+  // against another.
+  const scale = overflowScale([
+    ...sanitized.flatMap((row) => [row.archived, row.pending]),
+    unknownRaw.archived,
+    unknownRaw.pending,
+  ]);
+  const rows = sanitized
+    .map((row) => ({ month: row.month, archived: row.archived * scale, pending: row.pending * scale }))
     .filter((row) => row.archived + row.pending > 0);
-  const unknown = Math.max(0, unknownTime.archived) + Math.max(0, unknownTime.pending);
+  const unknown = unknownRaw.archived * scale + unknownRaw.pending * scale;
   if (rows.length === 0 && unknown === 0) return null;
   if (options.width <= 0 || options.height <= 0) return null;
 

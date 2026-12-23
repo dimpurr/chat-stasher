@@ -123,3 +123,60 @@ describe('W149 · monthLabel', () => {
     expect(monthLabel('unlisted')).toBe('unlisted');
   });
 });
+
+describe('W149 · counts that only overflow when summed', () => {
+  it('🔴 monthly totals and max stay finite, and proportions survive', () => {
+    const out = monthsGeometry(
+      [
+        { month: '2026-01', archived: Number.MAX_VALUE, pending: Number.MAX_VALUE },
+        { month: '2026-02', archived: Number.MAX_VALUE, pending: 0 },
+      ],
+      { archived: 0, pending: 0 },
+      { width: 100, height: 40, gap: 4 },
+    )!;
+    expect(Number.isFinite(out.max)).toBe(true);
+    const first = out.columns[0]!;
+    const second = out.columns[1]!;
+    for (const column of out.columns) {
+      expect(Number.isFinite(column.total)).toBe(true);
+      expect(Number.isFinite(column.hArchived)).toBe(true);
+      expect(Number.isFinite(column.hPending)).toBe(true);
+      expect(Number.isFinite(column.hUnknown)).toBe(true);
+    }
+    // 2026-01 holds twice 2026-02's conversations, so its column is
+    // twice as tall — an overflow that zeroed every height would fail here.
+    expect(first.hArchived).toBeGreaterThan(0);
+    expect(first.hPending).toBeGreaterThan(0);
+    expect(first.hArchived + first.hPending).toBeCloseTo(2 * (second.hArchived + second.hPending), 5);
+    // The stacked column may not exceed the track.
+    expect(first.hArchived + first.hPending).toBeLessThanOrEqual(40 + 1e-6);
+  });
+
+  it('🔴 the unknown-time sum cannot become infinite', () => {
+    expect(Number.isFinite(unknownTimeTotal({ archived: Number.MAX_VALUE, pending: Number.MAX_VALUE }))).toBe(true);
+    const out = monthsGeometry(
+      [{ month: '2026-01', archived: 1, pending: 0 }],
+      { archived: Number.MAX_VALUE, pending: Number.MAX_VALUE },
+      { width: 100, height: 40, gap: 4 },
+    )!;
+    const last = out.columns[out.columns.length - 1]!;
+    expect(last.kind).toBe('unknown');
+    expect(Number.isFinite(last.total)).toBe(true);
+    expect(Number.isFinite(last.hUnknown)).toBe(true);
+    // The bucket is the chart's largest count: it reaches the top.
+    expect(last.hUnknown).toBeGreaterThan(0);
+  });
+
+  it('🔴 a bar whose counts overflow only when summed still draws, in proportion', () => {
+    const out = barGeometry(
+      { archived: Number.MAX_VALUE, owed: Number.MAX_VALUE, failed: 0, remainder: 0 },
+      100,
+    );
+    expect(out.length).toBe(2);
+    const widest = Math.max(...out.map((segment) => segment.x + segment.w));
+    expect(widest).toBeLessThanOrEqual(100 + 1e-6);
+    // Two equal counts split the track evenly.
+    expect(out[0]!.w).toBeCloseTo(50, 5);
+    expect(out[1]!.w).toBeCloseTo(50, 5);
+  });
+});

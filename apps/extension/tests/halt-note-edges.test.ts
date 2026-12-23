@@ -44,12 +44,17 @@ describe.each(['en', 'zh_CN'] as const)('haltNote (%s)', (locale) => {
   it('maps unsupported-platform and preserves an empty detail boundary', async () => {
     const haltNote = await useLocale(locale);
     const note = haltNote(halt('unsupported-platform', ''), 'synthetic-platform', 0, NOW)!;
-    const prefix = locale === 'en' ? 'This platform (synthetic-platform)' : 'synthetic-platform';
-    expect(note).toContain(prefix);
+    // Full equality with the catalog's own placeholders filled: pins the
+    // sentence, the platform interpolation, and the empty detail boundary
+    // together — and a reworded message cannot break it the way a
+    // hardcoded opening phrase did when W426 reworded this sentence.
+    expect(note).toBe(
+      catalogText(locale, 'popup.notes.halted.unsupportedPlatform')
+        .replaceAll('{platform}', 'synthetic-platform')
+        .replaceAll('{detail}', ''),
+    );
     expect(note).not.toContain('synthetic detail');
     expect(note).not.toContain('undefined');
-    expect(note).toContain(locale === 'en' ? 'Technical detail: ' : '技术细节：');
-    expect(note).toContain(catalogText(locale, 'popup.notes.halted.unsupportedPlatform').split('{platform}')[0]!.trim());
   });
 
   it('maps auth-refused with its own message, interpolation, and rounded retry time', async () => {
@@ -58,11 +63,18 @@ describe.each(['en', 'zh_CN'] as const)('haltNote (%s)', (locale) => {
       attempts: 3,
       retryAt: NOW + 60_001,
     }), 'synthetic-platform', 0, NOW)!;
-    expect(note).toContain(catalogText(locale, 'popup.notes.halted.authRefused').split('{platform}')[0]!.trim());
-    expect(note).toContain('synthetic-platform');
-    expect(note).toContain('synthetic auth detail');
-    expect(note).toContain(locale === 'en' ? '2 minute(s)' : '2 分钟');
-    expect(note).toContain(locale === 'en' ? 'attempt 3' : '第 3 次');
+    // Full equality with the catalog's placeholders filled: the sentence,
+    // both interpolations, the attempt count, and the retry minute a
+    // 60_001ms backoff rounds up to — one assertion, with the expected
+    // text derived from the catalog so no locale's wording is hardcoded
+    // here (T5: Chinese lives in zh_CN.yml only).
+    expect(note).toBe(
+      catalogText(locale, 'popup.notes.halted.authRefused')
+        .replaceAll('{platform}', 'synthetic-platform')
+        .replaceAll('{detail}', 'synthetic auth detail')
+        .replaceAll('{minutes}', '2')
+        .replaceAll('{attempts}', '3'),
+    );
   });
 
   it('maps refused-unknown separately from auth-refused', async () => {
@@ -71,11 +83,17 @@ describe.each(['en', 'zh_CN'] as const)('haltNote (%s)', (locale) => {
       attempts: 2,
       retryAt: NOW + 1,
     }), 'synthetic-platform', 0, NOW)!;
-    expect(note).toContain(catalogText(locale, 'popup.notes.halted.refusedUnknown').split('{platform}')[0]!.trim());
-    expect(note).toContain('synthetic code 91');
-    expect(note).toContain(locale === 'en' ? '1 minute(s)' : '1 分钟');
-    expect(note).toContain(locale === 'en' ? 'attempt 2' : '第 2 次');
-    expect(note).not.toContain(locale === 'en' ? 'sign in again' : '重新登录');
+    // Full equality with the catalog's placeholders filled. Equality
+    // with this sentence is also the separation from auth-refused:
+    // the login remedy that sentence carries would make the two
+    // rendered messages differ, and this assertion would fail.
+    expect(note).toBe(
+      catalogText(locale, 'popup.notes.halted.refusedUnknown')
+        .replaceAll('{platform}', 'synthetic-platform')
+        .replaceAll('{detail}', 'synthetic code 91')
+        .replaceAll('{minutes}', '1')
+        .replaceAll('{attempts}', '2'),
+    );
   });
 
   it('maps other transient reasons to the waiting sentence and pins retry-minute boundaries', async () => {
@@ -85,16 +103,25 @@ describe.each(['en', 'zh_CN'] as const)('haltNote (%s)', (locale) => {
       attempts: 4,
       ...(retryAt === undefined ? {} : { retryAt }),
     }), 'synthetic-platform', 0, NOW)!;
-    const minutePhrase = (minutes: number) => locale === 'en' ? `${minutes} minute(s)` : `${minutes} 分钟`;
+    // The whole rendered sentence with the retry minute as the only
+    // variable: full equality pins the boundary rounding (a
+    // millisecond into the future already rounds up to a whole
+    // minute) and every interpolation at once, and the expected
+    // text comes from the catalog so no locale's wording is
+    // hardcoded here (T5: Chinese lives in zh_CN.yml only).
+    const rendered = (minutes: number) =>
+      catalogText(locale, 'popup.notes.halted.waitingRetry')
+        .replaceAll('{reason}', reason)
+        .replaceAll('{minutes}', String(minutes))
+        .replaceAll('{attempts}', '4')
+        .replaceAll('{detail}', 'synthetic transport detail');
 
-    expect(render()).toContain(minutePhrase(0));
-    expect(render(NOW - 1)).toContain(minutePhrase(0));
-    expect(render(NOW)).toContain(minutePhrase(0));
-    expect(render(NOW + 1)).toContain(minutePhrase(1));
-    expect(render(NOW + 60_000)).toContain(minutePhrase(1));
-    expect(render(NOW + 60_001)).toContain(minutePhrase(2));
-    expect(render()).toContain(catalogText(locale, 'popup.notes.halted.waitingRetry').split('{reason}')[0]!.trim());
-    expect(render(NOW + 60_001)).toContain('synthetic transport detail');
+    expect(render()).toBe(rendered(0));
+    expect(render(NOW - 1)).toBe(rendered(0));
+    expect(render(NOW)).toBe(rendered(0));
+    expect(render(NOW + 1)).toBe(rendered(1));
+    expect(render(NOW + 60_000)).toBe(rendered(1));
+    expect(render(NOW + 60_001)).toBe(rendered(2));
   });
 
   it.each([
@@ -105,16 +132,24 @@ describe.each(['en', 'zh_CN'] as const)('haltNote (%s)', (locale) => {
   ])('maps %s on %s to the matching organization sentence', async (reason, platform, key) => {
     const haltNote = await useLocale(locale);
     const note = haltNote(halt(reason, 'synthetic resolver detail'), platform, 0, NOW)!;
-    expect(note).toContain(catalogText(locale, `popup.notes.halted.${key}`).slice(0, 18).trim());
+    // Full equality, not a prefix: three of the four English sentences open with
+    // the same words, so a prefix check would pass even if the mappings were
+    // swapped (the W500 review's Low finding).
+    expect(note).toBe(catalogText(locale, `popup.notes.halted.${key}`));
     expect(note).not.toContain('synthetic resolver detail');
   });
 
   it('maps account-changed without describing it as an automatic retry', async () => {
     const haltNote = await useLocale(locale);
     const note = haltNote(halt('account-changed', 'synthetic account detail'), 'claude', 0, NOW)!;
-    expect(note).toContain(catalogText(locale, 'popup.notes.halted.accountChanged').split('{detail}')[0]!.trim());
-    expect(note).toContain('synthetic account detail');
-    expect(note).not.toContain(locale === 'en' ? 'waiting out its backoff' : '退避时间');
+    // Full equality with the catalog's placeholder filled. Equality
+    // with this sentence is also the proof it is not the waiting
+    // sentence: the backoff wording that one carries would differ
+    // from this text.
+    expect(note).toBe(
+      catalogText(locale, 'popup.notes.halted.accountChanged')
+        .replaceAll('{detail}', 'synthetic account detail'),
+    );
   });
 
   it('maps detail-unsupported and interpolates the pending count, including zero', async () => {
