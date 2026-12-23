@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 mod antigravity;
+pub(crate) use antigravity::fold_steps as fold_antigravity_steps;
 /// One extractor file per harness, dispatched by [`normalize_value`]. A
 /// harness with no arm there is served the raw view only — see
 /// [`harness_has_a_reader`] — and never a generic guess about its shape.
@@ -196,6 +197,12 @@ pub fn normalize(harness: &str, body: &str) -> Conversation {
         mark_raw_view_only(harness, &mut conversation);
         return conversation;
     }
+    if harness == "google-antigravity" {
+        // A step can be archived twice (truncated, then full), which only the
+        // whole body shows.
+        antigravity::normalize_body(body, &mut conversation);
+        return conversation;
+    }
     if harness == "kimi-code" {
         // The wire journal needs per-body state to fold a step's parts into
         // one assistant message, so it owns its own line walk.
@@ -373,7 +380,6 @@ fn normalize_value(harness: &str, value: &Value, conversation: &mut Conversation
         "codex" => codex::normalize_line(value, conversation),
         "deepseek-harness" => deepseek_harness::record(value, conversation),
         "gemini-cli" => gemini_cli::document(value, conversation),
-        "google-antigravity" => antigravity::normalize_line(value, conversation),
         "kimi-code" => kimi_code::record_or_count(value, conversation),
         "opencode" | "kilo" => opencode::normalize_session(value, conversation),
         "openclaw" => openclaw::normalize_session(value, conversation),

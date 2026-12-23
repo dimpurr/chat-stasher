@@ -742,6 +742,11 @@ pub struct SessionDirRule {
     /// rule exists to prevent. Mutually exclusive with [`Self::file_glob`].
     #[serde(default)]
     pub file: Option<String>,
+    /// A fuller copy of [`Self::file`], relative to the same directory. Where
+    /// it exists it is the transcript instead of `file`, under the same id.
+    /// Only its proven absence falls back to `file`.
+    #[serde(default)]
+    pub preferred_file: Option<String>,
     /// Glob path (same component-wise syntax as [`Self::pattern`], no
     /// leading `**`) from the session directory to the transcript file.
     /// The matched file's own filename stem — after the declared format
@@ -6207,8 +6212,20 @@ fn build_record(
         ) => {
             match rule.transcript_target() {
                 TranscriptTarget::Literal(file) => {
-                    if !relpath_matches(dir, path, file) {
-                        return RecordBuild::NotSession;
+                    let preferred = rule.preferred_file.as_deref();
+                    if !preferred.is_some_and(|preferred| relpath_matches(dir, path, preferred)) {
+                        if !relpath_matches(dir, path, file) {
+                            return RecordBuild::NotSession;
+                        }
+                        if let Some(preferred) = preferred {
+                            match fs::symlink_metadata(dir.join(preferred)) {
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                                // Its own visit makes the record, and reports
+                                // it if it cannot be read.
+                                Ok(meta) if meta.is_file() => return RecordBuild::NotSession,
+                                _ => return RecordBuild::Unreadable,
+                            }
+                        }
                     }
                     let cwd = session_index.get(id.as_str()).cloned();
                     (id.clone(), container.clone(), cwd)
@@ -7136,6 +7153,7 @@ mod tests {
             "jsonl",
             None,
             Some(&SessionDirRule {
+                preferred_file: None,
                 pattern: "*/*".to_string(),
                 file: Some("transcript.jsonl".to_string()),
                 file_glob: None,
@@ -8024,6 +8042,7 @@ mod tests {
             "jsonl",
             None,
             Some(&SessionDirRule {
+                preferred_file: None,
                 pattern: "*/*/local_*".to_string(),
                 file: None,
                 file_glob: Some(".claude/projects/*/*.jsonl".to_string()),
@@ -9128,6 +9147,7 @@ mod tests {
 
         let root = Path::new("/fixture/sessions");
         let rule = SessionDirRule {
+            preferred_file: None,
             pattern: "**/session_*".to_string(),
             file: Some("agents/main/wire.jsonl".to_string()),
             file_glob: None,
@@ -9163,6 +9183,7 @@ mod tests {
 
         let root = Path::new("/fixture/sessions");
         let rule = SessionDirRule {
+            preferred_file: None,
             pattern: "**/session_*".to_string(),
             file: Some("agents/main/wire.jsonl".to_string()),
             file_glob: None,
@@ -9211,6 +9232,7 @@ mod tests {
 
         let root = Path::new("/fixture/sessions");
         let rule = SessionDirRule {
+            preferred_file: None,
             pattern: "*/*".to_string(),
             file: Some("transcript.jsonl".to_string()),
             file_glob: None,
@@ -9271,6 +9293,7 @@ mod tests {
             ),
         ] {
             let rule = SessionDirRule {
+                preferred_file: None,
                 pattern: pattern.to_string(),
                 file: Some("agents/main/wire.jsonl".to_string()),
                 file_glob: None,
@@ -9313,6 +9336,7 @@ mod tests {
 
         let root = Path::new("/fixture/sessions");
         let rule = SessionDirRule {
+            preferred_file: None,
             pattern: "**/session_*".to_string(),
             file: Some("agents/main/wire.jsonl".to_string()),
             file_glob: None,

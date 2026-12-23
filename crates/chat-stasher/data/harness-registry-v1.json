@@ -316,7 +316,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             },
             "linux": {
@@ -326,7 +327,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             },
             "windows": {
@@ -336,7 +338,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             }
           },
@@ -356,7 +359,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             },
             "linux": {
@@ -366,7 +370,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             },
             "windows": {
@@ -376,7 +381,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             }
           },
@@ -396,7 +402,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             },
             "linux": {
@@ -406,7 +413,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             },
             "windows": {
@@ -416,7 +424,8 @@
               "source": "Measured locally on macOS; other platform locations remain unverified",
               "session_dir": {
                 "pattern": "*",
-                "file": ".system_generated/logs/transcript.jsonl"
+                "file": ".system_generated/logs/transcript.jsonl",
+                "preferred_file": ".system_generated/logs/transcript_full.jsonl"
               }
             }
           },

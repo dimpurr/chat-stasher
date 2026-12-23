@@ -60,6 +60,8 @@ Only macOS source locations have been measured and verified locally; Linux and W
 
 Only surface provenance (`cli`, `ide`, `app`) is recorded; no project container, tenant, or session lifecycle status is inferred.
 
+`transcript.jsonl` shortens long fields and lists them in `truncated_fields`. `transcript_full.jsonl` beside it is archived instead where it exists. A session archived before that change keeps both copies of each line: reading, search and activity show each step once, while a raw export shows the stored lines.
+
 ## How to check it yourself
 
 On macOS, run `chat-stasher doctor` to see detected sessions across the CLI, IDE, and app roots. Run `chat-stasher run-once` to archive sessions without modifying the original log files. Use `chat-stasher read` to view rendered User turns and Planner responses (including reasoning thoughts and tool invocations). Confirm archive consistency with `chat-stasher verify` and search transcripts with `chat-stasher search --text "<query>"`.
@@ -70,3 +72,4 @@ On macOS, run `chat-stasher doctor` to see detected sessions across the CLI, IDE
 2026-10-03 — verified end to end on macOS: 72 sessions across all three surfaces archived, read back, and indexed with full SHA-256 verification.
 2026-10-11 — normalizer updated to extract `USER_INPUT`, `PLANNER_RESPONSE`, thinking blocks, and tool calls.
 2026-10-12 — ambiguous manual root configuration guard verified by unit tests.
+2026-12-23 — tool call input is read from `args`; `transcript_full.jsonl` is preferred over the truncated `transcript.jsonl`.

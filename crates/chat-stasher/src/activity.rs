@@ -814,6 +814,14 @@ fn partial_range_why(
 /// "not implemented" `why`, so a caller can tell "we did not look" from
 /// "there was nothing to find".
 pub fn analyze_session(harness: &str, lines: &[&str]) -> TimeAnalysis {
+    // A step archived both truncated and full is one record.
+    let folded;
+    let lines = if harness == "google-antigravity" {
+        folded = crate::normalize::fold_antigravity_steps(lines.iter().copied());
+        &folded[..]
+    } else {
+        lines
+    };
     let mut line_count = 0u64;
     let mut fold = Fold::default();
 

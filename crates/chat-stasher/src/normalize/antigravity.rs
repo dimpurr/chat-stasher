@@ -6,8 +6,62 @@
 
 use super::{blocks_from_content, compact_json, message_time, Block, Conversation, Message, Role};
 use serde_json::Value;
+use std::collections::HashMap;
 
-pub(super) fn normalize_line(value: &Value, conversation: &mut Conversation) {
+/// One line per step. A body can hold a step twice: the truncated line from
+/// `transcript.jsonl` archived earlier and the full one from
+/// `transcript_full.jsonl`. The step keeps its first position; a later line
+/// replaces it unless that would put a truncated line over a full one. A step
+/// is identified by `(step_index, type, created_at)`, so a step written again
+/// at a reused index stays visible. Lines without that identity are all kept.
+/// Only the view folds: the archived bytes are not touched.
+pub(crate) fn fold_steps<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut kept: Vec<(&str, bool)> = Vec::new();
+    let mut seen: HashMap<(u64, String, String), usize> = HashMap::new();
+    for line in lines {
+        let value = serde_json::from_str::<Value>(line).ok();
+        let identity = value.as_ref().and_then(|value| {
+            Some((
+                value.get("step_index")?.as_u64()?,
+                value.get("type")?.as_str()?.to_string(),
+                value.get("created_at")?.as_str()?.to_string(),
+            ))
+        });
+        let truncated = value
+            .as_ref()
+            .is_some_and(|value| value.get("truncated_fields").is_some());
+        let Some(identity) = identity else {
+            kept.push((line, truncated));
+            continue;
+        };
+        match seen.get(&identity) {
+            Some(&at) => {
+                if !truncated || kept[at].1 {
+                    kept[at] = (line, truncated);
+                }
+            }
+            None => {
+                seen.insert(identity, kept.len());
+                kept.push((line, truncated));
+            }
+        }
+    }
+    kept.into_iter().map(|(line, _)| line).collect()
+}
+
+pub(super) fn normalize_body(body: &str, conversation: &mut Conversation) {
+    for line in fold_steps(body.lines()) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) => normalize_line(&value, conversation),
+            Err(_) => conversation.unrecognized_lines += 1,
+        }
+    }
+}
+
+fn normalize_line(value: &Value, conversation: &mut Conversation) {
     let kind = value.get("type").and_then(Value::as_str);
     let role = match kind {
         Some("USER_INPUT") => Role::User,
@@ -100,5 +154,41 @@ mod tests {
                 "{call}: {input_summary}"
             );
         }
+    }
+
+    #[test]
+    fn a_step_archived_truncated_and_full_is_shown_once_and_full() {
+        let step = |index: u32, at: u32, text: &str, extra: &str| {
+            format!(
+                r#"{{"step_index":{index},"type":"PLANNER_RESPONSE","created_at":"2026-10-01T10:00:0{at}Z","content":"{text}"{extra}}}"#
+            )
+        };
+        let cut = r#","truncated_fields":["content"]"#;
+        let body = [
+            step(0, 0, "head", cut),
+            step(1, 1, "second", ""),
+            // the full file, appended to the same session
+            step(0, 0, "head and tail", ""),
+            step(1, 1, "second", ""),
+            // a later truncated copy never replaces the full one
+            step(0, 0, "head", cut),
+            // the same index written again later is another step
+            step(1, 5, "redone", ""),
+        ]
+        .join("\n");
+        let result = normalize("google-antigravity", &body);
+        let texts: Vec<String> = result
+            .messages
+            .iter()
+            .map(|message| match &message.blocks[0] {
+                Block::Text(text) => text.clone(),
+                other => panic!("unexpected block {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["head and tail", "second", "redone"]);
+        assert_eq!(result.unrecognized_lines, 0);
+        let lines: Vec<&str> = body.lines().collect();
+        let times = crate::activity::analyze_session("google-antigravity", &lines);
+        assert_eq!(times.line_count, 3);
     }
 }
