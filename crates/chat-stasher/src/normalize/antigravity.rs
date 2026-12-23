@@ -35,7 +35,11 @@ pub(super) fn normalize_line(value: &Value, conversation: &mut Conversation) {
         for call in calls {
             blocks.push(Block::ToolCall {
                 name: call.get("name").and_then(Value::as_str).map(str::to_string),
-                input_summary: compact_json(call.get("arguments").or_else(|| call.get("input"))),
+                input_summary: compact_json(
+                    call.get("args")
+                        .or_else(|| call.get("arguments"))
+                        .or_else(|| call.get("input")),
+                ),
                 output_bytes: None,
             });
         }
@@ -74,5 +78,27 @@ mod tests {
             .any(|block| matches!(block, Block::ToolCall { .. })));
         assert_eq!(result.unrendered_lines, 1);
         assert_eq!(result.unrecognized_lines, 0);
+    }
+
+    /// The measured transcripts name a call's input `args`: a JSON-encoded
+    /// string in `transcript.jsonl`, a decoded value in `transcript_full.jsonl`.
+    #[test]
+    fn tool_input_is_read_from_args_and_the_older_names() {
+        for call in [
+            r#"{"name":"run","args":{"CommandLine":"synthetic"}}"#,
+            r#"{"name":"run","args":"{\"CommandLine\":\"synthetic\"}"}"#,
+            r#"{"name":"run","arguments":{"CommandLine":"synthetic"}}"#,
+            r#"{"name":"run","input":{"CommandLine":"synthetic"}}"#,
+        ] {
+            let body = format!(r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{call}]}}"#);
+            let result = normalize("google-antigravity", &body);
+            let Block::ToolCall { input_summary, .. } = &result.messages[0].blocks[0] else {
+                panic!("no tool call rendered for {call}");
+            };
+            assert!(
+                input_summary.contains("synthetic"),
+                "{call}: {input_summary}"
+            );
+        }
     }
 }
