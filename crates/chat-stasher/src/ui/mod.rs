@@ -3154,11 +3154,11 @@ mod tests {
         ];
         let html = req("/extensions?token=t", &data, &NoContent).body;
         assert!(
-            html.contains("<td>Chrome · Unnamed profile · <span class=mono>#aaaaaaaa</span></td>"),
+            html.contains("<td>Chrome · Unnamed profile · <span class=mono>#aaaaaaaa-0000-4000-8000-000000000001</span></td>"),
             "{html}"
         );
         assert!(
-            html.contains("<td>Chrome · Unnamed profile · <span class=mono>#bbbbbbbb</span></td>"),
+            html.contains("<td>Chrome · Unnamed profile · <span class=mono>#bbbbbbbb-0000-4000-8000-000000000002</span></td>"),
             "{html}"
         );
         // Neither row is the other's copy: the label a reader would read aloud is
@@ -3181,9 +3181,32 @@ mod tests {
             "{html}"
         );
         assert!(
-            html.contains("<td>Edge · Unnamed profile · <span class=mono>#dddddddd</span></td>"),
+            html.contains("<td>Edge · Unnamed profile · <span class=mono>#dddddddd-0000-4000-8000-000000000004</span></td>"),
             "{html}"
         );
+    }
+
+    #[test]
+    fn unnamed_installs_with_shared_id_prefix_remain_distinct_and_explain_opening() {
+        let mut data = fixture::data();
+        data.extension_installs = [
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "aaaaaaaa-0000-4000-8000-000000000002",
+        ]
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "install_id": id, "machine": "Machine 1", "browser": "Chrome",
+                "profile_label": null, "stale": false, "platforms": []
+            })
+        })
+        .collect();
+        data.local_machine_id = Some("Machine 1".to_owned());
+        let html = req("/extensions?token=t", &data, &NoContent).body;
+        assert!(html.contains("#aaaaaaaa-0000-4000-8000-000000000001"));
+        assert!(html.contains("#aaaaaaaa-0000-4000-8000-000000000002"));
+        assert!(html.contains("cannot prove which browser profile belongs to each install"));
+        assert!(html.contains("extension popup"));
     }
 
     /// The order of two rows that differ only by the install id they print follows

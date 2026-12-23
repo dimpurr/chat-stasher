@@ -142,11 +142,6 @@ const MACHINE_UNKNOWN: &str = "Machine unknown";
 /// either. Spelled out rather than left blank: the blank would read as "this
 /// install is distinguishable some other way", and it is not.
 const INSTALL_ID_UNRECORDED: &str = "install id not recorded";
-/// How much of the install id an unnamed row prints: the leading group of the
-/// UUID, which is the same short install id the extension puts in an export file
-/// name (`apps/extension/lib/outbox.ts`). Enough to tell two installs apart in one
-/// reader's own table, short enough to sit in a row label.
-const INSTALL_ID_SHORT_LEN: usize = 8;
 
 /// What the two numbers in a platform column are. The column header is the one
 /// place a reader finds out which count is which, and a pair of bare integers
@@ -375,18 +370,10 @@ impl<'a> InstallView<'a> {
     }
 
     /// The row's name: this install's browser, its profile, and — for a profile
-    /// nobody has named — a short form of the install id too.
+    /// nobody has named — its install id too.
     ///
-    /// That third part is what makes two unnamed installs of one browser two rows
-    /// rather than one row twice. The install id is the only stable, non-invented
-    /// handle an unnamed install has, and this page may not guess which of the
-    /// reader's Chrome profiles a record came from; without it the two rows print
-    /// byte-identical and the reader cannot tell the stale one from the reporting
-    /// one. A *short* form goes in the cell because the column holds a machine's
-    /// installs at once and a 36-character UUID is not a row label; the leading
-    /// group is the short install id the extension already names an export file
-    /// with (`apps/extension/lib/outbox.ts`). A named install carries neither,
-    /// because the name its own reader typed already tells it apart.
+    /// The full install id distinguishes IDs that share a prefix without
+    /// guessing a browser profile name. Named installs retain their own label.
     fn label(&self) -> String {
         let name = format!(
             "{} · {}",
@@ -399,16 +386,13 @@ impl<'a> InstallView<'a> {
         }
     }
 
-    /// What an unnamed row appends to its name: the short install id, or the
+    /// What an unnamed row appends to its name: the install id, or the
     /// sentence saying the record carries no id to distinguish it with. Nothing
     /// here is invented, and nothing is left blank — a blank would read as "this
     /// row is tellable apart some other way", and it is not.
     fn unnamed_suffix(&self) -> String {
         match self.install_id {
-            Some(id) => format!(
-                " · <span class=mono>#{}</span>",
-                esc(&id.chars().take(INSTALL_ID_SHORT_LEN).collect::<String>())
-            ),
+            Some(id) => format!(" · <span class=mono>#{}</span>", esc(id)),
             None => format!(" · {INSTALL_ID_UNRECORDED}"),
         }
     }
@@ -761,15 +745,17 @@ fn extension_table(rows: &[&InstallView], local: bool, data: &UiData, token: &st
     if local && unmatched > 0 {
         out.push_str(&format!(
             "<p class=sub>An exact browser profile match is unavailable for {unmatched} of \
-             these {} installs, so {} no open action; open {} from the named browser \
-             profile.</p>\n",
+             these {} installs, so {} no open action. The dashboard cannot prove which browser \
+             profile belongs to each install from the available labels and local profile metadata. \
+             Open the intended browser profile and its extension manually. To enable matching on \
+             macOS, enter that browser profile's exact name in the extension popup and save it; \
+             each install must have a distinct name that matches local browser metadata.</p>\n",
             rows.len(),
             if unmatched == 1 {
                 "that row has"
             } else {
                 "those rows have"
             },
-            if unmatched == 1 { "it" } else { "them" },
         ));
     }
     out
