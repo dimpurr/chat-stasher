@@ -49,8 +49,8 @@ use bytes::Bytes;
 use rustic_core::{ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Seven days: how old tmp debris must be, by name *and* by backend mtime,
 /// before a push connection deletes it (ruling 5).
@@ -106,6 +106,57 @@ pub trait PackIo: Send + Sync {
 /// rustic's default for the `retry` option (`rustic_backend` opendal.rs).
 const DEFAULT_RETRY: usize = 5;
 
+/// What an error chain says went wrong, as one of a fixed set of phrases. The
+/// chain is only searched: none of its text (which can name the host, the
+/// account or a path) is ever copied out.
+fn connection_cause(error: &opendal::Error) -> &'static str {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(next) = source {
+        text.push(' ');
+        text.push_str(&next.to_string());
+        source = next.source();
+    }
+    let text = text.to_ascii_lowercase();
+    let says = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
+    // Most specific first: a refused sign-in also ends in a closed connection.
+    if says(&["connection request: timeout"]) {
+        "opening a connection took too long"
+    } else if says(&["too many", "maxstartups", "maxsessions"]) {
+        "the destination refused one more connection"
+    } else if says(&["permission denied (", "authentication fail"]) {
+        "the destination rejected the sign-in"
+    } else if says(&["host key verification"]) {
+        "the destination's host key was not accepted"
+    } else if says(&[
+        "could not resolve",
+        "name or service not known",
+        "nodename nor servname",
+    ]) {
+        "the destination's name could not be resolved"
+    } else if says(&["connection refused"]) {
+        "the connection was refused"
+    } else if says(&["network is unreachable", "no route to host"]) {
+        "the network was unreachable"
+    } else if says(&["timed out", "timeout"]) {
+        "the destination did not answer in time"
+    } else if says(&[
+        "broken pipe",
+        "connection reset",
+        "connection closed",
+        "closed by remote",
+        "unexpected end of file",
+        "unexpected eof",
+        "early eof",
+        "background task",
+        "cancel",
+    ]) {
+        "the connection was dropped"
+    } else {
+        "the connection to the destination failed or was interrupted"
+    }
+}
+
 /// Words for an opendal failure that say what happened to a person, instead of
 /// the bare `Unexpected` kind. No path, host or account is ever included.
 fn failure_words(stage: &str, error: &opendal::Error) -> anyhow::Error {
@@ -115,7 +166,7 @@ fn failure_words(stage: &str, error: &opendal::Error) -> anyhow::Error {
         K::PermissionDenied => "the destination refused permission",
         K::RateLimited => "the destination asked us to slow down",
         K::ConfigInvalid => "the destination settings are not valid",
-        _ => "the connection to the destination failed or was interrupted",
+        _ => connection_cause(error),
     };
     let transient = if error.is_temporary() {
         " (it looks transient)"
@@ -138,10 +189,44 @@ fn backend_call<T>(
     }
 }
 
+/// Opens a new, unlayered operator: its own connections, shared with nobody.
+type OperatorFactory = Arc<dyn Fn() -> anyhow::Result<opendal::Operator> + Send + Sync>;
+
+/// How a recursive listing is walked and retried. Each directory is listed on
+/// its own, so a dropped connection costs one directory and not the walk.
+#[derive(Debug, Clone, Copy)]
+struct ListPolicy {
+    /// Attempts per directory, the first included.
+    attempts: usize,
+    /// Pause before the second attempt; doubled for each one after it.
+    backoff: Duration,
+    /// How long one attempt may take before its connection is given up.
+    timeout: Duration,
+    /// Directories listed at once, each on its own connection.
+    workers: usize,
+}
+
+/// The longest pause between two attempts at one directory.
+const MAX_LIST_BACKOFF: Duration = Duration::from_secs(16);
+
+/// Long enough for tens of thousands of entries over a slow link; only there
+/// so that a connection that stops answering cannot hang a command for ever.
+const LIST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The most connections listing opens, whatever `connections` says: the
+/// account's connection limit is shared by every machine that archives to it.
+const MAX_LIST_WORKERS: usize = 2;
+
 /// [`PackIo`] over an opendal operator (`fs` for the local-directory family,
 /// `sftp` for the remote one).
 pub struct OperatorIo {
     op: opendal::blocking::Operator,
+    /// Listing uses its own operators, never `op`: see [`OperatorIo::walk`].
+    factory: OperatorFactory,
+    listing: ListPolicy,
+    /// Listing operators that last answered, kept so that the next walk does
+    /// not open connections of its own.
+    idle: Mutex<Vec<opendal::Operator>>,
 }
 
 impl OperatorIo {
@@ -158,17 +243,47 @@ impl OperatorIo {
                 anyhow!("the `retry` option must be `false`, `default` or a whole number")
             })?,
         };
+        let workers = options
+            .get("connections")
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(MAX_LIST_WORKERS)
+            .clamp(1, MAX_LIST_WORKERS);
+        let scheme = scheme.to_string();
+        Self::from_factory(
+            Arc::new(move || {
+                opendal::Operator::via_iter(&scheme, options.clone())
+                    .map_err(|_| anyhow!("could not open the destination for an atomic write"))
+            }),
+            retries,
+            ListPolicy {
+                attempts: retries.saturating_add(1),
+                backoff: Duration::from_secs(1),
+                timeout: LIST_TIMEOUT,
+                workers,
+            },
+        )
+    }
+
+    /// Build from a source of operators with no layers of their own.
+    fn from_factory(
+        factory: OperatorFactory,
+        retries: usize,
+        listing: ListPolicy,
+    ) -> anyhow::Result<Self> {
         let _guard = RUNTIME.enter();
-        let operator = opendal::Operator::via_iter(scheme, options)
-            .map_err(|_| anyhow!("could not open the destination for an atomic write"))?
-            .layer(
-                opendal::layers::RetryLayer::new()
-                    .with_max_times(retries)
-                    .with_jitter(),
-            );
+        let operator = factory()?.layer(
+            opendal::layers::RetryLayer::new()
+                .with_max_times(retries)
+                .with_jitter(),
+        );
         let op = opendal::blocking::Operator::new(operator)
             .map_err(|_| anyhow!("could not start the atomic writer"))?;
-        Ok(Self { op })
+        Ok(Self {
+            op,
+            factory,
+            listing,
+            idle: Mutex::new(Vec::new()),
+        })
     }
 }
 
@@ -181,6 +296,213 @@ fn unix_secs(ts: opendal::raw::Timestamp) -> Option<u64> {
 
 fn not_found(error: &opendal::Error) -> bool {
     error.kind() == opendal::ErrorKind::NotFound
+}
+
+/// Why one attempt at one directory failed.
+struct ListFault {
+    cause: &'static str,
+    /// Whether another connection could get a different answer.
+    retry: bool,
+}
+
+/// One attempt at one directory on `op`, bounded by `timeout`.
+fn list_once(
+    op: &opendal::Operator,
+    dir: &str,
+    timeout: Duration,
+) -> Result<Vec<opendal::Entry>, ListFault> {
+    let (send, receive) = mpsc::sync_channel(1);
+    let (op, path) = (op.clone(), dir.to_string());
+    let task = RUNTIME.spawn(async move {
+        send.send(op.list(&path).await).ok();
+    });
+    match receive.recv_timeout(timeout) {
+        Ok(Ok(entries)) => Ok(entries),
+        // Gone between being named by its parent and being listed, or never
+        // there: the server's answer, not a failure to get one.
+        Ok(Err(e)) if not_found(&e) => Ok(Vec::new()),
+        Ok(Err(e)) => {
+            use opendal::ErrorKind as K;
+            Err(match e.kind() {
+                K::PermissionDenied => ListFault {
+                    cause: "the destination refused permission",
+                    retry: false,
+                },
+                K::ConfigInvalid | K::Unsupported => ListFault {
+                    cause: "the destination settings are not valid",
+                    retry: false,
+                },
+                K::RateLimited => ListFault {
+                    cause: "the destination asked us to slow down",
+                    retry: true,
+                },
+                _ => ListFault {
+                    cause: connection_cause(&e),
+                    retry: true,
+                },
+            })
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            task.abort();
+            Err(ListFault {
+                cause: "the destination did not answer in time",
+                retry: true,
+            })
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ListFault {
+            cause: "the destination backend panicked while completing the operation",
+            retry: true,
+        }),
+    }
+}
+
+/// What the workers of one walk share.
+#[derive(Default)]
+struct Walk {
+    queue: Vec<String>,
+    /// Directories taken from the queue and not yet finished.
+    busy: usize,
+    listed: usize,
+    entries: Vec<opendal::Entry>,
+    failed: Option<String>,
+}
+
+/// A poisoned lock means a worker panicked; `std::thread::scope` re-raises
+/// that panic, so the state is never read as a result afterwards.
+fn locked(walk: &Mutex<Walk>) -> std::sync::MutexGuard<'_, Walk> {
+    walk.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl OperatorIo {
+    /// Every file entry under `root`, or an error: never a part of the tree.
+    ///
+    /// opendal's recursive listing is not used. For a service without native
+    /// recursion (SFTP) its retry layer resumes a failed walk *after* the
+    /// directory that failed, so one dropped connection returned a list with a
+    /// directory missing, as success. Here each directory is listed whole, on
+    /// an operator without that layer, and retried whole on a new connection.
+    fn walk(&self, root: &str) -> anyhow::Result<Vec<opendal::Entry>> {
+        let walk = Mutex::new(Walk {
+            queue: vec![root.to_string()],
+            ..Walk::default()
+        });
+        let changed = Condvar::new();
+        std::thread::scope(|scope| {
+            for _ in 0..self.listing.workers.max(1) {
+                scope.spawn(|| self.walk_worker(&walk, &changed));
+            }
+        });
+        let walk = walk
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match walk.failed {
+            None => Ok(walk.entries),
+            Some(why) => Err(anyhow!(
+                "listing the destination failed: {why}; {} other directories had listed",
+                walk.listed
+            )),
+        }
+    }
+
+    fn walk_worker(&self, walk: &Mutex<Walk>, changed: &Condvar) {
+        // This worker's connection, kept from one directory to the next and,
+        // through `idle`, from one walk to the next. Only taken once there is
+        // a directory to list.
+        let mut op = None;
+        loop {
+            let dir = {
+                let mut state = locked(walk);
+                loop {
+                    if state.failed.is_some() {
+                        return self.keep(op);
+                    }
+                    if let Some(dir) = state.queue.pop() {
+                        state.busy += 1;
+                        break dir;
+                    }
+                    if state.busy == 0 {
+                        return self.keep(op);
+                    }
+                    state = changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            if op.is_none() {
+                op = self.idle().pop();
+            }
+            let outcome = self.list_with_retry(&mut op, &dir);
+            let mut state = locked(walk);
+            state.busy -= 1;
+            match outcome {
+                Ok(entries) => {
+                    state.listed += 1;
+                    for entry in entries {
+                        // Some services list the directory inside itself.
+                        if entry.path().trim_start_matches('/') == dir {
+                            continue;
+                        }
+                        if entry.metadata().is_dir() {
+                            state.queue.push(entry.path().to_string());
+                        } else {
+                            state.entries.push(entry);
+                        }
+                    }
+                }
+                Err(why) => {
+                    state.failed.get_or_insert(why);
+                }
+            }
+            changed.notify_all();
+        }
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<opendal::Operator>> {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn keep(&self, op: Option<opendal::Operator>) {
+        self.idle().extend(op);
+    }
+
+    fn list_with_retry(
+        &self,
+        op: &mut Option<opendal::Operator>,
+        dir: &str,
+    ) -> Result<Vec<opendal::Entry>, String> {
+        let attempts = self.listing.attempts.max(1);
+        let mut pause = self.listing.backoff;
+        let mut attempt = 1;
+        loop {
+            let fault = match op.take().map_or_else(|| (self.factory)(), Ok) {
+                Ok(open) => match list_once(&open, dir, self.listing.timeout) {
+                    Ok(entries) => {
+                        *op = Some(open);
+                        return Ok(entries);
+                    }
+                    // `open` is dropped here: the next attempt, if any, gets a
+                    // connection of its own.
+                    Err(fault) => fault,
+                },
+                Err(_) => ListFault {
+                    cause: "a connection to the destination could not be opened",
+                    retry: true,
+                },
+            };
+            if !fault.retry || attempt >= attempts {
+                return Err(format!(
+                    "one directory did not list after {attempt} attempts: {}",
+                    fault.cause
+                ));
+            }
+            std::thread::sleep(pause);
+            pause = pause.saturating_mul(2).min(MAX_LIST_BACKOFF);
+            attempt += 1;
+        }
+    }
 }
 
 impl PackIo for OperatorIo {
@@ -211,22 +533,7 @@ impl PackIo for OperatorIo {
     }
 
     fn list_files(&self, dir: &str) -> anyhow::Result<Vec<FileEntry>> {
-        let options = opendal::options::ListOptions {
-            recursive: true,
-            ..Default::default()
-        };
-        let entries = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.op.list_options(dir, options)
-        })) {
-            Ok(Ok(entries)) => entries,
-            Ok(Err(e)) if not_found(&e) => return Ok(Vec::new()),
-            Ok(Err(e)) => return Err(failure_words("listing the destination", &e)),
-            Err(_) => {
-                return Err(anyhow!(
-                    "listing the destination failed: destination backend panicked while completing the operation"
-                ));
-            }
-        };
+        let entries = self.walk(dir)?;
         let mut out = Vec::new();
         for entry in entries {
             let meta = entry.metadata();
@@ -248,6 +555,8 @@ impl PackIo for OperatorIo {
             }
             out.push(FileEntry { path, bytes, mtime });
         }
+        // Several connections answer in no particular order.
+        out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
 }
@@ -543,10 +852,14 @@ pub struct AtomicPackBackend {
     /// family only, W1068).
     metadata: bool,
     /// Whether listings are served from the writer's own IO instead of the
-    /// inner backend (the SFTP family only, W1079): `rustic_backend`'s
-    /// opendal lister drops a listing error and returns whatever it had
-    /// collected as a complete answer.
+    /// inner backend (every `opendal:` destination, W1079):
+    /// `rustic_backend`'s opendal lister drops a listing error and returns
+    /// whatever it had collected as a complete answer. Callers read "not
+    /// listed" as "not there", and rustic's cache deletes what is not listed.
     authoritative_listing: bool,
+    /// Whether this destination needs tmp-then-rename publication at all; an
+    /// object store wrapped only for its listing does not (D2).
+    publishes: bool,
     /// Tmp files this process created, failed to remove after a failed
     /// attempt (the destination was unreachable even on a fresh connection),
     /// and will try to remove again on the next attempt that gets through.
@@ -604,7 +917,7 @@ impl AtomicPackBackend {
         policy: RetryPolicy,
         metadata: bool,
     ) -> Arc<dyn WriteBackend> {
-        Self::build(inner, factory, policy, metadata, false)
+        Self::build(inner, factory, policy, metadata, false, true)
     }
 
     /// [`Self::around_covering`] that also answers every listing from the
@@ -616,7 +929,7 @@ impl AtomicPackBackend {
         policy: RetryPolicy,
         metadata: bool,
     ) -> Arc<dyn WriteBackend> {
-        Self::build(inner, factory, policy, metadata, true)
+        Self::build(inner, factory, policy, metadata, true, true)
     }
 
     fn build(
@@ -625,6 +938,7 @@ impl AtomicPackBackend {
         policy: RetryPolicy,
         metadata: bool,
         authoritative_listing: bool,
+        publishes: bool,
     ) -> Arc<dyn WriteBackend> {
         Arc::new(Self {
             inner,
@@ -633,21 +947,30 @@ impl AtomicPackBackend {
             policy,
             metadata,
             authoritative_listing,
+            publishes,
             pending: Mutex::new(Vec::new()),
         })
     }
 
-    /// Wrap `inner` for `cfg`'s destination, or hand it back when the
-    /// destination is not one of the two covered families (S3/R2 are atomic
-    /// already: D2).
+    /// Wrap `inner` for `cfg`'s destination, or hand it back when there is
+    /// nothing to add: `rest:`, whose lister reports its own failures.
+    /// Publication covers the SFTP and local-directory families only (S3/R2
+    /// are atomic already: D2); the strict listing covers every `opendal:`
+    /// destination.
     pub fn wrap(
         inner: Arc<dyn WriteBackend>,
         cfg: &crate::store::StoreConfig,
     ) -> Arc<dyn WriteBackend> {
-        let Some((scheme, options)) = cfg.pack_publication_target() else {
+        let publication = cfg.pack_publication_target();
+        let publishes = publication.is_some();
+        let listing = cfg
+            .repo_root
+            .strip_prefix("opendal:")
+            .map(|scheme| (scheme.to_string(), cfg.backend_options()));
+        let authoritative_listing = listing.is_some();
+        let Some((scheme, options)) = publication.or(listing) else {
             return inner;
         };
-        let authoritative_listing = scheme == "sftp";
         Self::build(
             inner,
             Box::new(move || {
@@ -657,6 +980,7 @@ impl AtomicPackBackend {
             RetryPolicy::default(),
             cfg.publishes_metadata_atomically(),
             authoritative_listing,
+            publishes,
         )
     }
 
@@ -860,7 +1184,8 @@ impl WriteBackend for AtomicPackBackend {
     }
 
     fn write_bytes(&self, tpe: FileType, id: &Id, cacheable: bool, buf: Bytes) -> RusticResult<()> {
-        let Some(kind) = FileKind::from_type(tpe, self.metadata) else {
+        let kind = FileKind::from_type(tpe, self.metadata).filter(|_| self.publishes);
+        let Some(kind) = kind else {
             return self.inner.write_bytes(tpe, id, cacheable, buf);
         };
         self.publish_with_retry(kind, &id.to_hex(), &buf)
@@ -1163,5 +1488,378 @@ mod tests {
         assert!(failure_words("renaming", &denied)
             .to_string()
             .contains("refused permission"));
+    }
+
+    /// A storage service shaped like the SFTP one (no recursive listing, so
+    /// opendal walks directory by directory) that fails on request.
+    mod flaky {
+        use opendal::raw::{oio, Access, AccessorInfo, OpList, RpList};
+        use opendal::{Capability, EntryMode, Error, ErrorKind, Metadata};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug, Default)]
+        pub struct Faults {
+            /// Listings of this directory still to fail when they are opened.
+            pub open: BTreeMap<String, usize>,
+            /// Listings of this directory still to fail after one entry.
+            pub mid: BTreeMap<String, usize>,
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct Service {
+            pub tree: Arc<BTreeMap<String, Vec<String>>>,
+            pub faults: Arc<Mutex<Faults>>,
+        }
+
+        /// What a dropped SSH connection looks like, with a host name in it
+        /// that must never reach the user.
+        fn dropped() -> Error {
+            Error::new(ErrorKind::Unexpected, "sftp error")
+                .set_source(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "Connection to secret-host closed: Broken pipe",
+                ))
+                .set_temporary()
+        }
+
+        fn take(map: &mut BTreeMap<String, usize>, path: &str) -> bool {
+            match map.get_mut(path) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        pub struct Lister {
+            entries: std::vec::IntoIter<String>,
+            fail_after: Option<usize>,
+        }
+
+        impl oio::List for Lister {
+            async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
+                match self.fail_after.as_mut() {
+                    Some(0) => return Err(dropped()),
+                    Some(left) => *left -= 1,
+                    None => {}
+                }
+                Ok(self.entries.next().map(|path| {
+                    let meta = if path.ends_with('/') {
+                        Metadata::new(EntryMode::DIR)
+                    } else {
+                        Metadata::new(EntryMode::FILE).with_content_length(7)
+                    };
+                    oio::Entry::new(&path, meta)
+                }))
+            }
+        }
+
+        impl Access for Service {
+            type Reader = ();
+            type Writer = ();
+            type Lister = Lister;
+            type Deleter = ();
+            type Copier = ();
+
+            fn info(&self) -> Arc<AccessorInfo> {
+                let info = AccessorInfo::default();
+                info.set_scheme("flaky").set_native_capability(Capability {
+                    list: true,
+                    ..Default::default()
+                });
+                Arc::new(info)
+            }
+
+            async fn list(&self, path: &str, _: OpList) -> opendal::Result<(RpList, Lister)> {
+                let mut faults = self.faults.lock().unwrap();
+                if take(&mut faults.open, path) {
+                    return Err(dropped());
+                }
+                let fail_after = take(&mut faults.mid, path).then_some(1);
+                let entries = self.tree.get(path).cloned().unwrap_or_default();
+                Ok((
+                    RpList::default(),
+                    Lister {
+                        entries: entries.into_iter(),
+                        fail_after,
+                    },
+                ))
+            }
+        }
+    }
+
+    const SHARDS: [&str; 4] = ["aa", "bb", "cc", "dd"];
+
+    fn flaky_over(service: flaky::Service, retries: usize) -> OperatorIo {
+        OperatorIo::from_factory(
+            Arc::new(move || Ok(opendal::OperatorBuilder::new(service.clone()).finish())),
+            retries,
+            ListPolicy {
+                attempts: retries + 1,
+                backoff: Duration::from_millis(1),
+                timeout: Duration::from_secs(5),
+                workers: 3,
+            },
+        )
+        .expect("flaky operator")
+    }
+
+    /// `data/<xx>/` with two files in each of four directories.
+    fn flaky_io(faults: flaky::Faults, retries: usize) -> OperatorIo {
+        let mut tree = BTreeMap::new();
+        tree.insert(
+            "data/".to_string(),
+            SHARDS.iter().map(|s| format!("data/{s}/")).collect(),
+        );
+        for shard in SHARDS {
+            tree.insert(
+                format!("data/{shard}/"),
+                (1..=2)
+                    .map(|n| format!("data/{shard}/{shard}{n}"))
+                    .collect(),
+            );
+        }
+        let service = flaky::Service {
+            tree: Arc::new(tree),
+            faults: Arc::new(Mutex::new(faults)),
+        };
+        flaky_over(service, retries)
+    }
+
+    fn every_file() -> Vec<String> {
+        SHARDS
+            .iter()
+            .flat_map(|s| (1..=2).map(move |n| format!("data/{s}/{s}{n}")))
+            .collect()
+    }
+
+    fn sorted_paths(files: Vec<FileEntry>) -> Vec<String> {
+        let mut paths: Vec<String> = files.into_iter().map(|f| f.path).collect();
+        paths.sort();
+        paths
+    }
+
+    /// L1: a connection dropped while a subdirectory is being opened costs a
+    /// retry of that directory, never the directory's files.
+    #[test]
+    fn a_drop_opening_a_subdirectory_loses_no_files() {
+        let mut faults = flaky::Faults::default();
+        faults.open.insert("data/bb/".to_string(), 1);
+        let files = flaky_io(faults, 2)
+            .list_files("data/")
+            .expect("one drop is survivable");
+        assert_eq!(sorted_paths(files), every_file());
+    }
+
+    /// L1: a drop part-way through a directory neither loses nor repeats files.
+    #[test]
+    fn a_drop_inside_a_directory_loses_and_repeats_nothing() {
+        let mut faults = flaky::Faults::default();
+        faults.mid.insert("data/cc/".to_string(), 1);
+        faults.mid.insert("data/".to_string(), 1);
+        let files = flaky_io(faults, 2)
+            .list_files("data/")
+            .expect("one drop is survivable");
+        assert_eq!(sorted_paths(files), every_file());
+    }
+
+    /// L1: a second walk reuses the first one's connection instead of opening
+    /// another against the account's limit.
+    #[test]
+    fn a_second_walk_opens_no_new_connection() {
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut io = flaky_io(flaky::Faults::default(), 0);
+        io.listing.workers = 1;
+        let (inner, count) = (io.factory.clone(), opened.clone());
+        io.factory = Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            inner()
+        });
+        io.list_files("data/").expect("first walk");
+        io.list_files("data/").expect("second walk");
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// L1: rustic deletes every cached file a listing does not name
+    /// (`vendor/rustic_core/src/backend/cache.rs`, `list_with_size`), so one
+    /// drop while `index/` is listed must not cost the local cache. A file
+    /// that a complete listing really does not name is still dropped.
+    #[test]
+    fn a_drop_while_listing_index_leaves_the_local_cache_alone() {
+        use rustic_backend::BackendOptions;
+        use rustic_core::repofile::{IndexId, MasterKey};
+        use rustic_core::{
+            ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends,
+            RepositoryOptions,
+        };
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let held: Vec<String> = ["1a", "2b"].iter().map(|p| p.repeat(32)).collect();
+        let gone = "3c".repeat(32);
+
+        let mut tree = BTreeMap::new();
+        tree.insert(
+            "index/".to_string(),
+            held.iter().map(|id| format!("index/{id}")).collect(),
+        );
+        let faults = Arc::new(Mutex::new(flaky::Faults::default()));
+        let service = flaky::Service {
+            tree: Arc::new(tree),
+            faults: faults.clone(),
+        };
+        let factory: IoFactory = Box::new(move || {
+            let service = service.clone();
+            let io: Arc<dyn PackIo> = Arc::new(flaky_over(service, 2));
+            Ok(io)
+        });
+        let local = BackendOptions::default()
+            .repository(repo_dir.path().to_str().unwrap())
+            .to_backends()
+            .unwrap()
+            .repository();
+        let backends = RepositoryBackends::new(
+            AtomicPackBackend::around_listing(local, factory, RetryPolicy::default(), false),
+            None,
+        );
+        let options = RepositoryOptions::default().cache_dir(cache_dir.path().to_path_buf());
+        let repo = Repository::new(&options, &backends)
+            .unwrap()
+            .init(
+                &Credentials::Masterkey(MasterKey::new()),
+                &KeyOptions::default(),
+                &ConfigOptions::default(),
+            )
+            .unwrap();
+
+        let cache = cache_dir.path().join(repo.config().id.to_hex().as_str());
+        let cached = |id: &str| cache.join("index").join(&id[..2]).join(id);
+        for id in held.iter().chain([&gone]) {
+            std::fs::create_dir_all(cached(id).parent().unwrap()).unwrap();
+            std::fs::write(cached(id), [0_u8; 7]).unwrap();
+        }
+
+        faults.lock().unwrap().open.insert("index/".to_string(), 1);
+        let listed = repo
+            .list::<IndexId>()
+            .expect("one drop is survivable")
+            .count();
+
+        for id in &held {
+            assert!(
+                cached(id).exists(),
+                "a cached file the repository holds was deleted"
+            );
+        }
+        assert!(!cached(&gone).exists(), "a file really gone stays cached");
+        assert_eq!(listed, held.len());
+    }
+
+    /// An inner backend whose listing is what rustic's opendal lister gives
+    /// after it drops errors: a short answer that looks complete.
+    #[derive(Debug)]
+    struct ShortLister;
+
+    impl ReadBackend for ShortLister {
+        fn location(&self) -> String {
+            "short".to_string()
+        }
+        fn list_with_size(&self, _: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            Ok(Vec::new())
+        }
+        fn read_full(&self, _: FileType, _: &Id) -> RusticResult<Bytes> {
+            Err(backend_error("unused".to_string()))
+        }
+        fn read_partial(
+            &self,
+            _: FileType,
+            _: &Id,
+            _: bool,
+            _: u32,
+            _: u32,
+        ) -> RusticResult<Bytes> {
+            Err(backend_error("unused".to_string()))
+        }
+        fn warmup_path(&self, _: FileType, _: &Id) -> String {
+            String::new()
+        }
+    }
+
+    impl WriteBackend for ShortLister {
+        fn create(&self) -> RusticResult<()> {
+            Ok(())
+        }
+        fn write_bytes(&self, _: FileType, _: &Id, _: bool, _: Bytes) -> RusticResult<()> {
+            Ok(())
+        }
+        fn remove(&self, _: FileType, _: &Id, _: bool) -> RusticResult<()> {
+            Ok(())
+        }
+    }
+
+    fn opendal_config(scheme: &str, options: &[(&str, &str)]) -> crate::store::StoreConfig {
+        crate::store::StoreConfig {
+            repo_root: format!("opendal:{scheme}"),
+            key_file: "unused".into(),
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            connections: 1,
+            cache_dir: None,
+            no_cache: true,
+        }
+    }
+
+    /// L1: no `opendal:` destination is listed by rustic's own lister, which
+    /// answers with whatever it had collected when a listing failed.
+    #[test]
+    fn every_opendal_destination_is_listed_by_the_strict_lister() {
+        let id = "4d".repeat(32);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("index")).unwrap();
+        std::fs::write(root.path().join("index").join(&id), b"x").unwrap();
+        let fs = opendal_config("fs", &[("root", root.path().to_str().unwrap())]);
+        let listed = AtomicPackBackend::wrap(Arc::new(ShortLister), &fs)
+            .list_with_size(FileType::Index)
+            .unwrap();
+        assert_eq!(listed, vec![(id.parse::<Id>().unwrap(), 1)]);
+
+        // An object store that cannot be reached is an error, not "empty".
+        let s3 = opendal_config(
+            "s3",
+            &[
+                ("bucket", "b"),
+                ("endpoint", "http://127.0.0.1:1"),
+                ("region", "auto"),
+                ("access_key_id", "none"),
+                ("secret_access_key", "none"),
+                ("disable_config_load", "true"),
+                ("retry", "false"),
+            ],
+        );
+        let error = AtomicPackBackend::wrap(Arc::new(ShortLister), &s3)
+            .list_with_size(FileType::Index)
+            .expect_err("unreachable is not empty")
+            .to_string();
+        assert!(error.contains("what it holds is unknown"), "{error}");
+        assert!(!error.contains("127.0.0.1"), "{error}");
+    }
+
+    /// L1: a directory that never lists makes the whole listing an error, with
+    /// a cause and without the host; a shorter list is never returned.
+    #[test]
+    fn a_directory_that_never_lists_is_an_error_not_a_shorter_list() {
+        let mut faults = flaky::Faults::default();
+        faults.open.insert("data/cc/".to_string(), usize::MAX);
+        let error = flaky_io(faults, 1)
+            .list_files("data/")
+            .expect_err("a partial list must not be returned");
+        let words = format!("{error:#}");
+        assert!(words.contains("the connection was dropped"), "{words}");
+        assert!(words.contains("2 attempts"), "{words}");
+        assert!(!words.contains("secret-host"), "{words}");
     }
 }
