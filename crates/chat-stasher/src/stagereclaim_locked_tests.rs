@@ -421,3 +421,25 @@ fn killed_between_two_deletes_the_next_run_finishes() {
         .unwrap();
     assert_eq!(archived.machines[0].sessions.len(), 2);
 }
+
+/// Two passes that both found it due: the second asks again under the lock.
+#[test]
+fn a_run_no_longer_due_once_it_holds_the_lock_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path());
+    let destinations = rig.destinations();
+    let (state, stage) = (rig.state(), rig.stage());
+    let run = reclaim_stage_locked(LockedRequest {
+        stage: &stage,
+        destinations: &destinations,
+        apply: true,
+        mirror: None,
+        state_dir: &state,
+        legacy_owner: None,
+        sealed_before: None,
+        timing: SHORT,
+        still_due: Some(&|_| false),
+    });
+    assert!(matches!(run, Err(NotStarted::NotDue)));
+    assert_eq!(rig.shards(), 2);
+}

@@ -485,3 +485,30 @@ fn a_stage_over_the_cap_is_named_on_the_line() {
     let line = rig.step(&config, unix_now_secs().unwrap());
     assert!(line.contains("warning: the stage holds"), "{line}");
 }
+
+#[test]
+fn a_weekly_unit_that_cannot_be_retired_is_left_in_place_and_said() {
+    let rig = Rig::new();
+    let now = rig.make_due();
+    let off = |_: &StoreConfig, _: &Path| true;
+    let retire = |_: &Config, _: &Path, _: &str| Err("synthetic refusal".to_string());
+    let line = stage_reclaim_step(
+        &rig.upgraded(),
+        &rig.stage(),
+        &ReclaimOverrides::default(),
+        &StageStepEnv {
+            state_dir: rig.state(),
+            data_root: rig.root().join("data"),
+            units: vec![rig.unit(&rig.stage(), UnitActivity::Active, &[])],
+            scheduler_readable: true,
+            now_unix: Some(now),
+            off_this_disk: &off,
+            timing: LockTiming::default(),
+            retire_weekly_unit: &retire,
+        },
+    );
+    assert!(
+        line.ends_with("the weekly reclaim job is left in place: synthetic refusal"),
+        "{line}"
+    );
+}

@@ -532,3 +532,77 @@ fn setup_writes_the_answer_for_a_fresh_install_only() {
     );
     assert_eq!(sandbox.shards().len(), 1);
 }
+
+/// Acceptance 6: a blocked reclaim is the reclaim's business, not the pass's.
+/// D4: the old record file is read, never rewritten.
+#[test]
+fn a_blocked_reclaim_leaves_the_pass_and_the_old_record_as_they_were() {
+    let sandbox = Box_::new();
+    needs_another_device!(sandbox);
+    let base = sandbox.away.as_ref().unwrap().path().to_path_buf();
+    let table = |name: &str| {
+        format!(
+            "[destinations.{name}]\nrepo = '{}'\nkey_file = '{}'\nno_cache = true\n",
+            base.join(format!("repo-{name}")).display(),
+            sandbox.path(&format!("key-{name}.json")).display()
+        )
+    };
+    fs::write(
+        sandbox.config_file(),
+        format!(
+            "push_only_if_changed = false\n[sources]\n[stage]\npath = '{}'\nreclaim = 'auto'\n\
+             {}{}",
+            sandbox.stage().display(),
+            table("a"),
+            table("b")
+        ),
+    )
+    .unwrap();
+    sandbox.seal("{\"n\":1}");
+    let stage = sandbox.stage();
+    let pushed = sandbox.run(&[
+        "push",
+        "--destination",
+        "b",
+        "--stage",
+        stage.to_str().unwrap(),
+        "--machine",
+        MACHINE,
+    ]);
+    assert_eq!(pushed.status.code(), Some(0), "{}", text(&pushed));
+    // Recently pushed, so it has to prove; and now it cannot.
+    fs::remove_dir_all(base.join("repo-b")).unwrap();
+    chat_stasher::reclaimstate::record(
+        &sandbox.state(),
+        &chat_stasher::reclaimstate::ReclaimAttempt {
+            version: chat_stasher::reclaimstate::RECLAIM_STATE_VERSION,
+            finished_at_unix: now() - 30 * DAY,
+            apply: true,
+            outcome: chat_stasher::reclaimstate::ReclaimOutcome::Ok,
+            blocked: Vec::new(),
+            destination_health: None,
+            consecutive_blocked: 0,
+            candidates: Some(0),
+            candidate_bytes: Some(0),
+        },
+    )
+    .unwrap();
+    let old = chat_stasher::reclaimstate::reclaim_state_path(&sandbox.state());
+    let before = fs::read(&old).unwrap();
+
+    sandbox.make_due();
+    let out = sandbox.run(&["run-once", "--destination", "a", "--machine", MACHINE]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        text(&out).contains("stage reclaim: blocked: b "),
+        "{}",
+        text(&out)
+    );
+    assert!(matches!(
+        chat_stasher::runstate::load(&sandbox.state()),
+        chat_stasher::runstate::RunStateRead::Present(run)
+            if run.outcome == chat_stasher::runstate::RunOutcome::Completed
+    ));
+    assert_eq!(sandbox.shards().len(), 1);
+    assert_eq!(fs::read(&old).unwrap(), before);
+}
