@@ -43,10 +43,29 @@ pub const DEFAULT_DESTINATION: &str = "default";
 pub struct PushRecord {
     /// Wall-clock seconds since the epoch at the moment the push finished.
     pub finished_at_unix: u64,
+    /// When the push started. Absent in records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix: Option<u64>,
     /// The machine label the push wrote its snapshot under.
     pub machine: String,
     /// Snapshots in the destination after this push (`[push] snapshots`).
     pub snapshots_in_repo: u64,
+}
+
+/// How long before its end a push without a recorded start counts as started.
+const ASSUMED_PUSH_SECS: u64 = 86_400;
+
+impl PushRecord {
+    /// The time before which whatever was sealed is taken to be in this push
+    /// (ADR-067 D3). Without a recorded start it is 24 h before the end, which
+    /// can only leave sessions for later. A start after the end (the clock
+    /// moved) is not believed past the end.
+    pub fn effective_started_at(&self) -> u64 {
+        match self.started_at_unix {
+            Some(started) => started.min(self.finished_at_unix),
+            None => self.finished_at_unix.saturating_sub(ASSUMED_PUSH_SECS),
+        }
+    }
 }
 
 /// The whole file: one row per destination a push on this machine succeeded
@@ -85,6 +104,25 @@ pub fn record_success(
     snapshots_in_repo: u64,
     finished_at_unix: u64,
 ) -> anyhow::Result<()> {
+    record_success_started(
+        state_dir,
+        destination,
+        machine,
+        snapshots_in_repo,
+        None,
+        finished_at_unix,
+    )
+}
+
+/// [`record_success`] with the time the push started.
+pub fn record_success_started(
+    state_dir: &Path,
+    destination: &str,
+    machine: &str,
+    snapshots_in_repo: u64,
+    started_at_unix: Option<u64>,
+    finished_at_unix: u64,
+) -> anyhow::Result<()> {
     crate::test_identity_guard::refuse_fixture_write(&[destination, machine], state_dir)?;
     let mut state = match load(state_dir) {
         PushStateRead::Present(state) => state,
@@ -104,6 +142,7 @@ pub fn record_success(
         destination.to_string(),
         PushRecord {
             finished_at_unix,
+            started_at_unix,
             machine: machine.to_string(),
             snapshots_in_repo,
         },
@@ -155,9 +194,31 @@ mod tests {
     fn record() -> PushRecord {
         PushRecord {
             finished_at_unix: 1_800_000_000,
+            started_at_unix: None,
             machine: "m-unit".to_string(),
             snapshots_in_repo: 7,
         }
+    }
+
+    #[test]
+    fn a_record_without_a_start_counts_as_started_a_day_before_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path();
+        fs::write(
+            push_state_path(state_dir),
+            r#"{"version":1,"pushes":{"d":{"finished_at_unix":200000,"machine":"m","snapshots_in_repo":1}}}"#,
+        )
+        .unwrap();
+        let read = |name: &str| match load(state_dir) {
+            PushStateRead::Present(state) => state.pushes[name].clone(),
+            other => panic!("expected a present state, got {other:?}"),
+        };
+        assert_eq!(read("d").started_at_unix, None);
+        assert_eq!(read("d").effective_started_at(), 200_000 - 86_400);
+        record_success_started(state_dir, "e", "m", 1, Some(150), 160).unwrap();
+        assert_eq!(read("e").effective_started_at(), 150);
+        record_success_started(state_dir, "e", "m", 1, Some(999), 160).unwrap();
+        assert_eq!(read("e").effective_started_at(), 160);
     }
 
     /// The whole point of the file: two destinations, two independent
