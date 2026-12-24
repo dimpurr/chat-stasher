@@ -77,6 +77,8 @@ pub mod sidecar;
 pub mod snapshot_cache;
 pub mod sources;
 pub mod sqlite_probe;
+pub mod stagelock;
+pub mod stagepolicy;
 pub mod stagereclaim;
 pub mod store;
 pub mod test_identity_guard;
