@@ -283,6 +283,7 @@ SUPPORTED_TIME_HARNESSES = (
     "claude-code",
     "codex",
     "opencode",
+    "kilo",
     "cursor",
     "gemini-cli",
     "google-antigravity",

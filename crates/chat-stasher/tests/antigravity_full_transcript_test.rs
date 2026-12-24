@@ -16,6 +16,9 @@ fn scan(root: &Path) -> ScanReport {
     roots.truncate(1);
     for (_, cell) in roots[0]["paths"].as_object_mut().unwrap() {
         cell["template"] = root.to_string_lossy().into_owned().into();
+        // Only macOS is measured; an unascertained cell is never scanned, and
+        // this test is about the rule for the two files on every platform.
+        cell["confidence"] = "measured-locally".into();
     }
     let registry: HarnessRegistry = serde_json::from_value(registry).unwrap();
     scanner::scan_with_registry_and_machine(&Config::default(), &registry, "fixture-machine")
