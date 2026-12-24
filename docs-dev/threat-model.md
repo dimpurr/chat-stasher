@@ -31,7 +31,7 @@ Understanding the roles below requires knowing the path the content takes.
    outbox** inside your browser profile — before attempting any delivery, so a
    service worker killed mid-flight cannot lose it without a trace
    (`apps/extension/lib/outbox.ts:404-482`;
-   `apps/extension/entrypoints/background.ts:424-441`).
+   `apps/extension/entrypoints/background.ts:427-444`).
 3. The extension delivers the bundle to a **Native Messaging host** — the
    `chat-stasher` binary you registered with
    `chat-stasher install-native-host --stage <path>` — over
@@ -40,7 +40,7 @@ Understanding the roles below requires knowing the path the content takes.
    (`apps/extension/lib/native-host.ts:770-820`;
    `crates/chat-stasher/src/nativehost.rs:3034-3045`). The bundle leaves the
    outbox **only** on a matching `ack`
-   (`apps/extension/lib/native-host.ts:1134-1143`). Separately, the CLI reads
+   (`apps/extension/lib/native-host.ts:1148-1157`). Separately, the CLI reads
    local coding-harness session stores (`collect`, `status`) and can take bundles
    from a directory by hand (`ingest --inbox`)
    (`crates/chat-stasher/src/main.rs:1103-1211`).
@@ -112,7 +112,7 @@ Concretely, five separate plaintext exposures:
    database, inside your browser profile
    (`apps/extension/lib/outbox.ts:110-127`, `:404-482`). The record's `raw.text`
    field is the raw response body — the conversation itself
-   (`apps/extension/entrypoints/background.ts:277-280`). It sits there,
+   (`apps/extension/entrypoints/background.ts:280-283`). It sits there,
    readable by anything running as you, until the host answers a matching `ack`
    and the record is deleted (`apps/extension/lib/outbox.ts:485-500`). **We do
    not encrypt it, we do not restrict its permissions, and we do not shorten
@@ -237,7 +237,7 @@ storage for the key, or passphrase-wrapping of the key file.
 |---|---|
 | **Can see** | Your conversations — they always could; they host them. Additionally, the extension's capture is indistinguishable from your own browsing, because it reads responses to requests **made in your already-logged-in session**. |
 | **Cannot see** | That the capture happened, as far as we know — but see the caveat below. |
-| **Evidence** | The hook wraps `fetch` in the page's own world — `window.fetch` is replaced by the wrapper defined at `apps/extension/lib/page-hook.ts:884-933` — and reads a clone of responses the page already requested (`apps/extension/lib/page-hook.ts:884`; `apps/extension/entrypoints/dw-fetch-main.content.ts:13-15`). On claude.ai's newer interface the extension requests the open conversation itself (`apps/extension/lib/claude-live.ts:9-19`). Backfill, when enabled, issues additional requests to the same origin (`apps/extension/lib/backfill/engine.ts:2217-2226`, `:3129-3133`). |
+| **Evidence** | The hook wraps `fetch` in the page's own world — `window.fetch` is replaced by the wrapper defined at `apps/extension/lib/page-hook.ts:884-933` — and reads a clone of responses the page already requested (`apps/extension/lib/page-hook.ts:884`; `apps/extension/entrypoints/dw-fetch-main.content.ts:13-15`). On claude.ai's newer interface the extension requests the open conversation itself (`apps/extension/lib/claude-live.ts:9-19`). Backfill, when enabled, issues additional requests to the same origin (`apps/extension/lib/backfill/engine.ts:2229-2238`, `:3083-3087`). |
 
 **Caveat, stated honestly, and one measurement this document owes the reader:**
 the "cannot see that the capture happened" line above is about what the platform
@@ -272,26 +272,26 @@ in the page, ChatGPT loads only a recent slice, and the extension requests the
 full conversation itself, with the access token it reads from the same origin's
 `/api/auth/session` (`apps/extension/lib/page-hook.ts:861-870` — the paged
 window the hook notices and refuses to archive;
-`apps/extension/entrypoints/dw-bridge.content.ts:333-337,717-745` — the seen
+`apps/extension/entrypoints/dw-bridge.content.ts:323-327,701-729` — the seen
 conversation triggers the extra request;
-`apps/extension/lib/platform-auth.ts:48,93-109` — the session-token read;
-`:121-133` — the in-memory cache and bearer header). The full-conversation
+`apps/extension/lib/platform-auth.ts:48,108-124` — the session-token read;
+`:136-148` — the in-memory cache and bearer header). The full-conversation
 request is made at most once per 15 seconds per conversation
-(`apps/extension/lib/platform-auth.ts:860-869`); the first request also reads
+(`apps/extension/lib/platform-auth.ts:875-884`); the first request also reads
 the session token once, which the content script then keeps in memory
-(`apps/extension/lib/platform-auth.ts:93-109,121-133`; `apps/extension/entrypoints/dw-bridge.content.ts:586-594`). A script on the page itself could
+(`apps/extension/lib/platform-auth.ts:108-124,136-148`; `apps/extension/entrypoints/dw-bridge.content.ts:576-581`). A script on the page itself could
 already read the same token, so this adds no new party who can see it. **Two
 other
 platforms are places where the extension sends a credential rather than only
 cookies** (backfill requests, and on Gemini the live leg too): Kimi reads the page
 origin's own `localStorage.access_token` at request time, sends it to Kimi's two
 backfill paths and nothing else, and holds no copy
-(`apps/extension/lib/platform-auth.ts:219`, `:329-363`;
-`apps/extension/entrypoints/dw-bridge.content.ts:503-521`);
+(`apps/extension/lib/platform-auth.ts:234`, `:344-378`;
+`apps/extension/entrypoints/dw-bridge.content.ts:493-511`);
 Gemini reads three values out of the page's own `WIZ_global_data` — the XSRF token
 that goes in the request body, and two identifiers that go in the query — through
 a page-world pull, per request, holding no copy, and attaches them to its two RPCs
-and nothing else (`apps/extension/lib/platform-auth.ts:714-821`;
+and nothing else (`apps/extension/lib/platform-auth.ts:729-836`;
 `apps/extension/lib/contract.ts:34-95`). By the same argument that applies on
 ChatGPT, neither adds a party who could not already see it — any script on those
 origins, and the pages' own requests, carry those same values. Gemini's borrow
@@ -304,15 +304,15 @@ traffic:** the page reads a conversation over binary RPC and makes no REST GET,
 so the extension requests the REST detail of the conversation on screen itself,
 once per opened conversation and at most six times after an action, stopping on
 401, 403 or 429 (`apps/extension/lib/claude-live.ts:9-19`, `:120-172`). The
-extension does not decode the RPC. **ChatGPT Dots** (experimental, only while
-backfill runs) add GETs of the Dot list, a room's members and its messages: new
+extension does not decode the RPC. **ChatGPT Dots** (experimental, while backfill is
+switched on; a job of its own with its own daily count) add GETs of the Dot list, a room's members and its messages: new
 messages at most hourly, the whole room again weekly
-(`apps/extension/lib/backfill/dot.ts:25-35`). On 2026-12-24 one live read on
+(`apps/extension/lib/backfill/dot.ts:25-37`). On 2026-12-24 one live read on
 claude.ai was sealed into the stage (push and archive read-back not shown; the
 re-reads after an action not tried). The Dot reads have not been observed running
 against the live site. **Backfill is
 different** — it walks conversation lists and detail endpoints
-(`apps/extension/lib/backfill/engine.ts:2217-2226`, `:3129-3133`), which produces a
+(`apps/extension/lib/backfill/engine.ts:2229-2238`, `:3083-3087`), which produces a
 request pattern the platform can see and which does not look like a human
 reading their history. **We have not investigated** whether any platform's terms
 of service prohibit this, nor whether any platform rate-limits or flags such a
@@ -333,7 +333,7 @@ coordination sentence the extension shows is about *this* machine: when the loca
 coordination channel is unavailable — an older host, or a host that cannot be
 reached — the leg does not run at all, live capture continues, and the popup says
 exactly that, "Update chat-stasher to enable backfill. Live capture remains
-active in this browser." (`apps/extension/entrypoints/background.ts:2094`;
+active in this browser." (`apps/extension/entrypoints/background.ts:2097`;
 `apps/extension/locales/en.yml:488-489`). Refusing to backfill is the safe
 direction, but that sentence is not a statement about your other machines.
 
@@ -343,8 +343,8 @@ it bounds what you may safely assume is archived:
 
 | Platform | Requests the platform sees | What lands in your archive |
 |---|---|---|
-| **ChatGPT** | Main conversations, archived conversations, project discovery, and per-project conversations; these lists advance on separate cursors under the workspace observed from the page's own outgoing request header (`apps/extension/lib/backfill/types.ts:1786-1803`; `apps/extension/lib/backfill/enumerate.ts:333-403`; `apps/extension/lib/backfill/engine.ts:2697-2725`). If that workspace is unknown or ambiguous, the extension records a named refusal and issues no list request (`apps/extension/entrypoints/background.ts:2182-2194`; `apps/extension/lib/backfill/engine.ts:1991-2006`). | The conversation text, fetched one conversation at a time. Implemented, **not yet observed completing a backfill in a real browser**. Dots add the three room routes above; what is stored is message text, ids, attachment names (never URLs or file contents) and a member list with account ids hashed (`apps/extension/lib/backfill/dot.ts:270-323`). Experimental, not run against the live site. |
-| **DeepSeek**, **Gemini**, **Grok**, **Kimi**, **Claude** | Conversation-list requests **and** requests per conversation — **one per page** on Gemini (a long conversation is several requests), **two** on Grok (a skeleton call, then a content call), plus **one** resolution request on Claude when neither the page's own requests nor its cookie names the organization | The conversation text (`apps/extension/lib/backfill/enumerate.ts:5051-5075`). On all five this is **implemented but not yet observed completing in a real browser**; on Grok and Kimi, whether a long conversation comes back complete is **unverified**, because the extension does not page those endpoints. On DeepSeek the list is paged by `lte_cursor`, taken from the previous page's last row (`apps/extension/lib/backfill/enumerate.ts:2984-2997`); the body is unverified too and that endpoint is not paged — but the body is **checked before it is stored**: the response is a tree, the extension walks it from its newest message back to a root, and a walk that leaves the messages the response carries means that conversation is not archived (`apps/extension/lib/backfill/enumerate.ts:3057-3084`). Gemini **is** paged, to the end of the continuation token, and a conversation needing more than 20 pages is refused and listed as a failure rather than archived in part (`apps/extension/lib/backfill/engine.ts:3260-3343`). Grok's routes were read out of public open-source implementations rather than measured in a logged-in session, and where its sources disagree about the list cursor the leg stops instead of choosing (`apps/extension/lib/backfill/enumerate.ts:3424-3491`; `apps/extension/lib/backfill/engine.ts:2321-2439`). Kimi's routes **were** measured in a logged-in session, and both of its requests carry the token that session uses — read from the page origin's own local storage at request time, held in memory only, and sent to those two paths and no others (`apps/extension/lib/platform-auth.ts:315-352`); a Kimi body response that says it holds only part of a conversation is refused and listed as a failure rather than archived as a whole one (`apps/extension/lib/backfill/engine.ts:3478-3512`) |
+| **ChatGPT** | Main conversations, archived conversations, project discovery, and per-project conversations; these lists advance on separate cursors under the workspace observed from the page's own outgoing request header (`apps/extension/lib/backfill/types.ts:1794-1811`; `apps/extension/lib/backfill/enumerate.ts:333-403`; `apps/extension/lib/backfill/engine.ts:2716-2744`). If that workspace is unknown or ambiguous, the extension records a named refusal and issues no list request (`apps/extension/entrypoints/background.ts:2185-2197`; `apps/extension/lib/backfill/engine.ts:2003-2018`). | The conversation text, fetched one conversation at a time. Implemented, **not yet observed completing a backfill in a real browser**. Dots add the three room routes above; what is stored is message text, ids, attachment names (never URLs or file contents) and a member list with account ids hashed (`apps/extension/lib/backfill/dot.ts:284-337`). Experimental, not run against the live site. |
+| **DeepSeek**, **Gemini**, **Grok**, **Kimi**, **Claude** | Conversation-list requests **and** requests per conversation — **one per page** on Gemini (a long conversation is several requests), **two** on Grok (a skeleton call, then a content call), plus **one** resolution request on Claude when neither the page's own requests nor its cookie names the organization | The conversation text (`apps/extension/lib/backfill/enumerate.ts:5051-5075`). On all five this is **implemented but not yet observed completing in a real browser**; on Grok and Kimi, whether a long conversation comes back complete is **unverified**, because the extension does not page those endpoints. On DeepSeek the list is paged by `lte_cursor`, taken from the previous page's last row (`apps/extension/lib/backfill/enumerate.ts:2984-2997`); the body is unverified too and that endpoint is not paged — but the body is **checked before it is stored**: the response is a tree, the extension walks it from its newest message back to a root, and a walk that leaves the messages the response carries means that conversation is not archived (`apps/extension/lib/backfill/enumerate.ts:3057-3084`). Gemini **is** paged, to the end of the continuation token, and a conversation needing more than 20 pages is refused and listed as a failure rather than archived in part (`apps/extension/lib/backfill/engine.ts:3210-3291`). Grok's routes were read out of public open-source implementations rather than measured in a logged-in session, and where its sources disagree about the list cursor the leg stops instead of choosing (`apps/extension/lib/backfill/enumerate.ts:3424-3491`; `apps/extension/lib/backfill/engine.ts:2340-2458`). Kimi's routes **were** measured in a logged-in session, and both of its requests carry the token that session uses — read from the page origin's own local storage at request time, held in memory only, and sent to those two paths and no others (`apps/extension/lib/platform-auth.ts:330-367`); a Kimi body response that says it holds only part of a conversation is refused and listed as a failure rather than archived as a whole one (`apps/extension/lib/backfill/engine.ts:3426-3460`) |
 | **Perplexity** | Conversation-list requests **and** one `GET /rest/thread/<slug>` per conversation — the same route the live-capture row registers (`apps/extension/lib/contract.ts:486-501`; `apps/extension/lib/backfill/enumerate.ts:3193-3194`) | The conversation text, on the condition the body's own top-level signal says there is no more. A 2026-09-23 logged-in probe observed `has_next_page` (boolean) and `next_cursor` (string or null), so a body that declares more is refused and listed as a failure rather than archived in part, and a body with no `entries` is never a confirmed receipt (`apps/extension/lib/backfill/enumerate.ts:2465-2509`). Implemented, **not yet observed completing a backfill in a real browser**; the observed thread had one entry, so whether a genuinely long thread answers the "more" signal when it truncates was not directly observed. |
 | **Claude** | Conversation-list requests **and** requests per conversation, each addressed by an account-scoped organization; plus **one** organization-list request when the page's own requests and the cookie both answered nothing | The conversation text — the active branch is walked from its newest message back to the branch root; a branch ending at a parent the response does not carry is the branch root only when the body's own shape corroborates it (one shared absent parent, and a root at the foot of the `index` counter — the shared tree-root id every real body omits, measured 2026-09-24), and a missing middle, a dropped prefix, a missing newest message or a cycle in the parent links is refused and listed as a failure (`apps/extension/lib/backfill/enumerate.ts:4370-4448`). Every request path carries the organization, which the page URL does not; it is resolved from evidence in a fixed order and the leg **stops** rather than choosing when an account has several (`apps/extension/lib/backfill/claude-org.ts:219-273`), so the request that is sent is always one the extension itself built for one resolved organization (`apps/extension/lib/backfill/tab-port.ts:491-512`) |
 
@@ -372,7 +372,7 @@ Note also that the extension attempts to extract an account identity (user id,
 email, or handle) from response bodies in order to deduplicate across machines
 (`apps/extension/lib/contract.ts:1706-1709`, `:1759-1775`). That value is written
 into the bundle and therefore into your archive
-(`apps/extension/entrypoints/background.ts:258-260`). It never leaves your
+(`apps/extension/entrypoints/background.ts:261-263`). It never leaves your
 machine, but it means your archive contains your account identifier.
 
 🔴 **Four different account- or install-scoped values end up on this path, and
@@ -387,7 +387,7 @@ away the only way to notice the same account twice.
 
 | Value | Where it is written | Comparable across two installs, or two machines? |
 |---|---|---|
-| **The account id** — the platform's own identifier, extracted from a response body (`identity.level` / `identity.value`) | The sealed shard record in your archive, **verbatim** (`apps/extension/entrypoints/background.ts:258-260`; `apps/extension/lib/contract.ts:1361-1366`; `crates/chat-stasher/src/inbox.rs:503-508`, `:592-597`) | **Yes, and in the clear.** It is the platform's own string — a user id, an email address or a handle — not a digest, so anyone who can read the shard can read it. It is stored but deliberately excluded from the shard's id and dedup key, which stay `platform.sessionId` / `file_sha256` (`crates/chat-stasher/src/inbox.rs:503-508`) |
+| **The account id** — the platform's own identifier, extracted from a response body (`identity.level` / `identity.value`) | The sealed shard record in your archive, **verbatim** (`apps/extension/entrypoints/background.ts:261-263`; `apps/extension/lib/contract.ts:1361-1366`; `crates/chat-stasher/src/inbox.rs:503-508`, `:592-597`) | **Yes, and in the clear.** It is the platform's own string — a user id, an email address or a handle — not a digest, so anyone who can read the shard can read it. It is stored but deliberately excluded from the shard's id and dedup key, which stay `platform.sessionId` / `file_sha256` (`crates/chat-stasher/src/inbox.rs:503-508`) |
 | **The install-local account fingerprint** (`account`) | The same sealed shard record, verbatim (`crates/chat-stasher/src/inbox.rs:509-527`) | **No.** Its salt is generated once per install and never leaves that profile, so two installs mint two incomparable digests for one account (`apps/extension/lib/account-fingerprint.ts:156-191`; `apps/extension/lib/contract.ts:1495-1499`) |
 | **The masterkey-derived account key** (`account_key`) | Sealed-shard **metadata** — never the payload bytes — and the host's local coordination database (`crates/chat-stasher/src/inbox.rs:531`, `:973`; `crates/chat-stasher/src/nativehost.rs:1608-1611`) | **Yes — the one value deliberately comparable across every install and every machine of one person**, and the only one that is. Derived from the archive masterkey, so it is comparable exactly where that key is, and nowhere else (below) |
 | **The session id** (`platform.sessionId` / `session_id`) | The shard's identity axis: the id and the dedup key | Not account-scoped at all. No account and no instance take part in it, and the same session seen by two installs is the same key by construction (`crates/chat-stasher/src/inbox.rs:1562-1570`) |
@@ -499,7 +499,11 @@ compares it with the lease. A session-token read can await before a request, so 
 slot is sampled after that read; each retry samples it again. If the header changes
 while a 401/403 retry is waiting for fresh authorization, the retry is not sent and
 the first refusal, with its own header identity, is returned so the scope suspends.
-If the slot is empty, the request is not sent and the scope is suspended. The raw value is transmitted only in the explicit ChatGPT request
+A tab that has not yet sent an account header fills the slot with `account.id`
+from the signed-in session (`apps/extension/lib/chatgpt-account.ts:29-98`). If
+the slot is still empty, the request is not sent and the leg waits and asks
+again, without suspending the scope
+(`apps/extension/lib/backfill/engine.ts:1727-1734`). The raw value is transmitted only in the explicit ChatGPT request
 header and to the worker boundary; it never enters storage, logs, exports or host
 messages. Before the first list request,
 the run reads the page's current observation and establishes or refreshes the request-header lease from its fingerprint.
@@ -515,21 +519,21 @@ fingerprinted ChatGPT scope helper. An absent or ambiguous header is an explicit
 leave pending work in place. A different salt is incomparable, never an accusation.
 The header is still page-visible, untrusted
 provenance, and distinguishes header values rather than verified people
-(`apps/extension/entrypoints/dw-bridge.content.ts:249-276`, `:624-668`;
-`apps/extension/entrypoints/background.ts:3279-3293`;
+(`apps/extension/entrypoints/dw-bridge.content.ts:263-266`, `:611-657`;
+`apps/extension/entrypoints/background.ts:3364-3378`;
 `apps/extension/lib/backfill/tab-port.ts:229-248`;
 `apps/extension/lib/backfill/tab-port.ts:838-841`;
 `apps/extension/lib/backfill/tab-port.ts:898-926`;
 `apps/extension/lib/backfill/tab-port.ts:1099-1171`, `:1200-1258`;
-`apps/extension/lib/backfill/engine.ts:1644-1659`;
-`apps/extension/lib/backfill/engine.ts:1737-1766`;
-`apps/extension/lib/backfill/engine.ts:2252-2264`;
-`apps/extension/lib/backfill/engine.ts:2736-2747`;
-`apps/extension/lib/backfill/engine.ts:1768-1789`;
-`apps/extension/lib/backfill/engine.ts:3151-3159`;
-`apps/extension/lib/backfill/engine.ts:3214-3223`;
-`apps/extension/lib/backfill/engine.ts:3300-3308`;
-`apps/extension/lib/backfill/engine.ts:3432-3439`;
+`apps/extension/lib/backfill/engine.ts:1647-1662`;
+`apps/extension/lib/backfill/engine.ts:1749-1778`;
+`apps/extension/lib/backfill/engine.ts:2271-2283`;
+`apps/extension/lib/backfill/engine.ts:2753-2764`;
+`apps/extension/lib/backfill/engine.ts:1780-1801`;
+`apps/extension/lib/backfill/engine.ts:3103-3111`;
+`apps/extension/lib/backfill/engine.ts:3164-3173`;
+`apps/extension/lib/backfill/engine.ts:3248-3256`;
+`apps/extension/lib/backfill/engine.ts:3380-3387`;
 `apps/extension/lib/backfill/chatgpt-workspace.ts:1-35`;
 `apps/extension/lib/backfill/chatgpt-workspace.ts:94-96`).
 
@@ -546,19 +550,19 @@ and Grok: each run takes the fingerprint of the account named by its scope befor
 fetching anything and checks every list or body response against it. A proven
 difference on the same install stops with `account-changed` and suspends that
 scope (`apps/extension/lib/backfill/account-lease.ts:161-226`;
-`apps/extension/lib/backfill/engine.ts:1615-1659`;
-`apps/extension/lib/backfill/engine.ts:1677-1722`). ChatGPT's W303
+`apps/extension/lib/backfill/engine.ts:1618-1662`;
+`apps/extension/lib/backfill/engine.ts:1680-1725`). ChatGPT's W303
 lease has a separate request-header source, described above; it does not derive
 account identity from the workspace scope. A capture that names another account
 also suspends every scope of that platform whose recorded fingerprint differs,
 and starts the new account's own scope while the old scope keeps its debts
-(`apps/extension/entrypoints/background.ts:1468-1524`, `:1596-1612`). Missing
+(`apps/extension/entrypoints/background.ts:1471-1527`, `:1599-1615`). Missing
 identity on those four platforms remains incomparable and does not accuse; missing
 or ambiguous ChatGPT request identity instead yields `refused-unknown` and the
 response is not accepted. Fingerprints with different `saltId` values are
 incomparable, not evidence of an account switch. A suspension does not expire
 like a backoff; an agreeing observation lifts it
-(`apps/extension/lib/backfill/types.ts:1919-1939`). This extension-side check
+(`apps/extension/lib/backfill/types.ts:1927-1947`). This extension-side check
 compares only installation-local fingerprints, never the masterkey-derived key
 above, which the host never hands
 back to it.
@@ -634,7 +638,7 @@ The properties that bound this boundary:
   conversation as delivered only when the `ack` carries back both the
   `request_id` and the `sha256` it sent
   (`crates/chat-stasher/src/nativehost.rs:2907-2916`;
-  `apps/extension/lib/native-host.ts:1134-1143`).
+  `apps/extension/lib/native-host.ts:1148-1157`).
 - **The payload is checked before it is sealed**, and a bundle this channel
   cannot archive is refused with a named `nack` rather than stored as raw bytes
   (`crates/chat-stasher/src/nativehost.rs:2923-2929`).
@@ -742,7 +746,7 @@ They reach three different places, and the differences matter:
   incomparable across installs by construction. It is metadata only — counts,
   codes, a version string, a build stamp and timestamps — and it carries no
   conversation text, no session id and no scope label
-  (`apps/extension/entrypoints/background.ts:3107-3141`). This is what makes an
+  (`apps/extension/entrypoints/background.ts:3188-3226`). This is what makes an
   install visible *as an install*: a capture puts the same names on a shard, but
   only this record says how much that profile holds and when it last reported,
   which is what another machine reads when it lists your installs.
@@ -776,7 +780,7 @@ every status report and every capture delivery, and mints a fresh random
 `report_nonce` with each sequence, persisting the pair *before* the message that
 carries it is sent, through one serialised chain
 (`apps/extension/lib/report-seq.ts:1-36`, `:45`, `:170-213`;
-`apps/extension/lib/native-host.ts:1091-1130`). Two copies start from the same
+`apps/extension/lib/native-host.ts:1105-1144`). Two copies start from the same
 stored counter and advance independently, so they eventually **allocate the same
 number** — each doing so with its own random nonce. The host therefore compares
 the pair and not the number: a repeated pair is one allocation arriving twice, a
@@ -802,7 +806,7 @@ with nobody reviewing it. It mints a new install id and then resets the sequence
 in that order, and touches no already-sealed record — captures already archived
 keep the identity they were sealed with
 (`apps/extension/lib/install-identity.ts:71-110`;
-`apps/extension/entrypoints/background.ts:3344-3357`). The card states all four
+`apps/extension/entrypoints/background.ts:3429-3442`). The card states all four
 things a person needs before an irreversible choice: what happened, that nothing
 was lost, that history is not rewritten, and what the button does
 (`apps/extension/locales/en.yml:69-85`).
@@ -1037,17 +1041,17 @@ a real limitation of the current code.
    recorded in the scope's own progress header before the request goes out so a
    write that does not land cannot make it once per wake-up
    (`apps/extension/lib/backfill/claude-page.ts:76-167`;
-   `apps/extension/entrypoints/background.ts:1773-1833`). Kimi's routes, by contrast, were measured in a logged-in session,
+   `apps/extension/entrypoints/background.ts:1776-1836`). Kimi's routes, by contrast, were measured in a logged-in session,
    and its requests carry the page's own login token, read at request time and
-   held in memory only (`apps/extension/lib/platform-auth.ts:305-359`); a body
+   held in memory only (`apps/extension/lib/platform-auth.ts:320-374`); a body
    response that admits it is incomplete is refused and listed as a failure
-   rather than archived (`apps/extension/lib/backfill/engine.ts:3479-3513`).
+   rather than archived (`apps/extension/lib/backfill/engine.ts:3427-3461`).
    Gemini's routes were measured in a logged-in session as well, its requests
    carry three values read out of the page's own bootstrap blob at request time
    and held in memory only, and its body is paged: more than 20 pages and the
    conversation is refused and listed as a failure rather than archived in part
-   (`apps/extension/lib/platform-auth.ts:714-821`;
-   `apps/extension/lib/backfill/engine.ts:3260-3333`). On
+   (`apps/extension/lib/platform-auth.ts:729-836`;
+   `apps/extension/lib/backfill/engine.ts:3210-3281`). On
    **Perplexity** it enumerates your conversations and fetches their content,
    one `GET /rest/thread/<slug>` per conversation, archiving a body only when
    the response declares there is no more
