@@ -17,6 +17,9 @@
  * `chatgpt` platform, so it can never be taken for an ordinary conversation id.
  * Each delivery holds only new or changed messages, with a revision number.
  * Nothing already stored is removed, and absence is never read as deletion.
+ *
+ * Voice calls: a message carries a call card; the transcript has a route of its
+ * own, `GET /backend-api/tbo/<dot>/voice/calls/<call>/transcript` (lib/backfill/dot-calls.ts).
  */
 import type { CapturedFetch } from '../contract';
 import { sha256Hex } from '../native-host';
@@ -46,15 +49,27 @@ export function dotListUrl(origin: string, cursor: string | null): string {
 export function dotRoomUrl(origin: string, roomId: string): string {
   return `${origin}${DOT_ROOMS_PATH}${encodeURIComponent(roomId)}`;
 }
+export function dotTranscriptUrl(origin: string, dotId: string, callId: string): string {
+  return `${origin}${DOT_LIST_PATH}/${encodeURIComponent(dotId)}/voice/calls/${encodeURIComponent(callId)}/transcript`;
+}
 export function dotMessagesUrl(origin: string, roomId: string, before: string | null): string {
   const next = before === null ? '' : `&before=${encodeURIComponent(before)}`;
   return `${dotRoomUrl(origin, roomId)}/messages?limit=${DOT_PAGE_SIZE}${next}`;
 }
 
-type DotRoute = { kind: 'list' } | { kind: 'room'; roomId: string } | { kind: 'messages'; roomId: string };
+type DotRoute = { kind: 'list' } | { kind: 'room'; roomId: string } | { kind: 'messages'; roomId: string }
+  | { kind: 'transcript'; dotId: string; callId: string };
+
+/** Ids that can go into a request path as one segment. */
+export const isDotId = (id: string): boolean => SAFE_ID.test(id);
 
 function dotRoute(pathname: string): DotRoute | null {
   if (pathname === DOT_LIST_PATH) return { kind: 'list' };
+  if (pathname.startsWith(`${DOT_LIST_PATH}/`)) {
+    const [dotId = '', voice, calls, callId = '', transcript, ...more] = pathname.slice(DOT_LIST_PATH.length + 1).split('/');
+    return voice === 'voice' && calls === 'calls' && transcript === 'transcript' && more.length === 0
+      && isDotId(dotId) && isDotId(callId) ? { kind: 'transcript', dotId, callId } : null;
+  }
   if (!pathname.startsWith(DOT_ROOMS_PATH)) return null;
   const [roomId, tail, ...rest] = pathname.slice(DOT_ROOMS_PATH.length).split('/');
   if (!roomId || !SAFE_ID.test(roomId) || rest.length > 0) return null;
@@ -86,6 +101,7 @@ export function isDotRequestUrl(url: string, origin: string): boolean {
     return url === dotListUrl(origin, cursor) && (cursor === null || cursor.length <= 512);
   }
   if (route.kind === 'room') return url === dotRoomUrl(origin, route.roomId);
+  if (route.kind === 'transcript') return url === dotTranscriptUrl(origin, route.dotId, route.callId);
   const before = u.searchParams.get('before');
   return url === dotMessagesUrl(origin, route.roomId, before) && (before === null || SAFE_ID.test(before));
 }
@@ -127,6 +143,38 @@ export interface DotRoomState {
   /** No longer in the Dot list: kept, not asked for new messages. */
   unlisted?: true;
   failed?: DotFailure;
+  /** call id -> what is known about its transcript. Absent in state written before calls. */
+  calls?: Record<string, DotCall>;
+  /** Stored before calls were noted: walk once more to find the cards. */
+  rescan?: true;
+}
+
+export interface DotCall {
+  /** The message that carries the card. */
+  card: string;
+  /** The card's own fields, as received. No decision reads `card_status`. */
+  ended_at?: string;
+  duration_ms?: number;
+  outcome?: string;
+  card_status?: string;
+  /**
+   * Absent = waiting for a transcript. `ready` = stored, one later check owed;
+   * `done` = checked; `unavailable` and `unfinished` are the named end states of
+   * a transcript the site never gave.
+   */
+  phase?: 'ready' | 'done' | 'unavailable' | 'unfinished';
+  /** Not asked again before this time; absent = never asked. */
+  next?: number;
+  /** Answers so far that meant "not yet", "not there", and unfinished later checks. */
+  pending?: number;
+  gone?: number;
+  checks?: number;
+  /** The last record delivered: its revision and the hash of status and entries. */
+  revision?: number;
+  hash?: string;
+  /** A `ready` transcript is in the archive. */
+  stored?: true;
+  failed?: DotFailure;
 }
 
 export type DotMember = Json & { ref: string };
@@ -157,6 +205,8 @@ export interface DotState {
   /** Written by earlier builds; read once into the platform's daily counter. */
   today?: { day: string; count: number; cap?: number };
   blocked?: DotFailure & { retryAt: number };
+  /** A 403 on a transcript: transcripts only are paused. */
+  callsBlocked?: DotFailure & { retryAt: number };
   rooms: Record<string, DotRoomState>;
 }
 
@@ -166,6 +216,25 @@ export interface DotSummary {
   /** Rooms not walked to the start yet. */
   pending: number;
   paused: string | null;
+  /** Voice call transcripts; absent when no call is known. */
+  calls?: DotCallCounts;
+}
+
+export interface DotCallCounts {
+  stored: number;
+  waiting: number;
+  unavailable: number;
+  paused: string | null;
+}
+
+function callCounts(state: DotState): DotCallCounts | undefined {
+  const calls = Object.values(state.rooms).flatMap((room) => Object.values(room.calls ?? {}));
+  if (calls.length === 0) return undefined;
+  const stored = calls.filter((call) => call.stored).length;
+  const unavailable = calls.filter((call) => !call.stored
+    && (call.phase === 'unavailable' || call.phase === 'unfinished')).length;
+  const paused = state.callsBlocked?.why ?? calls.find((call) => call.failed)?.failed?.why ?? null;
+  return { stored, waiting: calls.length - stored - unavailable, unavailable, paused: paused?.slice(0, 120) ?? null };
 }
 
 /**
@@ -180,7 +249,8 @@ export function dotSummary(raw: unknown): DotSummary | null {
   const paused = raw.blocked?.why ?? raw.listFailed?.why ?? rooms.find((room) => room.failed)?.failed?.why ?? null;
   if (rooms.length === 0 && paused === null) return null;
   const captured = rooms.filter((room) => room.walkedAt !== undefined).length;
-  return { captured, pending: rooms.length - captured, paused: paused?.slice(0, 120) ?? null };
+  const calls = callCounts(raw);
+  return { captured, pending: rooms.length - captured, paused: paused?.slice(0, 120) ?? null, ...(calls ? { calls } : {}) };
 }
 
 const waiting = (raw: unknown): DotSummary | null => (raw === undefined || raw === null ? null
@@ -197,11 +267,22 @@ export function mergeDotSummaries(all: ReadonlyArray<DotSummary | null>): DotSum
     captured: sum.captured + next.captured,
     pending: sum.pending + next.pending,
     paused: sum.paused ?? next.paused,
+    ...(sum.calls || next.calls ? { calls: addCounts(sum.calls, next.calls) } : {}),
   }), null);
 }
 
+function addCounts(a: DotCallCounts | undefined, b: DotCallCounts | undefined): DotCallCounts {
+  return {
+    stored: (a?.stored ?? 0) + (b?.stored ?? 0),
+    waiting: (a?.waiting ?? 0) + (b?.waiting ?? 0),
+    unavailable: (a?.unavailable ?? 0) + (b?.unavailable ?? 0),
+    paused: a?.paused ?? b?.paused ?? null,
+  };
+}
+
 export interface DotStatusRow {
-  platform: 'chatgpt-dot';
+  /** Rooms, and voice call transcripts in a row of their own (the host accepts no new keys). */
+  platform: 'chatgpt-dot' | 'chatgpt-dot-calls';
   captured_by_this_browser: number;
   pending: number;
   paused_reason: string | null;
@@ -229,13 +310,23 @@ export async function dotStatusRows(
       paused_reason: summary.paused,
       ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
     });
+    const calls = summary.calls;
+    if (!calls) continue;
+    rows.push({
+      platform: 'chatgpt-dot-calls',
+      captured_by_this_browser: calls.stored,
+      pending: calls.waiting,
+      paused_reason: calls.paused
+        ?? (calls.unavailable > 0 ? `${calls.unavailable} transcripts not available on the site` : null),
+      ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
+    });
   }
   return rows;
 }
 
 export type DotReply =
   | { kind: 'ok'; text: string }
-  | { kind: 'failed'; why: string }
+  | { kind: 'failed'; why: string; status?: number }
   /** The run cannot make requests any more; the caller has its own answer. */
   | { kind: 'end' };
 
@@ -253,11 +344,11 @@ export interface DotSyncEnv {
   deliver(captured: CapturedFetch): Promise<Delivery>;
 }
 
-type Json = Record<string, unknown>;
-const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
-const text = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+export type Json = Record<string, unknown>;
+export const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
+export const text = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
 
-function parse(body: string): Json | null {
+export function parse(body: string): Json | null {
   try {
     const value: unknown = JSON.parse(body);
     return isObject(value) ? value : null;
@@ -268,15 +359,56 @@ function parse(body: string): Json | null {
 
 const isState = (raw: unknown): raw is DotState => isObject(raw) && raw.v === 1 && isObject(raw.rooms);
 
-const hashOf = async (value: string): Promise<string> => (await sha256Hex(value))?.slice(0, 16) ?? value;
+export const hashOf = async (value: string): Promise<string> => (await sha256Hex(value))?.slice(0, 16) ?? value;
 
 function retryDue(failed: DotFailure | undefined, now: number): boolean {
   return !failed || now - failed.at >= Math.min(DOT_CHECK_INTERVAL_MS * 2 ** (failed.count - 1), DOT_MAX_RETRY_MS);
 }
 
-function failure(previous: DotFailure | undefined, why: string, now: number): DotFailure {
+export function failure(previous: DotFailure | undefined, why: string, now: number): DotFailure {
   console.warn(`[chat-stasher] a Dot request did not complete: ${why}; it is tried again later`);
   return { at: now, count: (previous?.count ?? 0) + 1, why };
+}
+
+function spoken(ms: number): string {
+  const total = Math.round(ms / 1000);
+  const [h, m, s] = [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60];
+  return [h ? `${h} h` : '', h || m ? `${m} min` : '', `${s} s`].filter(Boolean).join(' ');
+}
+
+/**
+ * A message in the form its hash was first taken from. Call cards were stored
+ * with other words and fewer fields; hashing that form keeps every stored card
+ * the same message.
+ */
+function hashedForm(message: Json): Json {
+  const content = (message.content as Json[]).map((part) => {
+    if (!isObject(part.call)) return part;
+    const { ended_at: _ended, transcript_status: _status, ...call } = part.call;
+    return { type: part.type, text: '[call: its audio and transcript are not archived]', call };
+  });
+  return { ...message, content };
+}
+
+/** Every call card of a stored page, by call id. */
+function noteCards(room: DotRoomState, items: Json[]): void {
+  const calls = room.calls ??= {};
+  for (const message of items) {
+    const content = isObject(message.content) ? message.content : {};
+    for (const item of Array.isArray(content.attachments) ? content.attachments : []) {
+      if (!isObject(item) || item.type !== 'call') continue;
+      const id = text(item.call_id);
+      if (!id) continue;
+      const call = calls[id] ??= { card: String(message.id) };
+      const ended = text(item.ended_at);
+      if (ended) call.ended_at = ended;
+      if (typeof item.duration_ms === 'number') call.duration_ms = item.duration_ms;
+      const outcome = text(item.outcome);
+      if (outcome) call.outcome = outcome;
+      const status = text(item.transcript_status);
+      if (status) call.card_status = status;
+    }
+  }
 }
 
 /**
@@ -303,11 +435,13 @@ function attachmentPart(raw: unknown): Json {
   if (type === 'call') {
     return {
       type: 'text',
-      text: '[call: its audio and transcript are not archived]',
+      text: typeof item.duration_ms === 'number' ? `[voice call] ${spoken(item.duration_ms)}` : '[voice call]',
       call: {
         ...(text(item.call_id) ? { call_id: item.call_id } : {}),
         ...(typeof item.duration_ms === 'number' ? { duration_ms: item.duration_ms } : {}),
         ...(text(item.outcome) ? { outcome: item.outcome } : {}),
+        ...(text(item.ended_at) ? { ended_at: item.ended_at } : {}),
+        ...(text(item.transcript_status) ? { transcript_status: item.transcript_status } : {}),
       },
     };
   }
@@ -351,6 +485,15 @@ export async function loadDotState(store: BackfillStore, key: string): Promise<D
 export async function runDotSync(env: DotSyncEnv, state: DotState): Promise<void> {
   const key = `${DOT_STATE_PREFIX}${env.scope}`;
   const save = (): Promise<void> => env.store.save(key, state);
+  // State from before calls were noted holds hashes only: find the cards by one more walk.
+  for (const room of Object.values(state.rooms)) {
+    if (room.calls) continue;
+    room.calls = {};
+    if (Object.keys(room.seen).length === 0) continue;
+    room.rescan = true;
+    delete room.rewalk;
+    await save();
+  }
 
   if (state.listedAt === undefined || env.now() - state.listedAt >= DOT_CHECK_INTERVAL_MS) {
     if (retryDue(state.listFailed, env.now()) && await listDots(env, state, save) === 'end') return;
@@ -406,6 +549,7 @@ export async function runDotSync(env: DotSyncEnv, state: DotState): Promise<void
         await save();
         break;
       }
+      noteCards(room, items);
       advance(room, walk, items, env.now());
       delete room.failed;
       await save();
@@ -429,7 +573,9 @@ function nextWalk(room: DotRoomState, now: number): 'catchUp' | 'back' | 'rewalk
     }
   }
   if (!room.reachedStart) return 'back';
-  if (!room.rewalk && !room.unlisted && room.walkedAt !== undefined && now - room.walkedAt >= DOT_REWALK_INTERVAL_MS) {
+  if (!room.unlisted && room.walkedAt !== undefined
+    && (room.rescan || (!room.rewalk && now - room.walkedAt >= DOT_REWALK_INTERVAL_MS))) {
+    delete room.rescan;
     room.rewalk = { before: null };
     delete room.members;
   }
@@ -495,7 +641,7 @@ async function commit(
   const hashes: Record<string, [string, number]> = {};
   for (const message of messages) {
     const id = String(message.id);
-    const hash = await hashOf(JSON.stringify(message));
+    const hash = await hashOf(JSON.stringify(hashedForm(message)));
     const before = room.seen[id];
     if (before?.[0] === hash) continue;
     const revision = (before?.[1] ?? 0) + 1;
@@ -586,7 +732,7 @@ async function listDots(env: DotSyncEnv, state: DotState, save: () => Promise<vo
       if (!SAFE_ID.test(roomId)) return fail('a Dot room id is not usable in a request or a file name');
       listed.add(roomId);
       const room = state.rooms[roomId] ??= {
-        dotId: item.id as string, title: '', back: null, reachedStart: false, seen: {},
+        dotId: item.id as string, title: '', back: null, reachedStart: false, seen: {}, calls: {},
       };
       room.title = text(item.display_name) ?? room.title;
       const owner = text(item.owner_account_user_id);

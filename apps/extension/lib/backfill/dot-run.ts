@@ -12,7 +12,9 @@ import {
   runDotSync,
   type Delivery,
   type DotReply,
+  type DotSyncEnv,
 } from './dot';
+import { runDotCalls } from './dot-calls';
 import type { HttpPort, HttpResponse, SinkOutcome } from './engine';
 import { dailyReserve, sharedPace, updateDaily } from './daily-budget';
 import { drawDailyCap, Pacer, type Clock, type PacePlan } from './pace';
@@ -68,6 +70,8 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
   };
 
   const get = async (url: string, _sessionId: string, fresh: boolean): Promise<DotReply> => {
+    // Once paused, waiting or cut off from the archive, this run asks nothing more.
+    if (result !== 'ran') return { kind: 'end' };
     // Dot requests are counted on the platform's one daily counter.
     const day = dayKeyOf(clock.now());
     const hasDots = Object.keys(state.rooms).length > 0;
@@ -97,7 +101,7 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
       return { kind: 'failed', why: 'transport-error' };
     }
     // A 403 here may only mean that this account has no access to Dots.
-    if (res.status === 403) return { kind: 'failed', why: 'HTTP 403' };
+    if (res.status === 403) return { kind: 'failed', why: 'HTTP 403', status: 403 };
     if (res.status === 401) return block('HTTP 401: the login was refused', DOT_LOGIN_PAUSE_MS);
     // Nothing is stored unless the request is proven to have gone out as this account.
     const sent = res.chatgptAccountIdentity;
@@ -107,12 +111,12 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     if (res.status === 429) {
       return block('HTTP 429', parseRetryAfterMs(res.retryAfter, clock.now()) ?? DOT_RATE_PAUSE_MS);
     }
-    if (res.status < 200 || res.status > 299) return { kind: 'failed', why: `HTTP ${res.status}` };
+    if (res.status < 200 || res.status > 299) return { kind: 'failed', why: `HTTP ${res.status}`, status: res.status };
     delete state.blocked;
     return { kind: 'ok', text: res.text };
   };
 
-  await runDotSync({
+  const env: DotSyncEnv = {
     origin: job.origin,
     scope,
     workspace: chatGptWorkspaceScope(fingerprintedChatGptWorkspace(identity.value))!,
@@ -128,6 +132,8 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
       result = 'unreachable';
       return 'unreachable';
     },
-  }, state);
+  };
+  await runDotSync(env, state);
+  await runDotCalls(env, state);
   return result;
 }

@@ -1213,11 +1213,19 @@ export function describeTickReason(reason: string): string {
   }
 }
 
+function callLine(calls: DotSummary['calls']): string {
+  if (!calls) return '';
+  const { stored, waiting, unavailable, paused } = calls;
+  return t('progress.dotCalls', { stored, waiting, unavailable })
+    + (paused === null ? '' : t('progress.dotPaused', { reason: paused }));
+}
+
 function dotLine(model: PopupModel): string {
   if (!model.dot) return '';
   const { captured, pending, paused } = model.dot;
   return t('progress.dot', { captured, pending })
-    + (paused === null ? '' : t('progress.dotPaused', { reason: paused }));
+    + (paused === null ? '' : t('progress.dotPaused', { reason: paused }))
+    + callLine(model.dot.calls);
 }
 
 function progressLine(model: PopupModel): string {

@@ -625,6 +625,7 @@ progress:
   unavailable: "；待补的里有 {count} 条在网站上已不可用"
   dot: " · Dot：已捕获 {captured} 个，未走完 {pending} 个"
   dotPaused: "（暂停：{reason}）"
+  dotCalls: " · 通话转写：已存 {stored}，等待中 {waiting}，网站上没有 {unavailable}"
   retryPrefix: "[等待重试：{reason}（第 {attempts} 次，约 {minutes} 分钟后）] "
   # 🔴 D6（EXT-10）· 这三句是本浏览器自己的回溯记录确认的数字，所以用扩展这一侧的说法
   #    「这个浏览器已捕获」开头，永远不说「已归档」——那是归档层的话，两边不许互串。
