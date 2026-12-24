@@ -23,6 +23,7 @@
  * `createKimiAuthorizedFetch` below, which carries its own full note on what is
  * read, when, and where it may go.
  */
+import { isDotPath } from './backfill/dot';
 import {
   CHATGPT_DETAIL_PATH,
   CHATGPT_LIST_PATH, chatgptBackfillPathMatches,
@@ -63,7 +64,8 @@ export function needsChatgptBearer(url: string, pageOrigin: string): boolean {
     const parsed = new URL(url);
     return parsed.origin === pageOrigin
       && CHATGPT_ORIGINS.includes(parsed.origin)
-      && (parsed.pathname === CHATGPT_LIST_PATH || parsed.pathname.startsWith(CHATGPT_DETAIL_PATH));
+      && (parsed.pathname === CHATGPT_LIST_PATH || parsed.pathname.startsWith(CHATGPT_DETAIL_PATH)
+        || isDotPath(parsed.pathname));
   } catch {
     return false;
   }

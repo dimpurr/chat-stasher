@@ -251,6 +251,11 @@ function halfDeadPort() {
         chatgptAccountIdHeader: 'acct-fixture-1',
       };
     }
+    // The run also reads the Dot list; this account has none, and the page is
+    // still healthy at that point. It is not a body fetch.
+    if (m.url && new URL(m.url).pathname === '/backend-api/tbo') {
+      return { ok: true, status: 200, text: JSON.stringify({ items: [], cursor: null }), chatgptAccountIdHeader: 'acct-fixture-1' };
+    }
     detailAttempts.push(m.url ?? '');
     signalFirstDetailAttempt?.();
     return new Promise(() => { /* never settles */ });

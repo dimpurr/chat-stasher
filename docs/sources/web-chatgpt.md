@@ -22,6 +22,12 @@ ChatGPT is OpenAI's web conversational interface, accessible at `https://chatgpt
 
 The extension captures the conversation content route: HTTP GET requests to `/backend-api/conversation/<uuid>` that return a 2xx response. The response must satisfy the JSON shape gate by containing both the `mapping` dictionary (the conversation message tree) and the `current_node` pointer (the leaf of the active thread). The conversation UUID is parsed directly from the request path. WebSocket frames are explicitly ignored (`webSocketCapture: false`) because complete message state is delivered over HTTP GET. When you open a conversation, the page hook requests the complete message graph. The delivered capture bundle preserves that response whole: the detail body itself carries the conversation's title and its create and update timestamps alongside the node tree, so those travel with the capture rather than with a separate list request.
 
+### Dots
+
+While the history backfill runs, the extension also archives the account's Dots, whose main conversations are messaging rooms outside the conversation list. It reads three routes, all with GET: `/backend-api/tbo?limit=10&include_room_preview=true` (the Dots), `/backend-api/messaging/rooms/<room>` (who is in the room) and `/backend-api/messaging/rooms/<room>/messages?limit=32[&before=<message>]`. It never posts, marks nothing read and opens no page. These requests use the backfill's pacing and daily cap; HTTP 401 and 429 stop the platform as they do for conversations, while other failures on these routes (403 included) pause only the Dot concerned.
+
+Each room is one session, `chatgpt.dot-<room id>`. A delivery holds only the messages that are new or whose content changed, each with a revision number, so earlier versions stay. New messages are looked for hourly; the whole room is walked again weekly to find edits. A message absent from a later walk is not removed. The sender comes from the room members, because the site labels both sides `user`. Attachments keep file id, name and type, never a URL; linked threads, calls and file contents are not archived and are marked as gaps in the message. Delivery order is the order of the walk, newest page first, so a reader shows the messages in that order rather than by time.
+
 ## Coverage and completeness
 
 The live capture leg observes conversations whenever they are loaded in an active browser tab while the extension is enabled. What it observes, it captures completely: the full branching message tree is archived. Conversations that were never visited while the extension was running are not captured by the live leg.
@@ -49,3 +55,4 @@ Load the extension in a Chromium browser, log into `https://chatgpt.com`, and op
 2026-08-17 — conversation detail route (`/backend-api/conversation/`) and tree response shape (`mapping`, `current_node`) specified from source.
 2026-09-24 — live acceptance: real conversations captured and archived end to end on a real machine by extension build 0.1.0.18 (commit e71eb33).
 2026-10-02 — workspace-scoped backfill ledgers introduced with fingerprinted HMAC account leases and migration support.
+2026-12-24 — Dots archived from their messaging rooms (tested with synthetic bodies in the measured shapes; not yet run against the live site). The list's cursor parameter and the member field naming the Dot are not measured.

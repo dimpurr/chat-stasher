@@ -6,6 +6,7 @@ import {
   formSegmentFor,
   type BackfillEnumPlan,
 } from './enumerate';
+import { dotSegment, isDotPath } from './dot';
 
 /** Every plan, in the same order as the production registry, for coverage checks. */
 export function backfillPlansForCoordination(): readonly BackfillEnumPlan[] {
@@ -26,6 +27,7 @@ export function coordinationSegmentForRequest(platform: string, url: string): 'e
   const parsed = new URL(url);
   const plan = backfillPlanFor(platform);
   if (!plan) throw new Error(`no backfill request plan for ${platform}`);
+  if (platform === 'chatgpt' && isDotPath(parsed.pathname)) return dotSegment(parsed.pathname);
   const viaForm = formSegmentFor(plan, parsed);
   if (viaForm === 'detail') return 'detail';
   if (viaForm === 'list') return 'enumerate';

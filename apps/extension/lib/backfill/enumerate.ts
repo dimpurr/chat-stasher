@@ -207,6 +207,7 @@
  *    measurement that would close it.
  */
 
+import { isDotPath } from './dot';
 import { PLATFORMS, type ConversationListing } from '../contract';
 import {
   GEMINI_RPC_DETAIL,
@@ -5101,6 +5102,7 @@ export function detailUrl(origin: string, conversationId: string): string {
  */
 export function chatgptBackfillPathMatches(pathname: string): boolean {
   return pathname === CHATGPT_PLAN.listPath
+    || isDotPath(pathname)
     || (CHATGPT_PLAN.listAuxPaths ?? []).some((route) => auxListPathMatches(route, pathname))
     || (CHATGPT_PLAN.detailPath !== null && detailPathMatches(CHATGPT_PLAN.detailPath, pathname));
 }

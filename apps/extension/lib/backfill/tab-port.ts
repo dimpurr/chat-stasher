@@ -143,6 +143,7 @@ import {
   type BackfillSegment,
   type FormPostSpec,
 } from './enumerate';
+import { isDotPath, isDotRequestUrl } from './dot';
 import type { HttpPort, HttpResponse } from './engine';
 import type { BackfillStore } from './store';
 import type { AccountIdentity } from './types';
@@ -468,6 +469,15 @@ export function checkBackfillRequest(
   if (!row) return refuseUrl('origin is not in the platform table');
   const plan = lookup(row.id);                          // 3 · this platform really can be backfilled
   if (!plan) return refuseUrl(`platform ${row.id} has no backfill plan`);
+
+  // Dot routes (lib/backfill/dot.ts): a bodyless GET of exactly a URL its builders make.
+  if (row.id === 'chatgpt' && isDotPath(u.pathname)) {
+    if (!isDotRequestUrl(spec.url, pageOrigin)) return refuseUrl('not a Dot url this extension builds');
+    if ((spec.method ?? 'GET') !== 'GET' || spec.body !== undefined || spec.contentType !== undefined) {
+      return refuseRequest('refused: a Dot request is a GET without a body');
+    }
+    return { ok: true, url: spec.url, method: 'GET' };
+  }
 
   // 4 · Only its own paths — which also settles which segment this is (deciding the permitted method/body).
   // 🔴 W29 · A plan whose two segments share **one path** (batchexecute) is asked

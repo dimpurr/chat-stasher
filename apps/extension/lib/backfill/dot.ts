@@ -1,0 +1,481 @@
+/**
+ * ChatGPT Dots: an always-on agent whose main conversation lives in a messaging
+ * room, outside `/backend-api/conversations`.
+ *
+ * Shapes measured 2026-12-24 in a logged-in session:
+ *  · `GET /backend-api/tbo?limit=10&include_room_preview=true` lists the Dots
+ *    (`items`, `cursor`). The name of the cursor's query key is NOT measured (the
+ *    account had one Dot); a cursor that repeats stops the listing.
+ *  · `GET /backend-api/messaging/rooms/<room>` carries `members`; the Dot is the
+ *    member with an `aeon_id` (the field name comes from a reference
+ *    implementation).
+ *  · `GET …/messages?limit=32[&before=<id>]`: newest page first, oldest first
+ *    inside a page, `before` exclusive, `prev_cursor` null even when more exist,
+ *    so only an empty page ends the walk.
+ *
+ * What is stored: one archive session per room, `dot-<room id>` under the
+ * `chatgpt` platform, so it can never be taken for an ordinary conversation id.
+ * Each delivery holds only new or changed messages, with a revision number.
+ * Nothing already stored is removed, and absence is never read as deletion.
+ */
+import type { CapturedFetch } from '../contract';
+import { sha256Hex } from '../native-host';
+import type { BackfillStore } from './store';
+
+export const DOT_LIST_PATH = '/backend-api/tbo';
+export const DOT_ROOMS_PATH = '/backend-api/messaging/rooms/';
+export const DOT_PAGE_SIZE = 32;
+export const DOT_LIST_LIMIT = 10;
+export const DOT_STATE_PREFIX = 'cs_dot_v1:';
+/** How often the Dot list is read and each room is checked for new messages. */
+export const DOT_CHECK_INTERVAL_MS = 60 * 60_000;
+/** How often a room is walked again in full, to see old edits. */
+export const DOT_REWALK_INTERVAL_MS = 7 * 24 * 60 * 60_000;
+/** Room and message requests one run may spend. */
+export const DOT_REQUESTS_PER_RUN = 3;
+const DOT_MAX_LIST_PAGES = 20;
+const DOT_MAX_RETRY_MS = 24 * 60 * 60_000;
+const SAFE_ID = /^(?!\.\.?$)[A-Za-z0-9_.~-]{1,128}$/;
+
+export function dotListUrl(origin: string, cursor: string | null): string {
+  const next = cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`;
+  return `${origin}${DOT_LIST_PATH}?limit=${DOT_LIST_LIMIT}&include_room_preview=true${next}`;
+}
+export function dotRoomUrl(origin: string, roomId: string): string {
+  return `${origin}${DOT_ROOMS_PATH}${encodeURIComponent(roomId)}`;
+}
+export function dotMessagesUrl(origin: string, roomId: string, before: string | null): string {
+  const next = before === null ? '' : `&before=${encodeURIComponent(before)}`;
+  return `${dotRoomUrl(origin, roomId)}/messages?limit=${DOT_PAGE_SIZE}${next}`;
+}
+
+type DotRoute = { kind: 'list' } | { kind: 'room'; roomId: string } | { kind: 'messages'; roomId: string };
+
+function dotRoute(pathname: string): DotRoute | null {
+  if (pathname === DOT_LIST_PATH) return { kind: 'list' };
+  if (!pathname.startsWith(DOT_ROOMS_PATH)) return null;
+  const [roomId, tail, ...rest] = pathname.slice(DOT_ROOMS_PATH.length).split('/');
+  if (!roomId || !SAFE_ID.test(roomId) || rest.length > 0) return null;
+  if (tail === undefined) return { kind: 'room', roomId };
+  return tail === 'messages' ? { kind: 'messages', roomId } : null;
+}
+
+export function isDotPath(pathname: string): boolean {
+  return dotRoute(pathname) !== null;
+}
+
+/** Which request budget a Dot path draws on. */
+export function dotSegment(pathname: string): 'enumerate' | 'detail' {
+  return pathname === DOT_LIST_PATH ? 'enumerate' : 'detail';
+}
+
+/** Exactly the URLs the builders above produce; the only method is GET. */
+export function isDotRequestUrl(url: string, origin: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  const route = u.origin === origin ? dotRoute(u.pathname) : null;
+  if (route === null) return false;
+  if (route.kind === 'list') {
+    const cursor = u.searchParams.get('cursor');
+    return url === dotListUrl(origin, cursor) && (cursor === null || cursor.length <= 512);
+  }
+  if (route.kind === 'room') return url === dotRoomUrl(origin, route.roomId);
+  const before = u.searchParams.get('before');
+  return url === dotMessagesUrl(origin, route.roomId, before) && (before === null || SAFE_ID.test(before));
+}
+
+interface Walk { before: string | null }
+
+export interface DotRoomState {
+  dotId: string;
+  title: string;
+  /** Hashes of member account ids; the ids themselves are not stored. */
+  members?: { dot: string[]; human: string[] };
+  /** Newest message id below which nothing is missing. */
+  newest?: string;
+  /** Backward position of the first walk. */
+  back: string | null;
+  reachedStart: boolean;
+  /** An increment in progress, from the top down to `newest`. */
+  catchUp?: Walk & { head?: string; found?: true };
+  /** A full re-walk in progress. */
+  rewalk?: Walk;
+  walkedAt?: number;
+  checkedAt?: number;
+  servedAt?: number;
+  /** Creation times of the oldest and newest message stored, epoch seconds. */
+  first?: number;
+  last?: number;
+  sentTitle?: string;
+  /** message id -> [content hash, revision]. */
+  seen: Record<string, [string, number]>;
+  /** No longer in the Dot list: kept, not asked for new messages. */
+  unlisted?: true;
+  failed?: DotFailure;
+}
+
+export interface DotFailure { at: number; count: number; why: string }
+
+export interface DotState {
+  v: 1;
+  listedAt?: number;
+  listFailed?: DotFailure;
+  rooms: Record<string, DotRoomState>;
+}
+
+export type DotReply =
+  | { kind: 'ok'; text: string }
+  | { kind: 'failed'; why: string }
+  /** The run cannot make requests any more; the caller has its own answer. */
+  | { kind: 'end' };
+
+export type Delivery = 'stored' | 'unreachable' | 'refused';
+
+export interface DotSyncEnv {
+  origin: string;
+  scope: string;
+  workspace: string;
+  store: BackfillStore;
+  now(): number;
+  get(url: string, sessionId: string): Promise<DotReply>;
+  /** Anything but 'stored' moves nothing. */
+  deliver(captured: CapturedFetch): Promise<Delivery>;
+}
+
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
+const text = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+
+function parse(body: string): Json | null {
+  try {
+    const value: unknown = JSON.parse(body);
+    return isObject(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+const hashOf = async (value: string): Promise<string> => (await sha256Hex(value))?.slice(0, 16) ?? value;
+
+function retryDue(failed: DotFailure | undefined, now: number): boolean {
+  return !failed || now - failed.at >= Math.min(DOT_CHECK_INTERVAL_MS * 2 ** (failed.count - 1), DOT_MAX_RETRY_MS);
+}
+
+function failure(previous: DotFailure | undefined, why: string, now: number): DotFailure {
+  console.warn(`[chat-stasher] a Dot request did not complete: ${why}; it is tried again later`);
+  return { at: now, count: (previous?.count ?? 0) + 1, why };
+}
+
+/**
+ * One attachment as stored: names and ids only. No URL field is ever copied, and
+ * what the archive does not hold is written down as a gap.
+ */
+function attachmentPart(raw: unknown): Json {
+  const item = isObject(raw) ? raw : {};
+  const type = text(item.type) ?? 'unknown';
+  const file = isObject(item.file) ? item.file : {};
+  if (type === 'file') {
+    const name = text(file.name) ?? text(item.name);
+    const media = text(file.mime_type) ?? text(item.mime_type);
+    return {
+      type: 'file',
+      ...(text(item.file_id) ? { file_id: item.file_id } : {}),
+      ...(name ? { name } : {}),
+      ...(media ? { media_type: media } : {}),
+    };
+  }
+  if (type === 'thread') {
+    return { type: 'text', text: '[gap: a linked thread is not archived]', ...(text(item.thread_id) ? { thread_id: item.thread_id } : {}) };
+  }
+  if (type === 'call') {
+    return {
+      type: 'text',
+      text: '[call: its audio and transcript are not archived]',
+      call: {
+        ...(text(item.call_id) ? { call_id: item.call_id } : {}),
+        ...(typeof item.duration_ms === 'number' ? { duration_ms: item.duration_ms } : {}),
+        ...(text(item.outcome) ? { outcome: item.outcome } : {}),
+      },
+    };
+  }
+  return { type: 'text', text: `[gap: an attachment of type ${type.replace(/[^a-z0-9_-]/gi, '').slice(0, 32)} is not archived]` };
+}
+
+/** `sender` comes from the room members: the site says `user` for the Dot too. */
+function normalize(message: Json, sender: 'user' | 'assistant' | 'unknown'): Json {
+  const content = isObject(message.content) ? message.content : {};
+  const attachments = Array.isArray(content.attachments) ? content.attachments : [];
+  const body = text(content.text) ?? (attachments.length === 0 ? text(message.preview) : undefined);
+  const parts: Json[] = [
+    ...(body ? [{ type: 'text', text: body }] : []),
+    ...attachments.map(attachmentPart),
+  ];
+  if (parts.length === 0) {
+    parts.push({ type: 'text', text: message.deleted_at ? '[deleted on the site]' : '[gap: no readable content]' });
+  }
+  const reply = isObject(message.reply_to) ? text(message.reply_to.id) : text(message.reply_to);
+  return {
+    id: message.id,
+    role: sender,
+    ...(text(message.role) ? { site_role: message.role } : {}),
+    timestamp: message.created_at,
+    ...(message.deleted_at ? { deleted_at: message.deleted_at } : {}),
+    ...(reply ? { reply_to: reply } : {}),
+    content: parts,
+  };
+}
+
+export async function runDotSync(env: DotSyncEnv): Promise<void> {
+  const key = `${DOT_STATE_PREFIX}${env.scope}`;
+  const raw = await env.store.load(key);
+  if (raw !== undefined && raw !== null && !(isObject(raw) && raw.v === 1 && isObject(raw.rooms))) {
+    console.warn('[chat-stasher] the stored Dot positions are unreadable; Dots are left alone and nothing is overwritten');
+    return;
+  }
+  const state: DotState = (raw as unknown as DotState | null | undefined) ?? { v: 1, rooms: {} };
+  const save = (): Promise<void> => env.store.save(key, state);
+
+  if (state.listedAt === undefined || env.now() - state.listedAt >= DOT_CHECK_INTERVAL_MS) {
+    if (retryDue(state.listFailed, env.now()) && await listDots(env, state, save) === 'end') return;
+  }
+
+  let budget = DOT_REQUESTS_PER_RUN;
+  const due = Object.entries(state.rooms)
+    .sort(([, a], [, b]) => (a.servedAt ?? 0) - (b.servedAt ?? 0));
+  for (const [roomId, room] of due) {
+    if (budget <= 0) return;
+    if (!retryDue(room.failed, env.now())) continue;
+    let fetchedMembers = false;
+    while (budget > 0) {
+      const walk = nextWalk(room, env.now());
+      if (walk === null) break;
+      if (!room.members) {
+        budget -= 1;
+        fetchedMembers = true;
+        const outcome = await readMembers(env, roomId, room);
+        if (outcome === 'end') return;
+        await save();
+        if (outcome === 'failed') break;
+        continue;
+      }
+      budget -= 1;
+      room.servedAt = env.now();
+      const position = walk === 'back' ? room.back : room[walk]!.before;
+      const url = dotMessagesUrl(env.origin, roomId, position);
+      const reply = await env.get(url, `dot-${roomId}`);
+      if (reply.kind === 'end') return;
+      if (reply.kind === 'failed') {
+        room.failed = failure(room.failed, reply.why, env.now());
+        await save();
+        break;
+      }
+      const items = parse(reply.text)?.items;
+      if (!Array.isArray(items) || !items.every((m): m is Json => isObject(m) && !!text(m.id))
+        || (items.length > 0 && items[0]!.id === position)) {
+        room.failed = failure(room.failed, 'the message page has an unknown shape or did not advance', env.now());
+        await save();
+        break;
+      }
+      const senders = await Promise.all(items.map(async (m) => {
+        const hash = await hashOf(String(m.account_user_id ?? ''));
+        return room.members!.dot.includes(hash) || m.role === 'assistant' ? 'assistant' as const
+          : room.members!.human.includes(hash) ? 'user' as const : 'unknown' as const;
+      }));
+      // Someone the stored member list does not name: read the members once more.
+      if (senders.includes('unknown') && !fetchedMembers) {
+        delete room.members;
+        continue;
+      }
+      const outcome = await commit(env, roomId, room, url, items.map((m, i) => normalize(m, senders[i]!)));
+      if (outcome === 'unreachable') return;
+      if (outcome === 'refused') {
+        room.failed = failure(room.failed, 'the page was refused by the archive', env.now());
+        await save();
+        break;
+      }
+      advance(room, walk, items, env.now());
+      delete room.failed;
+      await save();
+    }
+  }
+}
+
+/** The piece of walking this room is owed now, moving it into place if it is new. */
+function nextWalk(room: DotRoomState, now: number): 'catchUp' | 'back' | 'rewalk' | null {
+  if (room.catchUp) return 'catchUp';
+  const stale = room.checkedAt === undefined || now - room.checkedAt >= DOT_CHECK_INTERVAL_MS;
+  if (!room.unlisted && stale) {
+    if (room.newest !== undefined) {
+      room.catchUp = { before: null };
+      return 'catchUp';
+    }
+    // Nothing stored yet (an empty Dot): look from the top again.
+    if (room.reachedStart) {
+      room.reachedStart = false;
+      room.back = null;
+    }
+  }
+  if (!room.reachedStart) return 'back';
+  if (!room.rewalk && !room.unlisted && room.walkedAt !== undefined && now - room.walkedAt >= DOT_REWALK_INTERVAL_MS) {
+    room.rewalk = { before: null };
+  }
+  return room.rewalk ? 'rewalk' : null;
+}
+
+/** Called only after the page is committed. */
+function advance(room: DotRoomState, walk: 'catchUp' | 'back' | 'rewalk', items: Json[], now: number): void {
+  const oldest = items[0]?.id as string | undefined;
+  const newest = items.at(-1)?.id as string | undefined;
+  if (walk === 'back') {
+    if (oldest === undefined) {
+      room.reachedStart = true;
+      room.walkedAt = now;
+      room.checkedAt ??= now;
+      return;
+    }
+    if (room.back === null) {
+      room.newest = newest;
+      room.checkedAt = now;
+    }
+    room.back = oldest;
+    return;
+  }
+  if (walk === 'rewalk') {
+    if (oldest === undefined) {
+      delete room.rewalk;
+      room.walkedAt = now;
+    } else {
+      room.rewalk = { before: oldest };
+    }
+    return;
+  }
+  const catchUp = room.catchUp!;
+  const head = catchUp.before === null ? newest : catchUp.head;
+  // Done after one page beyond the last committed id, or at the start of the room.
+  if (oldest === undefined || catchUp.found) {
+    room.newest = head ?? room.newest;
+    room.checkedAt = now;
+    delete room.catchUp;
+    return;
+  }
+  const found = items.some((m) => m.id === room.newest);
+  room.catchUp = { before: oldest, ...(head ? { head } : {}), ...(found ? { found: true as const } : {}) };
+}
+
+/** Delivers what is new or changed in one page, and remembers it only if that worked. */
+async function commit(
+  env: DotSyncEnv, roomId: string, room: DotRoomState, url: string, messages: Json[],
+): Promise<Delivery> {
+  const changed: Json[] = [];
+  const hashes: Record<string, [string, number]> = {};
+  for (const message of messages) {
+    const id = String(message.id);
+    const hash = await hashOf(JSON.stringify(message));
+    const before = room.seen[id];
+    if (before?.[0] === hash) continue;
+    const revision = (before?.[1] ?? 0) + 1;
+    hashes[id] = [hash, revision];
+    changed.push({ ...message, revision });
+  }
+  const renamed = room.sentTitle !== undefined && room.sentTitle !== room.title;
+  if (changed.length === 0 && !renamed) return 'stored';
+
+  const times = changed.map((m) => Date.parse(String(m.timestamp)) / 1000).filter(Number.isFinite);
+  const first = Math.min(...times, room.first ?? Infinity);
+  const last = Math.max(...times, room.last ?? -Infinity);
+  // Deterministic on purpose: a page delivered again after a lost save is the same bytes.
+  const body = JSON.stringify({
+    schema: 'chat-stasher/dot-delta@1',
+    title: room.title,
+    ...(Number.isFinite(first) ? { create_time: first } : {}),
+    ...(Number.isFinite(last) ? { update_time: last } : {}),
+    dot: { id: room.dotId, title: room.title, room_id: roomId },
+    messages: changed,
+  });
+  const saved = await env.deliver({
+    url,
+    method: 'GET',
+    status: 200,
+    text: body,
+    pageUrl: `${env.origin}/dots/${encodeURIComponent(room.dotId)}`,
+    capturedAt: env.now(),
+    sessionId: `dot-${roomId}`,
+    provenance: { workspace: env.workspace, project: 'unknown', archived: false },
+  });
+  if (saved !== 'stored') return saved;
+  Object.assign(room.seen, hashes);
+  room.sentTitle = room.title;
+  if (Number.isFinite(first)) room.first = first;
+  if (Number.isFinite(last)) room.last = last;
+  return 'stored';
+}
+
+async function readMembers(env: DotSyncEnv, roomId: string, room: DotRoomState): Promise<'ok' | 'failed' | 'end'> {
+  const reply = await env.get(dotRoomUrl(env.origin, roomId), `dot-${roomId}`);
+  if (reply.kind === 'end') return 'end';
+  if (reply.kind === 'failed') {
+    room.failed = failure(room.failed, reply.why, env.now());
+    return 'failed';
+  }
+  const members = parse(reply.text)?.members;
+  const dot: string[] = [];
+  const human: string[] = [];
+  for (const member of Array.isArray(members) ? members : []) {
+    if (!isObject(member) || !text(member.account_user_id)) continue;
+    (member.aeon_id ? dot : human).push(await hashOf(member.account_user_id as string));
+  }
+  if (dot.length === 0) {
+    // Without this, who said what would be a guess.
+    room.failed = failure(room.failed, 'the room members do not name the Dot', env.now());
+    return 'failed';
+  }
+  room.members = { dot, human };
+  return 'ok';
+}
+
+async function listDots(env: DotSyncEnv, state: DotState, save: () => Promise<void>): Promise<'ok' | 'end'> {
+  const listed = new Set<string>();
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  const fail = async (why: string): Promise<'ok'> => {
+    state.listFailed = failure(state.listFailed, why, env.now());
+    await save();
+    return 'ok';
+  };
+  for (let page = 0; page < DOT_MAX_LIST_PAGES; page += 1) {
+    const reply = await env.get(dotListUrl(env.origin, cursor), 'dot-list');
+    if (reply.kind === 'end') return 'end';
+    if (reply.kind === 'failed') return fail(reply.why);
+    const body = parse(reply.text);
+    if (!body || !Array.isArray(body.items)) return fail('the Dot list has an unknown shape');
+    for (const item of body.items) {
+      if (!isObject(item) || !text(item.id)) return fail('a Dot list row has no id');
+      const roomId = text(item.messaging_room_id);
+      if (!roomId) continue;
+      if (!SAFE_ID.test(roomId)) return fail('a Dot room id is not usable in a request or a file name');
+      listed.add(roomId);
+      const room = state.rooms[roomId] ??= {
+        dotId: item.id as string, title: '', back: null, reachedStart: false, seen: {},
+      };
+      room.title = text(item.display_name) ?? room.title;
+      delete room.unlisted;
+    }
+    const next: string | undefined = text(body.cursor);
+    if (next === undefined) {
+      for (const [roomId, room] of Object.entries(state.rooms)) if (!listed.has(roomId)) room.unlisted = true;
+      state.listedAt = env.now();
+      delete state.listFailed;
+      await save();
+      return 'ok';
+    }
+    if (cursors.has(next)) return fail('the Dot list cursor repeated');
+    cursors.add(next);
+    cursor = next;
+    await save();
+  }
+  return fail('the Dot list did not end');
+}

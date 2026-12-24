@@ -43,6 +43,7 @@ import type { AccountIdentity } from './types';
 import { withClaudeAccountReading, type ClaudeAccountReading } from '../claude-account';
 import { isClaudeOrgId } from './claude-org';
 import { recordDebtListings, recordDebtTimes } from './debt-store';
+import { runDotSync, type DotReply } from './dot';
 import { dropDebt, enqueueDebts, settleDebt, unavailableBlocked,
 } from './debts';
 import { recordFailure, type FailureEntry, type FailureReason } from './failures';
@@ -321,6 +322,8 @@ function sinkVerdict(outcome: SinkOutcome | void | undefined, debtId: string): S
 }
 
 export interface BackfillOptions {
+  /** ChatGPT only: also archive the account's Dots (lib/backfill/dot.ts). */
+  dot?: boolean;
   platform: string;
   /** The platform origin, e.g. https://chatgpt.com. Must hit the platform table in lib/contract.ts. */
   origin: string;
@@ -2992,6 +2995,68 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     return null;
   };
   const isGone = (status: number): boolean => status === 404 || status === 410;
+
+  /**
+   * Dots, before the ordinary bodies so a long backlog cannot starve them. They
+   * share this run's pacer, daily cap, account checks and platform-wide stops; a
+   * failure that concerns only a Dot route is kept in the Dot's own record and
+   * does not stop the conversations.
+   */
+  const dotWorkspace = opts.dot && opts.platform === 'chatgpt' ? chatGptWorkspaceOfScope(opts.scope) : null;
+  if (dotWorkspace !== null) {
+    let stopped: RunReport | null = null;
+    const get = async (url: string, sessionId: string): Promise<DotReply> => {
+      const end = async (report: Promise<RunReport>): Promise<DotReply> => {
+        stopped = await report;
+        return { kind: 'end' };
+      };
+      if (opts.shouldAbort?.() || (dailyCap !== null && state.detailToday.count >= dailyCap)) return { kind: 'end' };
+      await detailPacer.gate();
+      anchor('detail', detailPacer.lastAt);
+      state.detailToday.count += 1;
+      await persist(state);
+      let res: HttpResponse;
+      try {
+        res = await sendVia(http, url, { method: 'GET' });
+      } catch (error) {
+        const reason = (error as Error).message;
+        if (reason === 'chatgpt-account-header-unavailable') {
+          return end(stopForChatGptRequestRefusal('Dot: no current ChatGPT account header was available; the request was not sent'));
+        }
+        if (reason === 'scope-mismatch' || reason === 'org-ambiguous' || reason === 'org-unresolved') {
+          return end(halt(reason, 'Dot: the observed workspace did not match this ledger'));
+        }
+        return { kind: 'failed', why: 'transport-error' };
+      }
+      // A 403 here may only mean that this account has no access to Dots.
+      if (res.status === 403) return { kind: 'failed', why: 'HTTP 403' };
+      const refused = await stopForUnattributableChatGptResponse(url, res, sessionId, 'Dot');
+      if (refused) return end(Promise.resolve(refused));
+      if (res.status === 429) {
+        return end(halt('rate-limited', 'Dot: the request returned HTTP 429', { retryAfterMs: retryAfterMsFor(res, clock.now()) }));
+      }
+      if (res.status < 200 || res.status > 299) return { kind: 'failed', why: `HTTP ${res.status}` };
+      return { kind: 'ok', text: res.text };
+    };
+    let exitGone = false;
+    await runDotSync({
+      origin: opts.origin,
+      scope: opts.scope,
+      workspace: dotWorkspace,
+      store,
+      now: () => clock.now(),
+      get,
+      deliver: async (captured) => {
+        const verdict = sinkVerdict(await opts.sink?.(captured), captured.sessionId!);
+        if (verdict.ok) return 'stored';
+        console.warn(`[chat-stasher] a Dot page was not stored: ${verdict.reason}`);
+        exitGone = !verdict.fatal;
+        return exitGone ? 'unreachable' : 'refused';
+      },
+    });
+    if (stopped) return stopped;
+    if (exitGone) return finish('host-unavailable');
+  }
 
   while (state.pending.length > 0) {
     if (opts.shouldAbort?.()) return finish('aborted');

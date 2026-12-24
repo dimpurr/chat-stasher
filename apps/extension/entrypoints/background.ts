@@ -1109,7 +1109,7 @@ async function presetTickOptions(
   store: ReturnType<typeof browserLocalStore>,
   platform: string,
   gentle = false,
-): Promise<{ pace: BackfillOptions['pace']; maxDetails: number }> {
+): Promise<{ pace: BackfillOptions['pace']; maxDetails: number; dot: boolean }> {
   // The seam's preset, when a test named one, is read here rather than at the spread below because the
   // plan has to be resolved to get `maxDetails` out of it — the seam itself carries no `maxDetails`.
   const plan = backfillPaceOverride?.preset
@@ -1119,7 +1119,7 @@ async function presetTickOptions(
   // `gentle && !backfillPaceOverride` spread it replaces did.
   const chosen = gentle && !backfillPaceOverride ? SPEED_PLANS.gentle : plan;
   const slowed = (await isPlatformDaySlowed(store, platform, tickNow())) ? daySlowPlan(chosen) : chosen;
-  return { pace: slowed.pace, maxDetails: slowed.tickDetails };
+  return { pace: slowed.pace, maxDetails: slowed.tickDetails, dot: platform === 'chatgpt' };
 }
 
 /** Run only while the gateway holds this install's machine-wide platform lease. */

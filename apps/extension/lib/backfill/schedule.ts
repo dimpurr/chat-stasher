@@ -240,6 +240,8 @@ export async function tickBlockReason(gate: {
 
 export interface TickDeps {
   store: BackfillStore | null;
+  /** Also archive the account's Dots (ChatGPT only). */
+  dot?: boolean;
   platform: string;
   origin: string;
   scope: string;
@@ -388,6 +390,7 @@ export async function tickBackfill(deps: TickDeps): Promise<TickResult> {
       maxDetails: deps.maxDetails ?? DEFAULT_TICK_DETAILS,
       shouldAbort: deps.shouldAbort,
       sink: deps.sink,
+      dot: deps.dot,
       channel: deps.channel,
     });
     return { ran: true, reason: 'ran', report };
