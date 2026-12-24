@@ -315,8 +315,9 @@ pub fn survey_packs<S: Open>(
 
 /// Open an existing repository **without** building an index.
 ///
-/// [`open_adopting`] is what a read path calls, and it verifies and adopts the
-/// packs no index file names. This is for a caller that only wants to *look* at
+/// [`open_adopting`] verifies and adopts the packs no index file names; a
+/// reader goes through [`read_adopting_lazily`], which does so only when it
+/// needs one. This is for a caller that only wants to *look* at
 /// them — `prune-orphans` — and must not change what any index can reach.
 ///
 /// # Errors
@@ -715,7 +716,8 @@ pub fn persist_verified(
 }
 
 /// Open an existing repository and build its index, reaching the packs no index
-/// file names. One call for every read path.
+/// file names. For callers that publish afterwards; readers use
+/// [`read_adopting_lazily`].
 ///
 /// # Errors
 ///
