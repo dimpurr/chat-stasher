@@ -56,6 +56,11 @@ export interface ClaudePageScopeDeps {
 export interface ClaudePageScope {
   /** Remember the organization one of this page's own requests carried. */
   rememberRequest(url: string): void;
+  /**
+   * The organization this page is using, for the live read. Unlike `handleMessage`
+   * it does not change what backfill requests may address.
+   */
+  resolveOrg(): Promise<OrgResolution>;
   /** The organization this page's backfill requests may address. Null = nothing is allowed. */
   allowedScope(): string | null;
   /**
@@ -129,6 +134,10 @@ export function createClaudePageScope(deps: ClaudePageScopeDeps): ClaudePageScop
 
     allowedScope(): string | null {
       return allowed;
+    },
+
+    resolveOrg(): Promise<OrgResolution> {
+      return resolveClaudeOrgOnPage({ seen, cookie: deps.readCookie() ?? '' }, fetchOrganizations);
     },
 
     handleMessage(message: unknown): Promise<OrgResolution> | null {

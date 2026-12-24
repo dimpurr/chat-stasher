@@ -22,6 +22,7 @@ import {
   PLATFORMS,
   type ChatPlatform,
 } from './contract';
+import { CLAUDE_RPC_SEEN_MESSAGE } from './claude-live';
 import { CHATGPT_PAGED_DETAIL_PATTERN, CONVERSATION_SEEN_MESSAGE, needsChatgptAccountHeader } from './platform-auth';
 
 /** Fixed, metadata-only signal for a supported-origin transport we do not capture. */
@@ -51,6 +52,8 @@ export interface PageHookOptions {
   maxRawBytes: number;
   /** Page message carrying only a conversation id whose paged window the page loaded. */
   conversationSeenMessage: string;
+  /** Page message saying claude.ai made a conversation RPC (see `lib/claude-live.ts`). */
+  claudeRpcSeenMessage: string;
   /** Page message carrying only a workspace id from ChatGPT-Account-Id. */
   chatgptWorkspaceObservedMessage: string;
   /**
@@ -129,6 +132,7 @@ export const PAGE_HOOK_OPTIONS: PageHookOptions = {
   maxRawBytes: MAX_RAW_BYTES,
   conversationSeenMessage: CONVERSATION_SEEN_MESSAGE,
   chatgptWorkspaceObservedMessage: CHATGPT_WORKSPACE_OBSERVED_MESSAGE,
+  claudeRpcSeenMessage: CLAUDE_RPC_SEEN_MESSAGE,
   hookReportMessage: HOOK_REPORT_MESSAGE,
   hookReportReasons: {
     didNotTake: HOOK_REASON_DID_NOT_TAKE,
@@ -898,6 +902,14 @@ export function installPageFetchHook(options: PageHookOptions): void {
       const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const parsed = new URL(rawUrl, baseUrl);
       const platform = getPlatform(parsed.href);
+      // The new claude.ai interface reads conversations over binary RPC. Only the
+      // fact of the call is reported (and whether it acted on the conversation);
+      // neither the request nor the response is read.
+      if (platform?.id === 'claude' && parsed.origin === pageOrigin
+        && parsed.pathname.startsWith('/claudeai-rpc/')
+        && parsed.pathname.includes('.ConversationService/')) {
+        post({ type: options.claudeRpcSeenMessage, action: parsed.pathname.endsWith('/PerformAction') });
+      }
       if (platform?.id === 'chatgpt' && parsed.origin === pageOrigin) {
         const observed = readChatGptAccountIdHeader(input, init);
         chatgptAccountIdHeader = observed.value;

@@ -28,7 +28,8 @@ import {
   type FetchLike,
 } from '../lib/backfill/tab-port';
 import { installTabHello } from '../lib/backfill/tab-hello';
-import { backfillPlanFor } from '../lib/backfill/enumerate';
+import { applyScope, backfillPlanFor } from '../lib/backfill/enumerate';
+import { createClaudeLiveCapture, isClaudeRpcSeenMessage } from '../lib/claude-live';
 import { observeChatGptWorkspaceFingerprint, resolveChatGptWorkspace, type ChatGptWorkspaceObservation, type FingerprintedChatGptIdentity } from '../lib/backfill/chatgpt-workspace';
 import { CHATGPT_WORKSPACE_REQUEST_MESSAGE, CLAUDE_ACCOUNT_IDENTITY_MESSAGE } from '../lib/backfill/tab-port';
 import { createClaudePageScope } from '../lib/backfill/claude-page';
@@ -336,12 +337,19 @@ export default defineContentScript({
         return;
       }
 
+      if (isClaudeRpcSeenMessage(event.data)) {
+        if (isTopFrame()) claudeLive?.rpcSeen(event.data.action);
+        return;
+      }
+
       if (!isPageCaptureMessage(event, window, pageOrigin)) return;
       // 🔴 W31c · The page's own requests are the resolver's first and strongest
       //    source of "which organization is this page using" — see
       //    lib/backfill/claude-page.ts. Recorded **before** delivery, so it is
       //    remembered even when the delivery path itself bails out.
       claudePage.rememberRequest(event.data.payload.url);
+      const pageRead = /\/chat_conversations\/([0-9a-fA-F-]{36})(?:\?|$)/.exec(event.data.payload.url);
+      if (pageRead) claudeLive?.pageRead(pageRead[1]!);
       void deliverCapture(event.data.payload);
     };
 
@@ -687,6 +695,21 @@ export default defineContentScript({
       //    must not be answered from a cookie value taken before the switch.
       readCookie: () => (typeof document === 'undefined' ? null : document.cookie),
     });
+
+    // Live leg for claude.ai's RPC interface: the same URL, allowlist and delivery
+    // as a passive capture (lib/claude-live.ts states when it reads).
+    const claudePlan = findPlatformForUrl(pageOrigin)?.id === 'claude' ? backfillPlanFor('claude') : null;
+    const claudeLive = claudePlan?.detailUrl ? createClaudeLiveCapture({
+      getPath: () => window.location.pathname,
+      resolveOrg: () => claudePage.resolveOrg(),
+      detailUrl: (org, id) => applyScope(claudePlan, claudePlan.detailUrl!(pageOrigin, id), org)!,
+      fetchDetail: (url, org) => serveBackfillFetch(url, pageOrigin, pageFetch, backfillPlanFor, org),
+      deliver: (url, status, text) => {
+        void deliverCapture({
+          url, method: 'GET', status, text, pageUrl: window.location.href, capturedAt: Date.now(),
+        });
+      },
+    }) : null;
 
     // Live leg for ChatGPT's paged navigation: fetch the full conversation
     // through the same allowlist the backfill leg uses, then hand it to

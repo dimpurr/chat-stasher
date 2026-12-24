@@ -16,7 +16,7 @@ OS availability comes from the browser registration table, not from this row: se
 
 ## What it is
 
-claude.ai is Anthropic's web conversational AI platform. This page describes what the browser extension archives from it. The extension runs inside your logged-in browser, monitoring network traffic read-only as the application interacts with Anthropic's backend. It requires no API tokens, stores no login credentials, and performs no unauthorized automation. Capture is enabled on the stable release channel.
+claude.ai is Anthropic's web conversational AI platform. This page describes what the browser extension archives from it. The extension runs inside your logged-in browser, monitoring network traffic read-only as the application interacts with Anthropic's backend, and, on the newer interface, making the read request described under *Coverage and completeness*. It requires no API tokens, stores no login credentials, and performs no unauthorized automation. Capture is enabled on the stable release channel.
 
 ## What we collect
 
@@ -24,7 +24,12 @@ The extension intercepts the conversation detail route: HTTP GET requests matchi
 
 ## Coverage and completeness
 
-Live capture operates passively: whenever you view or load a conversation on claude.ai, the extension captures the complete message tree. Unopened conversations remain unrecorded by the live leg.
+Live capture covers the conversations you open; unopened conversations remain unrecorded by the live leg. It works in one of two ways, depending on how the page loads a conversation.
+
+- On the classic interface the page requests the REST detail itself, and the extension only observes it.
+- On the newer interface the page reads conversations over binary RPC (`/claudeai-rpc/…ConversationService/`) and makes no REST GET. The extension does not read or decode those messages; it notices that the call was made and requests the REST detail for the conversation in the address bar itself, from your logged-in tab, using the same URL the backfill leg uses. It does this once per opened conversation, and again after a send or other action: it waits for quiet, then re-reads with doubling delays until two reads agree on a reply, at most six times. HTTP 401, 403 or 429 stops it until the page is reloaded. Each read that differs is delivered, so a long reply can leave an intermediate revision in the archive before the final one. A conversation changed elsewhere while it stays on screen is not noticed until it is opened again.
+
+The second way is implemented and tested against synthetic responses; it has not been observed working in a live browser.
 
 A backfill mechanism is implemented to enumerate historical chats across an organization and request conversation bodies sequentially. An organization resolution step runs when neither request headers nor cookies supply the active organization UUID. However, a complete backfill pass has not yet been observed completing in a real browser.
 
@@ -48,3 +53,4 @@ Install the extension, log into claude.ai, and open an existing chat. The extens
 
 2026-08-17 — interceptor route (`/chat_conversations/`) and body gate (`chat_messages`) defined from reference implementations.
 2026-09-24 — live acceptance: real conversations archived end to end on a real machine by extension build 0.1.0.18 (commit e71eb33).
+2026-12-24 — the newer interface loads conversations over RPC with no REST GET (measured in a logged-in session; the REST detail still answered), so the extension now requests the detail for the opened conversation itself.
