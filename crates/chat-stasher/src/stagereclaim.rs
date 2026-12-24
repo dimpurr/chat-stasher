@@ -56,9 +56,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::destdiag::DestinationHealth;
 use crate::manifest;
+use crate::pushstate::PushStateRead;
+use crate::reclaimstate::{StageOutcome, StageRecordRead, StageResult};
+use crate::stagelock::{self, LockTiming, ReclaimLock};
 use crate::store::{self, BackupStore, StoreConfig};
 
 /// One declared destination handed to the reclaim: its config plus its
@@ -243,6 +247,70 @@ pub struct ReclaimReport {
     pub map_omitted: Vec<MapOmitted>,
     /// Total body bytes across candidates.
     pub candidate_bytes: u64,
+    /// Sessions left for next time by the candidate cut-off
+    /// ([`ReclaimOptions::sealed_before`]): not proven, not deleted.
+    pub recent_sessions: usize,
+    /// Body bytes of those sessions.
+    pub recent_bytes: u64,
+    /// The proof passed and [`ReclaimOptions::before_delete`] refused, so
+    /// nothing was written and nothing was deleted.
+    pub deferred: bool,
+}
+
+/// What narrows a reclaim beyond the proof. The default narrows nothing.
+/// Neither cut-off field can add a session: they only exclude.
+#[derive(Default)]
+pub struct ReclaimOptions<'a> {
+    /// The clock. When set, a session with a shard whose modification time is
+    /// missing or later than this is left out.
+    pub now: Option<SystemTime>,
+    /// A session is a candidate only when every shard was modified before this
+    /// ([`sealed_before`]). Read only when `now` is set.
+    pub sealed_before: Option<SystemTime>,
+    /// Asked once, on an apply run whose proof passed, before the first write
+    /// to the stage. `false` leaves the stage as it is.
+    pub before_delete: Option<&'a mut dyn FnMut() -> bool>,
+}
+
+/// The start of the last successful push of every destination this run has to
+/// prove against (ADR-067 D3): the earliest of them. A destination with no
+/// readable push record does not move it; the proof still has to pass there.
+pub fn sealed_before(destinations: &[NamedStore], pushes: &PushStateRead) -> Option<SystemTime> {
+    let PushStateRead::Present(state) = pushes else {
+        return None;
+    };
+    destinations
+        .iter()
+        .filter(|dest| !dest.health.is_degraded())
+        .filter_map(|dest| state.pushes.get(&dest.name))
+        .map(|record| UNIX_EPOCH + Duration::from_secs(record.effective_started_at()))
+        .min()
+}
+
+/// Whether the cut-off leaves a session for next time.
+fn left_for_next_time(
+    stage: &Path,
+    machine: &str,
+    session_id: &str,
+    surveyed: &BTreeSet<u64>,
+    now: SystemTime,
+    sealed_before: Option<SystemTime>,
+) -> bool {
+    let dir = store::session_shard_dir(stage, machine, session_id);
+    let Ok(entries) = store::sealed_shard_entries(&dir) else {
+        return true;
+    };
+    let mut seen = 0_usize;
+    for (_, path) in entries.iter().filter(|(seq, _)| surveyed.contains(seq)) {
+        let Ok(modified) = fs::metadata(path).and_then(|meta| meta.modified()) else {
+            return true;
+        };
+        if modified > now || sealed_before.is_some_and(|before| modified >= before) {
+            return true;
+        }
+        seen += 1;
+    }
+    seen < surveyed.len()
 }
 
 impl ReclaimReport {
@@ -307,6 +375,23 @@ pub fn reclaim_stage(
     apply: bool,
     mirror: Option<&MirrorHoldback>,
 ) -> anyhow::Result<ReclaimReport> {
+    reclaim_stage_with(
+        stage,
+        destinations,
+        apply,
+        mirror,
+        ReclaimOptions::default(),
+    )
+}
+
+/// [`reclaim_stage`] narrowed by [`ReclaimOptions`].
+pub fn reclaim_stage_with(
+    stage: &Path,
+    destinations: &[NamedStore],
+    apply: bool,
+    mirror: Option<&MirrorHoldback>,
+    options: ReclaimOptions<'_>,
+) -> anyhow::Result<ReclaimReport> {
     let mut report = ReclaimReport {
         destinations: destinations.iter().map(|d| d.name.clone()).collect(),
         ..Default::default()
@@ -320,10 +405,26 @@ pub fn reclaim_stage(
     // (W1062): the delete below may remove a shard only from this set, so a
     // shard a concurrent pass seals later is provably outside the deletion.
     let mut proven_seqs: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
+    let mut recent: BTreeSet<(String, String)> = BTreeSet::new();
     for surveyed in crate::verify::expected_manifest_surveyed(stage)? {
         let exp = surveyed.expectation;
         if exp.shard_count == 0 {
             continue;
+        }
+        if let Some(now) = options.now {
+            if left_for_next_time(
+                stage,
+                &exp.machine,
+                &exp.session_id,
+                &surveyed.shard_sequences,
+                now,
+                options.sealed_before,
+            ) {
+                report.recent_sessions += 1;
+                report.recent_bytes = report.recent_bytes.saturating_add(exp.concat_bytes);
+                recent.insert((exp.machine, exp.session_id));
+                continue;
+            }
         }
         report.candidate_bytes = report.candidate_bytes.saturating_add(exp.concat_bytes);
         proven_seqs.insert(
@@ -351,7 +452,10 @@ pub fn reclaim_stage(
         report.already_reclaimed = stored
             .rows
             .iter()
-            .filter(|r| !body_keys.contains(&(r.machine.clone(), r.session_id.clone())))
+            .filter(|r| {
+                let key = (r.machine.clone(), r.session_id.clone());
+                !body_keys.contains(&key) && !recent.contains(&key)
+            })
             .count();
     }
 
@@ -424,11 +528,7 @@ pub fn reclaim_stage(
     // must-prove set blocks the whole reclaim: nothing at all can be proven
     // against it (an unconsultable destination is *unproven*, never "does
     // not have it" nor "has it").
-    type Consulted<'a> = (
-        &'a NamedStore,
-        BTreeMap<(String, String), Candidate>,
-        BTreeMap<String, String>,
-    );
+    type Consulted<'a> = (&'a NamedStore, HeldSessions, BTreeMap<String, String>);
     let mut ready: Vec<Consulted> = Vec::new();
     for dest in must_prove {
         let mk = match store::load_key_file(&dest.cfg) {
@@ -486,10 +586,11 @@ pub fn reclaim_stage(
                     entry.0 += 1;
                     entry.1 += cand.concat_bytes;
                 }
-                Some(obs)
+                Some((obs, sequences))
                     if obs.shard_count != cand.shard_count
                         || obs.concat_bytes != cand.concat_bytes
-                        || obs.sha256 != cand.sha256 =>
+                        || obs.sha256 != cand.sha256
+                        || !same_sequences(sequences, proven_seqs.get(&key)) =>
                 {
                     let entry =
                         held.entry(&dest.name)
@@ -609,6 +710,12 @@ pub fn reclaim_stage(
     if !apply {
         return Ok(report);
     }
+    if let Some(before_delete) = options.before_delete {
+        if !before_delete() {
+            report.deferred = true;
+            return Ok(report);
+        }
+    }
 
     // Pre-synthesize and persist any missing opencode meta increment maps
     // BEFORE deleting any bodies ("collect first"), so an unreadable,
@@ -692,8 +799,10 @@ pub fn reclaim_stage(
             .push(cand);
     }
     for (machine, cands) in &machines {
-        let fresh = manifest::generate_manifest(stage, machine)
+        let mut fresh = manifest::generate_manifest(stage, machine)
             .with_context(|| format!("generate manifest for machine {machine}"))?;
+        // A session left for next time keeps the row it has.
+        fresh.retain(|row| !recent.contains(&(machine.to_string(), row.session_id.clone())));
         refresh_manifest(stage, machine, &fresh)?;
         for cand in cands {
             #[cfg(test)]
@@ -729,6 +838,191 @@ pub fn reclaim_stage(
     Ok(report)
 }
 
+/// One reclaim of one stage under its locks, with its record (ADR-067 D4, D5).
+pub struct LockedRequest<'a> {
+    pub stage: &'a Path,
+    pub destinations: &'a [NamedStore],
+    pub apply: bool,
+    pub mirror: Option<&'a MirrorHoldback>,
+    pub state_dir: &'a Path,
+    /// [`crate::stagepolicy::legacy_owner`].
+    pub legacy_owner: Option<&'a str>,
+    pub sealed_before: Option<SystemTime>,
+    /// How long the delete phase waits for the stage lock.
+    pub timing: LockTiming,
+    /// Asked again once the reclaim lock is held; `false` ends the run.
+    pub still_due: Option<&'a dyn Fn(&StageRecordRead) -> bool>,
+}
+
+/// Why a locked reclaim never began. Nothing was read and nothing deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotStarted {
+    /// Another reclaim of this stage holds the reclaim lock.
+    Busy,
+    /// `still_due` said no.
+    NotDue,
+    /// The stage could not be identified, a lock could not be taken, or the
+    /// attempt could not be recorded.
+    Cannot(String),
+}
+
+/// A locked reclaim that ran.
+#[derive(Debug)]
+pub struct LockedRun {
+    pub report: anyhow::Result<ReclaimReport>,
+    pub outcome: StageOutcome,
+    /// Why a proven run deleted nothing (`deferred`, or a lock problem).
+    pub not_deleted: Option<String>,
+    /// The attempt's result could not be written.
+    pub record_warning: Option<String>,
+    /// Held until this is dropped, so the caller can finish under it.
+    pub reclaim_lock: Option<ReclaimLock>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        // reason: a clock before the epoch dates the attempt 1970, which
+        // makes nothing due and nothing fresh.
+        .unwrap_or(0)
+}
+
+/// Reclaim under the reclaim lock: mark the attempt, prove, take the stage
+/// lock exclusively, note the destinations left out, delete, record.
+///
+/// A dry run takes no lock and records nothing. A stage that does not exist has
+/// nothing to lock or record, and nothing is deleted from it. The caller must
+/// not hold the shared stage lock.
+pub fn reclaim_stage_locked(request: LockedRequest<'_>) -> Result<LockedRun, NotStarted> {
+    let LockedRequest {
+        stage,
+        destinations,
+        apply,
+        mirror,
+        state_dir,
+        legacy_owner,
+        sealed_before,
+        timing,
+        still_due,
+    } = request;
+    let id = if apply {
+        match crate::stagepolicy::stage_id(stage) {
+            Ok(id) => Some(id),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(NotStarted::Cannot(format!(
+                    "the stage could not be identified: {e}"
+                )))
+            }
+        }
+    } else {
+        None
+    };
+    let mut reclaim_lock = None;
+    if let Some(id) = id.as_deref() {
+        reclaim_lock = match stagelock::try_reclaim_lock(state_dir, id) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return Err(NotStarted::Busy),
+            Err(e) => {
+                return Err(NotStarted::Cannot(format!(
+                    "the reclaim lock could not be taken: {e}"
+                )))
+            }
+        };
+        if let Some(still_due) = still_due {
+            let record = crate::reclaimstate::load_stage(state_dir, id, legacy_owner);
+            if !still_due(&record) {
+                return Err(NotStarted::NotDue);
+            }
+        }
+        crate::reclaimstate::mark_started(state_dir, id, legacy_owner, apply, unix_now())
+            .map_err(|e| NotStarted::Cannot(format!("the attempt could not be recorded: {e:#}")))?;
+    }
+    #[cfg(test)]
+    tests_support::after_mark();
+
+    let skipped: Vec<String> = destinations
+        .iter()
+        .filter(|dest| dest.health.is_degraded())
+        .map(|dest| dest.name.clone())
+        .collect();
+    let mut stage_lock = None;
+    let mut not_deleted = None;
+    let mut deferred = false;
+    let mut before_delete = || {
+        let Some(id) = id.as_deref() else {
+            not_deleted = Some("the stage does not exist".to_string());
+            return false;
+        };
+        match stagelock::lock_stage_exclusive_with(state_dir, id, timing) {
+            Ok(Some(lock)) => stage_lock = Some(lock),
+            Ok(None) => {
+                deferred = true;
+                not_deleted = Some("the stage is in use by another command".to_string());
+                return false;
+            }
+            Err(e) => {
+                not_deleted = Some(format!("the stage lock could not be taken: {e}"));
+                return false;
+            }
+        }
+        // Before the first delete, so a reclaim killed half-way still owes them.
+        match crate::reclaimstate::record_skipped(state_dir, id, legacy_owner, &skipped) {
+            Ok(()) => true,
+            Err(e) => {
+                not_deleted = Some(format!(
+                    "the destinations left out of this reclaim could not be recorded: {e:#}"
+                ));
+                false
+            }
+        }
+    };
+    let report = reclaim_stage_with(
+        stage,
+        destinations,
+        apply,
+        mirror,
+        ReclaimOptions {
+            now: Some(SystemTime::now()),
+            sealed_before,
+            before_delete: Some(&mut before_delete),
+        },
+    );
+    drop(stage_lock);
+
+    let outcome = match &report {
+        Err(_) => StageOutcome::Refused,
+        Ok(report) if report.blocked() => StageOutcome::Blocked,
+        Ok(report) if report.deferred && deferred => StageOutcome::Deferred,
+        Ok(report) if report.deferred => StageOutcome::Refused,
+        Ok(_) => StageOutcome::Ok,
+    };
+    let mut record_warning = None;
+    if let Some(id) = id.as_deref() {
+        let survey = report.as_ref().ok();
+        let result = StageResult {
+            apply,
+            finished_at_unix: unix_now(),
+            outcome,
+            blocked: survey.map_or_else(Vec::new, |r| blocks_as_state(&r.blocked)),
+            destination_health: Some(destination_states_as_state(destinations)),
+            candidates: survey.map(|r| r.candidates.len()),
+            candidate_bytes: survey.map(|r| r.candidate_bytes),
+        };
+        if let Err(e) = crate::reclaimstate::record_finished(state_dir, id, legacy_owner, &result) {
+            record_warning = Some(format!("{e:#}"));
+        }
+    }
+    Ok(LockedRun {
+        report,
+        outcome,
+        not_deleted,
+        record_warning,
+        reclaim_lock,
+    })
+}
+
 /// The body family of one staged opencode session, read the way the fold
 /// reads it (global sequence order), so the exemption in the map pre-pass
 /// decides on the same bytes a fold saw. `None` means the family could not
@@ -751,6 +1045,18 @@ fn staged_body_family(
     Some(crate::opencode_records::classify_session_body(&bodies))
 }
 
+/// Per session, what a destination holds: the digest triple and the shard
+/// sequence numbers (`None` for a file name that carries none).
+type HeldSessions = BTreeMap<(String, String), (Candidate, BTreeSet<Option<u64>>)>;
+
+/// Whether the archive's shards carry exactly the sequence numbers the stage's
+/// survey enumerated (ADR-067 D3).
+fn same_sequences(archived: &BTreeSet<Option<u64>>, staged: Option<&BTreeSet<u64>>) -> bool {
+    staged.is_some_and(|staged| {
+        archived.len() == staged.len() && staged.iter().all(|seq| archived.contains(&Some(*seq)))
+    })
+}
+
 /// How a destination answered the consult. The unreachable arm carries the
 /// classifier's verdict ([`crate::remote_err::RemoteErrorKind`]) beside the
 /// raw chain, so the report can say which failure it was while the original
@@ -760,10 +1066,7 @@ enum DestinationRead {
     /// the snapshot the proof came from, which is what the mirror leg must
     /// find coverage for (ADR-060 D6(ii): the proof's snapshot, named by the
     /// destination's own answer, never by a local cursor).
-    Ready(
-        BTreeMap<(String, String), Candidate>,
-        BTreeMap<String, String>,
-    ),
+    Ready(HeldSessions, BTreeMap<String, String>),
     Unreachable {
         kind: Option<crate::remote_err::RemoteErrorKind>,
         error: String,
@@ -803,13 +1106,16 @@ fn consult_destination(dest: &NamedStore, mk: &MasterKey) -> DestinationRead {
         for session in &machine.sessions {
             map.insert(
                 (session.machine.clone(), session.session_id.clone()),
-                Candidate {
-                    machine: session.machine.clone(),
-                    session_id: session.session_id.clone(),
-                    shard_count: session.shard_count,
-                    concat_bytes: session.concat_bytes,
-                    sha256: session.sha256.clone(),
-                },
+                (
+                    Candidate {
+                        machine: session.machine.clone(),
+                        session_id: session.session_id.clone(),
+                        shard_count: session.shard_count,
+                        concat_bytes: session.concat_bytes,
+                        sha256: session.sha256.clone(),
+                    },
+                    session.shard_sequences.iter().copied().collect(),
+                ),
             );
             // The proof's snapshot for this machine: the newest snapshot
             // the consult read the session's bytes out of. Keyed by the
@@ -1052,6 +1358,23 @@ pub(crate) mod tests_support {
         BEFORE_SESSION_DELETE.with(|slot| *slot.borrow_mut() = hook);
     }
 
+    thread_local! {
+        static AFTER_MARK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set_after_mark(hook: Option<Box<dyn FnMut()>>) {
+        AFTER_MARK.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    /// Between the attempt-started mark and the proof.
+    pub(super) fn after_mark() {
+        AFTER_MARK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+
     pub(super) fn before_session_delete(machine: &str, session_id: &str) {
         BEFORE_SESSION_DELETE.with(|slot| {
             if let Some(hook) = slot.borrow_mut().as_mut() {
@@ -1064,6 +1387,10 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 #[path = "stagereclaim_narrow_delete_tests.rs"]
 mod narrow_delete_tests;
+
+#[cfg(test)]
+#[path = "stagereclaim_locked_tests.rs"]
+mod locked_tests;
 
 #[cfg(test)]
 mod tests {
