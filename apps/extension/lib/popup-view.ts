@@ -1216,10 +1216,18 @@ export function describeTickReason(reason: string): string {
   }
 }
 
+/** Message names may hold no hyphen (Chrome refuses the whole extension). */
+const SITE_STOP_WORDS = {
+  'rate-limited': 'siteStop.rateLimited',
+  'login-refused': 'siteStop.loginRefused',
+  'needs-a-person': 'siteStop.needsAPerson',
+  failures: 'siteStop.failures',
+} as const;
+
 function siteStopLine(model: PopupModel): string {
   return (model.siteStops ?? []).map(({ platform, why, until }) => t('progress.siteStop', {
     platform,
-    reason: t(`siteStop.${why}`),
+    reason: t(SITE_STOP_WORDS[why]),
     time: new Date(until).toLocaleString(),
   })).join('');
 }

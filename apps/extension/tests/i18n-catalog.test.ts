@@ -14,7 +14,7 @@
 import { describe, it, expect } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { parseMessagesFile, type ParsedMessage } from '@wxt-dev/i18n/build';
+import { generateChromeMessages, parseMessagesFile, type ParsedMessage } from '@wxt-dev/i18n/build';
 import { CATALOGS, TEST_LOCALES, type TestLocale } from './i18n-harness';
 
 function file(locale: TestLocale): string {
@@ -42,6 +42,15 @@ describe('i18n catalog · en.yml and zh_CN.yml stay aligned', () => {
     // toEqual on the sorted arrays names the offending key when one is added to
     // only one side, which a length check would not.
     expect(keysOf(zh)).toEqual(enKeys);
+  });
+
+  it('every message name is one the browser accepts', async () => {
+    // Chrome refuses to load an extension whose _locales holds a name with any
+    // other character (a hyphen included), and nothing else here would notice.
+    for (const locale of TEST_LOCALES) {
+      const names = Object.keys(generateChromeMessages(await parseMessagesFile(file(locale))));
+      expect(names.filter((name) => !/^[A-Za-z0-9_@]+$/.test(name)), locale).toEqual([]);
+    }
   });
 
   it('every entry carries the same placeholders on both sides', async () => {

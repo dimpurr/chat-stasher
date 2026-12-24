@@ -864,7 +864,7 @@ coverage:
     failed: "速度设置没能保存（{detail}），所以什么都没有变。"
     what: "每天最多 {cap} 条，每次唤醒 {tick} 条"
 siteStop:
-  rate-limited: 被限流
-  login-refused: 登录被拒
-  needs-a-person: 需要本人处理
+  rateLimited: 被限流
+  loginRefused: 登录被拒
+  needsAPerson: 需要本人处理
   failures: 连续失败

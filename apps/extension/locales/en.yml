@@ -1274,7 +1274,7 @@ coverage:
     failed: "The speed setting could not be saved ({detail}), so nothing changed."
     what: "at most {cap} conversations a day, {tick} per wake"
 siteStop:
-  rate-limited: rate limited
-  login-refused: login refused
-  needs-a-person: needs a person
+  rateLimited: rate limited
+  loginRefused: login refused
+  needsAPerson: needs a person
   failures: repeated failures
