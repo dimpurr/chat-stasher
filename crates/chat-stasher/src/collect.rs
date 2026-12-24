@@ -2471,8 +2471,10 @@ pub fn collect_scan_report_with_relocation(
     // the pre-scan below, the per-record proof paths and the JSONL reads,
     // persisted once at the pass's end.
     let mut hash_cache = HashCache::load(state_dir);
-    let (mut records, unjudged_copies) = separate_forked_rollouts(scan.records.clone(), &debts);
+    let mut records = scan.records.clone();
     records.sort_by(|a, b| a.absolute_path.cmp(&b.absolute_path));
+    let (shared_rollouts, fork_ids) =
+        shared_rollout_ids(&records, stage, machine, manifest_facts.as_ref())?;
     let mut wanted = BTreeSet::new();
     for record in &records {
         let key = state_key(record);
@@ -2537,6 +2539,8 @@ pub fn collect_scan_report_with_relocation(
         probe: OpenCodeProber::default(),
         debts_dirty: false,
         opencode_full_sweep,
+        shared_rollouts,
+        fork_ids,
     };
     // W1049: sessions whose bytes this pass collected, by id → the path
     // the collection read. A vanished source is resolved against this map
@@ -2547,9 +2551,6 @@ pub fn collect_scan_report_with_relocation(
     // not failed — resolution runs once at the end of the loop, when every
     // sibling sighting of the same store has had its turn.
     let mut vanished_sources: Vec<SessionRecord> = Vec::new();
-    for record in &unjudged_copies {
-        collector.record_error(record);
-    }
     for mut record in records {
         match collector.process_record(&mut record) {
             Ok(RecordFate::Processed) => {
@@ -2845,6 +2846,11 @@ struct PassCollector<'a> {
     debts_dirty: bool,
     /// W1083 (B): whether this pass is the nightly opencode full sweep.
     opencode_full_sweep: bool,
+    /// Rollout ids held by more than one copy or branch (see
+    /// [`shared_rollout_ids`]); their copies are placed by content.
+    shared_rollouts: BTreeSet<String>,
+    /// Every branch id known to exist, this pass's new ones included.
+    fork_ids: BTreeSet<String>,
 }
 
 impl<'a> PassCollector<'a> {
@@ -2919,20 +2925,13 @@ impl<'a> PassCollector<'a> {
         let machine = self.machine;
         #[cfg(test)]
         tests_support::before_record(record);
+        if is_codex_file(record) {
+            if let Some(fate) = self.place_shared_rollout(record)? {
+                return Ok(fate);
+            }
+        }
         let key = state_key(record);
-        let stored = self
-            .debts
-            .get(&key)
-            // A Codex copy that has since diverged from the rollout it was
-            // once identical to is filed under its own id now; the cursor it
-            // earned under the shared id says nothing about that new slot.
-            .filter(|entry| {
-                !record
-                    .id
-                    .strip_prefix(&entry.session_id)
-                    .is_some_and(|rest| rest.starts_with("-fork-"))
-            })
-            .cloned();
+        let stored = self.debts.get(&key).cloned();
         // A stored cursor is a claim, not a fact. It is only reused once it has
         // discharged itself against the stage, the local reclaim manifest, or
         // this destination's own archive.
@@ -3235,6 +3234,196 @@ impl<'a> PassCollector<'a> {
         Ok(RecordFate::Processed)
     }
 
+    /// Collect a Codex rollout whose id cannot be taken on trust, placing it
+    /// by content. `None` leaves the ordinary path to collect it, which is
+    /// the case for a file that is the only one that ever had its id.
+    fn place_shared_rollout(
+        &mut self,
+        record: &mut SessionRecord,
+    ) -> anyhow::Result<Option<RecordFate>> {
+        let key = state_key(record);
+        let base = rollout_base_id(&record.id).to_string();
+        let stored = self.debts.get(&key).cloned();
+        // A copy already filed as a branch stays that branch.
+        if let Some(entry) = stored.as_ref() {
+            if rollout_base_id(&entry.session_id) == base {
+                record.id.clone_from(&entry.session_id);
+            }
+        }
+        let own_cursor = stored
+            .as_ref()
+            .filter(|entry| entry.session_id == record.id);
+        let base_dir = store::session_shard_dir(self.stage, self.machine, &base);
+        let mark = base_dir.join(SHARED_MARK_FILE);
+        let mut shared = self.shared_rollouts.contains(&base) || mark.try_exists()?;
+        if !shared {
+            // The only file this id is known by. It goes the ordinary way
+            // unless someone else has sealed under the id (or this file was
+            // never read) and what is sealed there is not what it continues.
+            let unread = match own_cursor {
+                Some(entry) => {
+                    let mine = entry
+                        .shards
+                        .shard_identities
+                        .iter()
+                        .map(|shard| shard.sequence)
+                        .max()
+                        // reason: a cursor from before shard identities were kept counts its shards instead
+                        .unwrap_or(entry.shards.shard_count as u64);
+                    sealed_high_water(self.stage, self.machine, &record.id)? > mine
+                }
+                None => true,
+            };
+            if !unread {
+                return Ok(None);
+            }
+            let Some(history) = sealed_history(
+                self.stage,
+                self.machine,
+                &record.id,
+                self.manifest_facts.as_ref(),
+                &mut self.hash_cache,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Ok(copy) = read_copy(&record.absolute_path) else {
+                return Ok(None);
+            };
+            shared = !copy.body.is_empty()
+                && matches!(
+                    relate(&copy.body, &history)?,
+                    Relation::Diverged | Relation::Stale
+                );
+        }
+        if !shared {
+            return Ok(None);
+        }
+        self.shared_rollouts.insert(base.clone());
+        fs::create_dir_all(&base_dir)?;
+        fs::write(&mark, b"")?;
+
+        let Ok(copy) = read_copy(&record.absolute_path) else {
+            return Ok(Some(RecordFate::Failed));
+        };
+        if copy.body.is_empty() {
+            return Ok(Some(RecordFate::Processed));
+        }
+        let branch_prefix = format!("{base}{FORK_MARK}");
+        let mut histories = Vec::new();
+        for id in std::iter::once(base.clone()).chain(
+            self.fork_ids
+                .iter()
+                .filter(|id| id.starts_with(&branch_prefix))
+                .cloned(),
+        ) {
+            let history = sealed_history(
+                self.stage,
+                self.machine,
+                &id,
+                self.manifest_facts.as_ref(),
+                &mut self.hash_cache,
+            )?;
+            histories.push((id, history));
+        }
+        let (id, from) = match place_copy(&base, &copy.body, &histories)? {
+            Placement::Append { id, from } => (id, from),
+            Placement::Held { id } => {
+                record.id = id;
+                self.report.unchanged_records += 1;
+                return Ok(Some(RecordFate::Processed));
+            }
+            Placement::Unproven => return Ok(Some(RecordFate::Failed)),
+        };
+        record.id = id;
+        if record.id != base {
+            self.fork_ids.insert(record.id.clone());
+        }
+
+        let (lines, _) = complete_lines(&copy.body[from..]);
+        let shard = if lines.is_empty() {
+            None
+        } else {
+            Some(store::write_sealed_shard_bytes_allow_exact_repeat_with_cap(
+                store::StageWriter::Collect,
+                self.stage,
+                self.machine,
+                &record.id,
+                &lines,
+                self.bucket_cap,
+            )?)
+        };
+        let cursor = match &copy.compressed_sha256 {
+            Some(digest) => OffsetEntry {
+                offset: copy.source_len,
+                prefix_len: copy.source_len,
+                prefix_sha256: digest.clone(),
+                compressed: true,
+                opencode: None,
+                store_fingerprint: None,
+                grok_bot_row_digests: None,
+                opencode_record_digests: None,
+                opencode_map_digest: None,
+            },
+            None => plain_state(
+                &record.absolute_path,
+                copy.body.len() as u64,
+                &mut self.hash_cache,
+            )?,
+        };
+        let entry = DebtEntry {
+            machine: self.machine.to_string(),
+            session_id: record.id.clone(),
+            cursor,
+            shards: stage_shard_fact(self.stage, self.machine, &record.id, &mut self.hash_cache)?,
+        };
+        if stored.as_ref() != Some(&entry) {
+            self.debts.insert(key, entry);
+            self.debts_dirty = true;
+        }
+
+        crate::activity::record_session_provenance(
+            self.stage,
+            self.machine,
+            &record.id,
+            record.source,
+            &record.absolute_path,
+        )?;
+        if !record.provenance.is_empty() {
+            let body =
+                stage_shard_fact(self.stage, self.machine, &record.id, &mut self.hash_cache)?;
+            crate::provenance::append_scan_observation(
+                self.stage,
+                self.machine,
+                &record.id,
+                &record.provenance,
+                body.shard_count,
+                &body.concat_sha256,
+            )?;
+        }
+        if shard.is_some() {
+            self.report.changed_records += 1;
+            self.report.shards_written += 1;
+        } else {
+            self.report.unchanged_records += 1;
+        }
+        self.report.source_bytes_read += copy.source_len;
+        self.report.delta_bytes_read += copy.source_len;
+        self.report.lines_written += lines.len();
+        self.report.outcomes.push(CollectOutcome {
+            session_prefix: id_prefix(&record.id),
+            source_path_sha256: path_digest(&record.absolute_path),
+            source_bytes: copy.source_len,
+            bytes_read: copy.source_len,
+            prefix_bytes_validated: 0,
+            lines_written: lines.len(),
+            shard,
+            reset: false,
+            compressed: copy.compressed_sha256.is_some(),
+        });
+        Ok(Some(RecordFate::Processed))
+    }
+
     /// The failure a source that is still there but will not read reports —
     /// today's collector error, word for word.
     fn record_error(&mut self, record: &SessionRecord) {
@@ -3294,11 +3483,10 @@ impl<'a> PassCollector<'a> {
                 continue;
             };
             let fresh = relocate(record.source.short())?;
-            let Some(mut recovered) = fresh
-                .records
-                .into_iter()
-                .find(|candidate| candidate.id == record.id)
-            else {
+            let Some(mut recovered) = fresh.records.into_iter().find(|candidate| {
+                candidate.id == record.id
+                    || (is_codex_file(candidate) && candidate.id == rollout_base_id(&record.id))
+            }) else {
                 self.record_error(&record);
                 continue;
             };
@@ -6696,166 +6884,310 @@ fn is_grok_bot_session(session_id: &str) -> bool {
         .is_some_and(|source| source == crate::models::HarnessSource::GrokBot)
 }
 
-/// How two copies of one rollout relate, by their decompressed bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CopyRelation {
-    Same,
-    /// The first is a strict prefix of the second.
-    FirstIsPrefix,
-    /// The second is a strict prefix of the first.
-    SecondIsPrefix,
-    /// Neither contains the other. Carries the digest of the first copy's
-    /// first line that differs: it names the branch, and stays the same while
-    /// the branch grows or moves to another directory.
-    Diverged(String),
+// -------------------------------------------------------- shared rollout ids
+//
+// A Codex rollout's id is its file name, so two homes (or two directories of
+// one) can hold the same id with different bytes. Which conversation an id
+// belongs to is decided by the bytes already sealed under it, never by where a
+// copy was found: a copy appends to an id only when it provably continues what
+// is sealed there. A copy that continues none of them is a new branch with an
+// id of its own, `<id>-fork-<hex>`.
+
+const FORK_MARK: &str = "-fork-";
+
+/// Left in an id's stage directory once more than one copy of its rollout has
+/// been seen, so the id stays content-placed after the other copy is gone.
+const SHARED_MARK_FILE: &str = "shared-rollout";
+
+/// The rollout's own id, with a branch suffix removed.
+fn rollout_base_id(id: &str) -> &str {
+    id.split_once(FORK_MARK).map_or(id, |(base, _)| base)
 }
 
-fn open_rollout(path: &Path) -> std::io::Result<Box<dyn std::io::BufRead>> {
-    let file = fs::File::open(path)?;
-    Ok(if is_zstd_path(path) {
-        Box::new(std::io::BufReader::new(zstd::stream::read::Decoder::new(
-            file,
-        )?))
+fn is_codex_file(record: &SessionRecord) -> bool {
+    record.source == crate::models::HarnessSource::Codex && record.sqlite_layout.is_none()
+}
+
+/// The rollout ids this pass may not treat as one file per id: two copies are
+/// in the scan, or a branch of the id has been archived before.
+fn shared_rollout_ids(
+    records: &[SessionRecord],
+    stage: &Path,
+    machine: &str,
+    manifest_facts: Option<&BTreeMap<String, ShardFact>>,
+) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    for record in records.iter().filter(|record| is_codex_file(record)) {
+        if !seen.insert(record.id.as_str()) {
+            shared.insert(record.id.clone());
+        }
+    }
+    let mut forks: BTreeSet<String> = manifest_facts
+        .into_iter()
+        .flat_map(BTreeMap::keys)
+        .filter(|id| id.starts_with("codex.") && id.contains(FORK_MARK))
+        .cloned()
+        .collect();
+    let sessions = stage.join(store::SESSIONS_DIR).join(machine);
+    match fs::read_dir(&sessions) {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if name.starts_with("codex.") && name.contains(FORK_MARK) {
+                    forks.insert(name);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("list {}", sessions.display()));
+        }
+    }
+    shared.extend(forks.iter().map(|id| rollout_base_id(id).to_string()));
+    Ok((shared, forks))
+}
+
+/// The highest shard sequence ever allocated to `id`; 0 when none was.
+fn sealed_high_water(stage: &Path, machine: &str, id: &str) -> anyhow::Result<u64> {
+    match store::load_shard_seq_state_in_dir(&store::shard_seq_file(stage, machine, id)) {
+        store::ShardSeqState::Missing => Ok(0),
+        store::ShardSeqState::Loaded(seq) => Ok(seq),
+        store::ShardSeqState::Unusable(_) => Err(anyhow!(
+            "cannot read the shard counter of {}",
+            id_prefix(id)
+        )),
+    }
+}
+
+struct SealedShard {
+    bytes: u64,
+    sha256: String,
+    /// The shard itself, while the stage still holds it.
+    path: Option<PathBuf>,
+}
+
+/// Everything ever sealed under one id, as far as it can still be told.
+struct SealedHistory {
+    shards: Vec<SealedShard>,
+    /// Every sequence up to the counter is accounted for.
+    complete: bool,
+}
+
+impl SealedHistory {
+    fn len(&self) -> u64 {
+        self.shards.iter().map(|shard| shard.bytes).sum()
+    }
+}
+
+/// The shards of `id`, from the stage and from the retained manifest row for
+/// the ones `reclaim-stage` removed. `None` when nothing was ever sealed.
+fn sealed_history(
+    stage: &Path,
+    machine: &str,
+    id: &str,
+    manifest_facts: Option<&BTreeMap<String, ShardFact>>,
+    hash_cache: &mut HashCache,
+) -> anyhow::Result<Option<SealedHistory>> {
+    let mut known = BTreeMap::new();
+    let row = manifest_facts.and_then(|facts| facts.get(id));
+    for shard in row.iter().flat_map(|row| &row.shard_identities) {
+        known.insert(
+            shard.sequence,
+            SealedShard {
+                bytes: shard.bytes,
+                sha256: shard.sha256.clone(),
+                path: None,
+            },
+        );
+    }
+    let dir = store::session_shard_dir(stage, machine, id);
+    for (sequence, fact) in crate::stagereclaim::read_reclaimed_shards(&dir)? {
+        known.insert(
+            sequence,
+            SealedShard {
+                bytes: fact.bytes,
+                sha256: fact.sha256,
+                path: None,
+            },
+        );
+    }
+    for (sequence, path) in store::sealed_shard_entries(&dir)? {
+        let answer = hash_cache.file_sha256(&path, None)?;
+        known.insert(
+            sequence,
+            SealedShard {
+                bytes: answer.size,
+                sha256: answer.sha256,
+                path: Some(path),
+            },
+        );
+    }
+    let mut last = sealed_high_water(stage, machine, id)?;
+    // reason: no known shard adds nothing to the counter; a manifest row without identities is judged below
+    last = last.max(known.keys().next_back().copied().unwrap_or_default());
+    if last == 0 && row.is_none_or(|row| row.shard_count == 0) {
+        return Ok(None);
+    }
+    let complete = last > 0 && known.len() as u64 == last;
+    Ok(Some(SealedHistory {
+        shards: known.into_values().collect(),
+        complete,
+    }))
+}
+
+/// How a copy's complete lines relate to what is sealed under one id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    /// The copy continues the sealed bytes; its new part starts here.
+    Extends(usize),
+    Equal,
+    /// The copy stops short of the sealed bytes and agrees as far as it goes.
+    Stale,
+    Diverged,
+    /// Too little is left of the sealed bytes to say.
+    Unknown,
+}
+
+fn relate(body: &[u8], history: &SealedHistory) -> std::io::Result<Relation> {
+    if !history.complete {
+        return Ok(Relation::Unknown);
+    }
+    // A source that was rewritten is sealed again whole, so what a copy must
+    // continue may start at a later shard than the first: the latest such
+    // generation. A delta shard cannot be mistaken for one, because every
+    // rollout opens with its own metadata line.
+    let mut from_start = Relation::Diverged;
+    for first in 0..history.shards.len() {
+        let mut offset = 0usize;
+        let mut outcome = None;
+        for shard in &history.shards[first..] {
+            let end = offset.saturating_add(shard.bytes as usize);
+            if end <= body.len() {
+                if sha256_hex(&body[offset..end]) != shard.sha256 {
+                    outcome = Some(Relation::Diverged);
+                    break;
+                }
+                offset = end;
+                continue;
+            }
+            let rest = &body[offset..];
+            outcome = Some(match &shard.path {
+                _ if rest.is_empty() => Relation::Stale,
+                Some(path) if fs::read(path)?.starts_with(rest) => Relation::Stale,
+                Some(_) => Relation::Diverged,
+                None => Relation::Unknown,
+            });
+            break;
+        }
+        match outcome {
+            None if offset == body.len() => return Ok(Relation::Equal),
+            None => return Ok(Relation::Extends(offset)),
+            Some(relation) if first == 0 => from_start = relation,
+            Some(_) => {}
+        }
+    }
+    Ok(from_start)
+}
+
+/// One copy as read now: its complete lines, framed as they would be sealed.
+struct RolloutCopy {
+    body: Vec<u8>,
+    source_len: u64,
+    /// The cursor's digest of a compressed source; `None` for plain JSONL.
+    compressed_sha256: Option<String>,
+}
+
+fn read_copy(path: &Path) -> anyhow::Result<RolloutCopy> {
+    let raw =
+        fs::read(path).with_context(|| format!("read rollout copy ({})", path_digest(path)))?;
+    let source_len = raw.len() as u64;
+    let (mut body, compressed_sha256) = if is_zstd_path(path) {
+        let decoded = zstd::stream::decode_all(&raw[..]).context("decompress jsonl.zst")?;
+        (decoded, Some(sha256_hex(&raw)))
     } else {
-        Box::new(std::io::BufReader::new(file))
+        (raw, None)
+    };
+    body.truncate(complete_lines(&body).1);
+    Ok(RolloutCopy {
+        body,
+        source_len,
+        compressed_sha256,
     })
 }
 
-/// Compare two copies line by line, holding one line of each at a time.
-fn copy_relation(first: &Path, second: &Path) -> std::io::Result<CopyRelation> {
-    use std::io::BufRead;
-    let mut first = open_rollout(first)?;
-    let mut second = open_rollout(second)?;
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    loop {
-        a.clear();
-        b.clear();
-        first.read_until(b'\n', &mut a)?;
-        second.read_until(b'\n', &mut b)?;
-        if a == b {
-            if a.is_empty() {
-                return Ok(CopyRelation::Same);
-            }
-            continue;
-        }
-        // Only a copy's last line can lack its newline, so a line that is a
-        // prefix of the other and unterminated is where that copy ends.
-        if !a.ends_with(b"\n") && b.starts_with(&a) {
-            return Ok(CopyRelation::FirstIsPrefix);
-        }
-        if !b.ends_with(b"\n") && a.starts_with(&b) {
-            return Ok(CopyRelation::SecondIsPrefix);
-        }
-        return Ok(CopyRelation::Diverged(sha256_hex(&a)));
-    }
+/// Where a copy of a rollout goes.
+enum Placement {
+    /// Append `body[from..]` to `id` (nothing when `from` is the body's end).
+    Append { id: String, from: usize },
+    /// `id` already holds all of it and more.
+    Held { id: String },
+    /// Ownership cannot be proven: nothing is appended anywhere.
+    Unproven,
 }
 
-/// The session id this destination already collected `record`'s path under.
-fn filed_as<'a>(debts: &'a BTreeMap<String, DebtEntry>, record: &SessionRecord) -> Option<&'a str> {
-    debts
-        .get(&state_key(record))
-        .map(|entry| entry.session_id.as_str())
-}
-
-/// Give every Codex rollout that exists as **different** copies at once its own
-/// archive slot, and drop copies another one already contains.
-///
-/// A rollout's id is its file name, so two homes (or two directories of one)
-/// can hold the same id. Identical copies are one session, as a moved file is.
-/// A copy that is a stale prefix of another adds no bytes and is left out, so
-/// it cannot be sealed on top of the longer one. Copies that diverged are two
-/// conversations: one keeps the id — the one already collected under it, else
-/// the one the scan listed first (the default home) — and each other branch is
-/// filed as `<id>-fork-<8 hex>`, never appended to the first.
-///
-/// Returns the records to collect and the copies that could not be compared,
-/// which the caller reports as unread rather than merging on a guess.
-fn separate_forked_rollouts(
-    records: Vec<SessionRecord>,
-    debts: &BTreeMap<String, DebtEntry>,
-) -> (Vec<SessionRecord>, Vec<SessionRecord>) {
-    let mut kept = Vec::new();
-    let mut shared: BTreeMap<String, Vec<SessionRecord>> = BTreeMap::new();
-    for record in records {
-        if record.source == crate::models::HarnessSource::Codex && record.sqlite_layout.is_none() {
-            shared.entry(record.id.clone()).or_default().push(record);
-        } else {
-            kept.push(record);
-        }
-    }
-    let mut unjudged = Vec::new();
-    for (id, mut copies) in shared {
-        let fork_prefix = format!("{id}-fork-");
-        // A branch keeps the id it was first filed under, even once the other
-        // copy is gone.
-        for record in &mut copies {
-            if let Some(filed) =
-                filed_as(debts, record).filter(|filed| filed.starts_with(&fork_prefix))
-            {
-                record.id = filed.to_string();
-            }
-        }
-        let (branches, plain): (Vec<_>, Vec<_>) =
-            copies.into_iter().partition(|record| record.id != id);
-        let mut slots: BTreeMap<String, Vec<SessionRecord>> = BTreeMap::new();
-        for record in branches {
-            slots.entry(record.id.clone()).or_default().push(record);
-        }
-        let mut plain = plain;
-        if let Some(position) = plain
-            .iter()
-            .position(|record| filed_as(debts, record) == Some(id.as_str()))
-        {
-            let holder = plain.remove(position);
-            plain.insert(0, holder);
-        }
-        let mut rest = plain.into_iter();
-        if let Some(holder) = rest.next() {
-            let holder_path = holder.absolute_path.clone();
-            slots.entry(id.clone()).or_default().push(holder);
-            for mut record in rest {
-                match copy_relation(&record.absolute_path, &holder_path) {
-                    Ok(CopyRelation::Diverged(line)) => {
-                        record.id = format!("{fork_prefix}{}", &line[..8]);
-                    }
-                    Ok(_) => {}
-                    // Gone since the scan: the ordinary vanished-source path
-                    // answers for it.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => {
-                        unjudged.push(record);
-                        continue;
-                    }
+/// Choose among the rollout's own id and its branches, by content alone.
+fn place_copy(
+    base: &str,
+    body: &[u8],
+    histories: &[(String, Option<SealedHistory>)],
+) -> std::io::Result<Placement> {
+    let mut continued: Option<(u64, &str, usize)> = None;
+    let mut equal = None;
+    let mut stale = None;
+    let mut unknown = false;
+    for (id, history) in histories {
+        let Some(history) = history else { continue };
+        match relate(body, history)? {
+            Relation::Extends(from) => {
+                if continued.is_none_or(|(len, ..)| history.len() > len) {
+                    continued = Some((history.len(), id, from));
                 }
-                slots.entry(record.id.clone()).or_default().push(record);
             }
-        }
-        for copies in slots.into_values() {
-            // The ordinary case, one file per id, reads nothing here.
-            if copies.len() < 2 {
-                kept.extend(copies);
-                continue;
-            }
-            let contained: Vec<bool> = copies
-                .iter()
-                .map(|record| {
-                    copies.iter().any(|other| {
-                        matches!(
-                            copy_relation(&record.absolute_path, &other.absolute_path),
-                            Ok(CopyRelation::FirstIsPrefix)
-                        )
-                    })
-                })
-                .collect();
-            kept.extend(
-                copies
-                    .into_iter()
-                    .zip(contained)
-                    .filter_map(|(record, contained)| (!contained).then_some(record)),
-            );
+            Relation::Equal => equal = equal.or(Some(id)),
+            Relation::Stale => stale = stale.or(Some(id)),
+            Relation::Unknown => unknown = true,
+            Relation::Diverged => {}
         }
     }
-    (kept, unjudged)
+    if let Some(id) = equal {
+        return Ok(Placement::Append {
+            id: id.clone(),
+            from: body.len(),
+        });
+    }
+    if let Some((_, id, from)) = continued {
+        return Ok(Placement::Append {
+            id: id.to_string(),
+            from,
+        });
+    }
+    if let Some(id) = stale {
+        return Ok(Placement::Held { id: id.clone() });
+    }
+    if unknown {
+        return Ok(Placement::Unproven);
+    }
+    let taken = |id: &str| {
+        histories
+            .iter()
+            .any(|(held, history)| held == id && history.is_some())
+    };
+    let mut id = base.to_string();
+    if taken(&id) {
+        // Named by the branch's whole content when it is first met, so two
+        // branches never share a name; later growth finds it by content.
+        let digest = sha256_hex(body);
+        let mut width = 8;
+        loop {
+            id = format!("{base}{FORK_MARK}{}", &digest[..width]);
+            if !taken(&id) || width == digest.len() {
+                break;
+            }
+            width += 8;
+        }
+    }
+    Ok(Placement::Append { id, from: 0 })
 }
 
 fn state_key(record: &SessionRecord) -> String {

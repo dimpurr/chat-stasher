@@ -7,10 +7,13 @@
 use chat_stasher::activity;
 use chat_stasher::collect::{self, CollectReport, DestinationView};
 use chat_stasher::config::Config;
+use chat_stasher::destdiag::DestinationHealth;
 use chat_stasher::normalize;
 use chat_stasher::scanner::{self, ScanReport};
-use chat_stasher::store;
+use chat_stasher::stagereclaim::{self, NamedStore};
+use chat_stasher::store::{self, BackupStore, StoreConfig};
 use rusqlite::Connection;
+use rustic_core::repofile::MasterKey;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -196,4 +199,40 @@ fn a_kilo_body_is_read_and_labelled_as_kilo() {
         Some("kilo")
     );
     fs::remove_file(&fixture.kilo).unwrap();
+}
+
+/// The nightly reclaim rebuilds a missing increment map before it deletes a
+/// body; Kilo's bodies owe one like opencode's.
+#[test]
+fn reclaim_rebuilds_a_missing_increment_map_for_kilo() {
+    let fixture = Fixture::new();
+    fixture.collect(&["kilo"], false);
+    let map = collect::opencode_record_map_meta_path(&fixture.stage, MACHINE, KILO).unwrap();
+    fs::remove_file(&map).unwrap();
+
+    let cfg = StoreConfig {
+        repo_root: fixture
+            .kilo
+            .with_file_name("repo")
+            .to_string_lossy()
+            .into_owned(),
+        key_file: fixture.kilo.with_file_name("repo.key"),
+        connections: 1,
+        options: BTreeMap::new(),
+        cache_dir: None,
+        no_cache: true,
+    };
+    let key = MasterKey::new();
+    store::persist_key_file(&cfg, &key).unwrap();
+    BackupStore::new(cfg.clone(), MACHINE.to_string())
+        .push(&fixture.stage, &key)
+        .unwrap();
+    let destination = NamedStore {
+        name: "repo".to_string(),
+        cfg,
+        health: DestinationHealth::Healthy,
+    };
+    let report = stagereclaim::reclaim_stage(&fixture.stage, &[destination], true, None).unwrap();
+    assert!(!report.blocked(), "reclaim blocked: {:?}", report.blocked);
+    assert!(map.exists(), "the map is rebuilt before the body goes");
 }

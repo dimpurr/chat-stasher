@@ -54,7 +54,8 @@ use anyhow::Context;
 use rustic_core::repofile::MasterKey;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::destdiag::DestinationHealth;
 use crate::manifest;
@@ -625,7 +626,7 @@ pub fn reclaim_stage(
     // way an unknown may not read as empty — still aborts before any
     // deletion.
     for cand in &report.candidates {
-        if !cand.session_id.starts_with("opencode.") {
+        if !crate::opencode_records::harness_is_opencode(&cand.session_id) {
             continue;
         }
         let meta_path =
@@ -885,6 +886,9 @@ pub fn reclaim_session_body(
 ) -> anyhow::Result<usize> {
     let dir = store::session_shard_dir(stage, machine, session_id);
     let entries = store::sealed_shard_entries(&dir)?;
+    if session_id.starts_with("codex.") {
+        remember_reclaimed_shards(&dir, &entries, proven)?;
+    }
     let mut removed = 0_usize;
     let mut survivors = 0_usize;
     for (seq, path) in &entries {
@@ -945,6 +949,68 @@ pub fn reclaim_session_body(
         }
     }
     Ok(removed)
+}
+
+/// File in a session directory naming every shard reclaim ever removed there.
+pub(crate) const RECLAIMED_SHARDS_FILE: &str = "reclaimed-shards";
+
+/// Record length and digest of the shards about to leave, beside `shard-seq`.
+///
+/// The retained manifest row describes only the body of the latest reclaim, so
+/// after a second one the earlier shards would be unknown. A Codex rollout
+/// that exists in several copies can only be appended to by proving a copy
+/// continues everything sealed, which needs all of them. Written before any
+/// delete: a failure leaves the body where it is.
+fn remember_reclaimed_shards(
+    dir: &Path,
+    entries: &[(u64, PathBuf)],
+    proven: &BTreeSet<u64>,
+) -> anyhow::Result<()> {
+    let mut facts = read_reclaimed_shards(dir)?;
+    let mut added = false;
+    for (seq, path) in entries.iter().filter(|(seq, _)| proven.contains(seq)) {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read shard {}", path.display())),
+        };
+        facts.insert(*seq, crate::shard_facts::fact_for(*seq, &bytes));
+        added = true;
+    }
+    if !added {
+        return Ok(());
+    }
+    let mut body = Vec::new();
+    for fact in facts.values() {
+        serde_json::to_writer(&mut body, fact)?;
+        body.push(b'\n');
+    }
+    let tmp = dir.join(format!(".{RECLAIMED_SHARDS_FILE}.tmp"));
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&body)?;
+    file.sync_all()?;
+    fs::rename(&tmp, dir.join(RECLAIMED_SHARDS_FILE))?;
+    Ok(())
+}
+
+/// The recorded facts by sequence; empty when nothing was recorded. A line
+/// that cannot be parsed is an error, never a shorter history.
+pub(crate) fn read_reclaimed_shards(
+    dir: &Path,
+) -> anyhow::Result<BTreeMap<u64, crate::shard_facts::ShardFact>> {
+    let path = dir.join(RECLAIMED_SHARDS_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut facts = BTreeMap::new();
+    for line in raw.lines() {
+        let fact: crate::shard_facts::ShardFact =
+            serde_json::from_str(line).with_context(|| format!("parse {}", path.display()))?;
+        facts.insert(fact.seq, fact);
+    }
+    Ok(facts)
 }
 
 /// The sequence numbers of every sealed shard currently in a session's

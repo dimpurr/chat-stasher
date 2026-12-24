@@ -12,8 +12,12 @@
 
 use chat_stasher::collect::{self, CollectReport, DestinationView};
 use chat_stasher::config::{Config, SourceChoice};
+use chat_stasher::destdiag::DestinationHealth;
 use chat_stasher::scanner::{self, HarnessProbe, ProbeState};
-use chat_stasher::store;
+use chat_stasher::stagereclaim::{self, NamedStore};
+use chat_stasher::store::{self, BackupStore, StoreConfig};
+use rustic_core::repofile::MasterKey;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -297,6 +301,278 @@ fn archiving_inside_the_declared_home_keeps_one_session_and_one_copy() {
         assert_eq!(fixture.staged(&session_id(STEM)), line("one"));
         assert_eq!(fixture.staged_ids().len(), 1);
     }
+}
+
+impl Fixture {
+    /// Every staged session, by id, with its body.
+    fn sessions(&self) -> BTreeMap<String, String> {
+        self.staged_ids()
+            .into_iter()
+            .map(|id| {
+                let body = self.staged(&id);
+                (id, body)
+            })
+            .collect()
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        let mut bodies: Vec<String> = self.sessions().into_values().collect();
+        bodies.sort();
+        bodies
+    }
+
+    /// Push the stage to a local repository and reclaim its bodies, as the
+    /// scheduled job does.
+    fn reclaim(&self) {
+        let cfg = StoreConfig {
+            repo_root: self.dir.path().join("repo").to_string_lossy().into_owned(),
+            key_file: self.dir.path().join("repo.key"),
+            connections: 1,
+            options: BTreeMap::new(),
+            cache_dir: None,
+            no_cache: true,
+        };
+        if !cfg.key_file.exists() {
+            store::persist_key_file(&cfg, &MasterKey::new()).unwrap();
+        }
+        let key = store::load_key_file(&cfg).unwrap();
+        BackupStore::new(cfg.clone(), MACHINE.to_string())
+            .push(&self.stage, &key)
+            .unwrap();
+        let destination = NamedStore {
+            name: "repo".to_string(),
+            cfg,
+            health: DestinationHealth::Healthy,
+        };
+        let report = stagereclaim::reclaim_stage(&self.stage, &[destination], true, None).unwrap();
+        assert!(!report.blocked(), "reclaim blocked: {:?}", report.blocked);
+    }
+}
+
+fn text(tags: &[&str]) -> String {
+    tags.iter().map(|tag| line(tag)).collect()
+}
+
+fn sorted(mut bodies: Vec<String>) -> Vec<String> {
+    bodies.sort();
+    bodies
+}
+
+#[test]
+fn copies_that_diverge_one_after_the_other_never_share_an_id() {
+    let fixture = Fixture::new();
+    let first = rollout(&fixture.default_home(), "sessions", STEM);
+    let second = rollout(&fixture.second_home(), "sessions", STEM);
+    plant(&first, &text(&["meta", "common"]));
+    plant(&second, &text(&["meta", "common"]));
+    fixture.collect();
+    plant(&second, &text(&["meta", "common", "extra"]));
+    fixture.collect();
+    plant(&first, &text(&["meta", "common", "default"]));
+    let report = fixture.collect();
+    assert!(report.errors.is_empty());
+
+    let shared = session_id(STEM);
+    let sessions = fixture.sessions();
+    assert_eq!(sessions[&shared], text(&["meta", "common", "extra"]));
+    assert_eq!(
+        fixture.bodies(),
+        sorted(vec![
+            text(&["meta", "common", "extra"]),
+            text(&["meta", "common", "default"]),
+        ])
+    );
+    assert_eq!(fixture.collect().shards_written, 0);
+}
+
+#[test]
+fn the_copy_left_behind_does_not_append_to_the_one_that_went_ahead() {
+    let fixture = Fixture::new();
+    let first = rollout(&fixture.default_home(), "sessions", STEM);
+    let second = rollout(&fixture.second_home(), "sessions", STEM);
+    plant(&first, &text(&["meta"]));
+    plant(&second, &text(&["meta"]));
+    fixture.collect();
+    plant(&second, &text(&["meta", "extra"]));
+    fixture.collect();
+    fs::remove_file(&second).unwrap();
+    assert_eq!(
+        fixture.collect().shards_written,
+        0,
+        "a stale copy adds nothing"
+    );
+
+    plant(&first, &text(&["meta", "default"]));
+    fixture.collect();
+    assert_eq!(
+        fixture.bodies(),
+        sorted(vec![text(&["meta", "extra"]), text(&["meta", "default"])])
+    );
+}
+
+#[test]
+fn copies_never_seen_together_are_still_kept_apart() {
+    let fixture = Fixture::new();
+    let second = rollout(&fixture.second_home(), "sessions", STEM);
+    plant(&second, &text(&["meta", "extra"]));
+    fixture.collect();
+    fs::remove_file(&second).unwrap();
+    plant(
+        &rollout(&fixture.default_home(), "sessions", STEM),
+        &text(&["meta", "default"]),
+    );
+    fixture.collect();
+    assert_eq!(
+        fixture.bodies(),
+        sorted(vec![text(&["meta", "extra"]), text(&["meta", "default"])])
+    );
+}
+
+#[test]
+fn three_branches_keep_three_names_while_they_grow_move_and_compress() {
+    let fixture = Fixture::new();
+    let main = rollout(&fixture.default_home(), "sessions", STEM);
+    let one = rollout(&fixture.second_home(), "sessions", STEM);
+    let two = fixture
+        .second_home()
+        .join("sessions/2026/09/02")
+        .join(format!("{STEM}.jsonl"));
+    plant(&main, &text(&["meta", "main"]));
+    plant(&one, &text(&["meta", "branch", "one"]));
+    plant(&two, &text(&["meta", "branch", "two"]));
+    assert!(fixture.collect().errors.is_empty());
+    let before = fixture.sessions();
+    assert_eq!(
+        fixture.bodies(),
+        sorted(vec![
+            text(&["meta", "main"]),
+            text(&["meta", "branch", "one"]),
+            text(&["meta", "branch", "two"]),
+        ])
+    );
+
+    // One branch grows and is archived, another is compressed.
+    fs::remove_file(&one).unwrap();
+    let archived = rollout(&fixture.second_home(), "archived_sessions", STEM);
+    plant(&archived, &text(&["meta", "branch", "one", "more"]));
+    fs::remove_file(&two).unwrap();
+    let compressed = two.with_extension("jsonl.zst");
+    fs::write(
+        &compressed,
+        zstd::stream::encode_all(text(&["meta", "branch", "two"]).as_bytes(), 0).unwrap(),
+    )
+    .unwrap();
+    assert!(fixture.collect().errors.is_empty());
+
+    let after = fixture.sessions();
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+    for (id, body) in &before {
+        let expected = if *body == text(&["meta", "branch", "one"]) {
+            text(&["meta", "branch", "one", "more"])
+        } else {
+            body.clone()
+        };
+        assert_eq!(after[id], expected);
+    }
+}
+
+#[test]
+fn copies_that_diverge_after_reclaim_are_placed_by_the_retained_digests() {
+    let fixture = Fixture::new();
+    let first = rollout(&fixture.default_home(), "sessions", STEM);
+    let second = rollout(&fixture.second_home(), "sessions", STEM);
+    plant(&first, &text(&["meta"]));
+    fixture.collect();
+    fixture.reclaim();
+    plant(&first, &text(&["meta", "common"]));
+    fixture.collect();
+    // The second reclaim's summary names only the second shard.
+    fixture.reclaim();
+
+    // An identical copy adds nothing.
+    plant(&second, &text(&["meta", "common"]));
+    assert_eq!(fixture.collect().shards_written, 0);
+
+    plant(&first, &text(&["meta", "common", "default"]));
+    plant(&second, &text(&["meta", "common", "extra"]));
+    let report = fixture.collect();
+    assert!(report.errors.is_empty());
+    // The reclaimed id receives one branch's new line only; the other branch
+    // is archived whole under its own id.
+    let sessions = fixture.sessions();
+    assert_eq!(sessions[&session_id(STEM)], line("default"));
+    assert_eq!(
+        fixture.bodies(),
+        sorted(vec![line("default"), text(&["meta", "common", "extra"])])
+    );
+}
+
+#[test]
+fn moving_the_holder_mid_pass_does_not_hand_its_id_to_the_other_branch() {
+    let fixture = Fixture::new();
+    let holder = rollout(&fixture.second_home(), "sessions", STEM);
+    plant(&holder, &text(&["meta", "held"]));
+    fixture.collect();
+    let scan = scanner::scan_with_machine(&fixture.config, MACHINE).unwrap();
+    // After the scan: the holder is archived and another branch turns up
+    // where the relocation looks first.
+    let archived = rollout(&fixture.second_home(), "archived_sessions", STEM);
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::rename(&holder, &archived).unwrap();
+    plant(
+        &rollout(&fixture.default_home(), "sessions", STEM),
+        &text(&["meta", "other"]),
+    );
+
+    let relocate = |_: &str| Ok(scanner::scan_with_machine(&fixture.config, MACHINE)?);
+    let report = collect::collect_scan_report_with_relocation(
+        &scan,
+        &fixture.stage,
+        MACHINE,
+        &fixture.state,
+        20,
+        &DestinationView::unreachable("fixture-destination"),
+        Some(&relocate),
+        false,
+    )
+    .unwrap();
+    assert!(report.errors.is_empty());
+    assert_eq!(
+        fixture.staged(&session_id(STEM)),
+        text(&["meta", "held"]),
+        "the other branch must not be appended to the holder's id"
+    );
+    fixture.collect();
+    assert_eq!(
+        fixture.bodies(),
+        sorted(vec![text(&["meta", "held"]), text(&["meta", "other"])])
+    );
+}
+
+#[test]
+fn what_cannot_be_proven_is_reported_unread_and_nothing_is_appended() {
+    let fixture = Fixture::new();
+    let first = rollout(&fixture.default_home(), "sessions", STEM);
+    plant(&first, &text(&["meta", "common"]));
+    fixture.collect();
+    // The sealed bytes are gone and nothing retained their digests.
+    let dir = store::session_shard_dir(&fixture.stage, MACHINE, &session_id(STEM));
+    for (_, path) in store::sealed_shard_entries(&dir).unwrap() {
+        fs::remove_file(path).unwrap();
+    }
+    plant(&first, &text(&["meta", "common", "default"]));
+    plant(
+        &rollout(&fixture.second_home(), "sessions", STEM),
+        &text(&["meta", "common", "extra"]),
+    );
+    let report = fixture.collect();
+    assert_eq!(report.errors.len(), 2);
+    assert_eq!(report.shards_written, 0);
+    assert_eq!(fixture.staged_ids().len(), 1);
+    assert_eq!(fixture.staged(&session_id(STEM)), "");
 }
 
 #[test]
