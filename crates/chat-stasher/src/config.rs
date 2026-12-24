@@ -272,6 +272,13 @@ pub struct Config {
     /// cadence) and 10 GiB.
     pub reclaim: Option<ReclaimSectionConfig>,
 
+    /// The `[stage]` section (ADR-067 D1): the stage's one home in the config,
+    /// with the retention policy that belongs to it.
+    ///
+    /// `None` means the table is absent, which is a different fact from either
+    /// answer to `reclaim` (see [`crate::stagepolicy::effective`]).
+    pub stage: Option<StageSectionConfig>,
+
     /// The `[pull]` section: API-pull producers the scheduled pass pulls
     /// before its collect step (LETTA-P3). Absent means no producer is
     /// declared and the pass's behaviour is unchanged.
@@ -370,6 +377,76 @@ pub struct ReclaimSectionConfig {
     /// = "10GB"` is 10⁹ bytes and `stage_cap_bytes = "10GiB"` is 2³⁰, so a
     /// value meant as one thing cannot be read as the other.
     pub stage_cap_bytes: Option<crate::body_cache::CacheSize>,
+}
+
+/// The `[stage]` section (ADR-067 D1).
+///
+/// Unknown keys and unknown values make the whole file unusable, as `[sources]`
+/// does: a typo is never read as either answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StageSectionConfig {
+    /// The stage directory. A leading `~/` is expanded; the result must be
+    /// absolute, because a scheduled job's working directory is not the user's.
+    pub path: Option<String>,
+    /// The recorded retention answer. `None` is "not answered".
+    pub reclaim: Option<StageReclaimChoice>,
+    /// Days between two automatic reclaims, 1 to 90. Default
+    /// [`crate::stagepolicy::DEFAULT_RECLAIM_EVERY_DAYS`].
+    #[serde(deserialize_with = "reclaim_every_days_in_range")]
+    pub reclaim_every_days: Option<u64>,
+    /// Stage size alarm. It never stops a run and never forces a delete. Wins
+    /// over `[reclaim] stage_cap_bytes` when both are present.
+    pub warn_over: Option<crate::body_cache::CacheSize>,
+}
+
+/// The accepted band of `stage.reclaim_every_days`.
+pub const STAGE_RECLAIM_EVERY_DAYS_RANGE: std::ops::RangeInclusive<u64> = 1..=90;
+
+fn reclaim_every_days_in_range<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let days = i64::deserialize(deserializer)?;
+    u64::try_from(days)
+        .ok()
+        .filter(|days| STAGE_RECLAIM_EVERY_DAYS_RANGE.contains(days))
+        .map(Some)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "`stage.reclaim_every_days` must be from {} to {}, got {days}",
+                STAGE_RECLAIM_EVERY_DAYS_RANGE.start(),
+                STAGE_RECLAIM_EVERY_DAYS_RANGE.end()
+            ))
+        })
+}
+
+/// One recorded answer to `stage.reclaim`. There is no third value: an
+/// unanswered question is the absence of the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StageReclaimChoice {
+    Auto,
+    Off,
+}
+
+impl StageReclaimChoice {
+    /// The word as it is written in the file.
+    pub fn word(self) -> &'static str {
+        match self {
+            StageReclaimChoice::Auto => "auto",
+            StageReclaimChoice::Off => "off",
+        }
+    }
+}
+
+/// What [`Config::set_stage_policy`] did to the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagePolicyWrite {
+    /// The file was rewritten and read back.
+    Written,
+    /// Both keys already held the requested answers. Nothing was written.
+    Unchanged,
 }
 
 /// The `[pull]` section. Only the `letta` producer exists today, and the
@@ -1108,6 +1185,69 @@ impl Config {
         Ok(outcome)
     }
 
+    /// Record `[stage] path` and `[stage] reclaim` (ADR-067 D1, D6), keeping
+    /// every other byte of the file, then read the file back.
+    ///
+    /// A `path` that already names the same directory under the user's own
+    /// spelling (`~/…`) keeps that spelling. A `[stage]` written as an inline
+    /// table or with dotted keys cannot be spliced and is refused, leaving the
+    /// file untouched. An absent file starts from the documented template.
+    pub fn set_stage_policy(
+        path: &str,
+        choice: StageReclaimChoice,
+    ) -> anyhow::Result<StagePolicyWrite> {
+        let file = config_path();
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Config::init_default(DEFAULT_CONFIG_TEMPLATE)
+                    .with_context(|| format!("write default config {}", file.display()))?;
+                std::fs::read_to_string(&file)
+                    .with_context(|| format!("read {}", file.display()))?
+            }
+            Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+        };
+        let wanted = expand_and_verify(path).context("stage.path")?;
+        if !wanted.is_absolute() {
+            anyhow::bail!("stage.path: must be an absolute path (or start with `~/`)");
+        }
+        let updated = apply_stage_edits(&raw, path, choice)
+            .with_context(|| format!("update [stage] in {}", file.display()))?;
+        let Some(updated) = updated else {
+            return Ok(StagePolicyWrite::Unchanged);
+        };
+        let reads_back = |text: &str| -> anyhow::Result<bool> {
+            Ok(Config::from_text(text)?.stage.is_some_and(|stage| {
+                stage.reclaim == Some(choice)
+                    && stage.path.as_deref().map(Path::new) == Some(wanted.as_path())
+            }))
+        };
+        if !reads_back(&updated).with_context(|| {
+            format!(
+                "the updated config for {} would not load; nothing was written",
+                file.display()
+            )
+        })? {
+            anyhow::bail!(
+                "the updated config for {} would not read back `[stage]`; nothing was written",
+                file.display()
+            );
+        }
+        write_atomic(&file, updated.as_bytes())
+            .with_context(|| format!("write {}", file.display()))?;
+        // Read the file, not the string: a caller removes the old weekly job on
+        // the strength of this answer.
+        let written = std::fs::read_to_string(&file)
+            .with_context(|| format!("read back {}", file.display()))?;
+        if !reads_back(&written)? {
+            anyhow::bail!(
+                "{} did not read back `[stage]` after writing",
+                file.display()
+            );
+        }
+        Ok(StagePolicyWrite::Written)
+    }
+
     /// Expand every path-typed field in place. Fields whose `~` cannot be
     /// expanded (missing home, `~otheruser`) — or that still contain a literal
     /// `~` component after expansion — are *dropped to their default* (`None`,
@@ -1131,6 +1271,20 @@ impl Config {
 
         if let Some(native_host) = self.native_host.as_mut() {
             expand_opt_field("native_host.stage", &mut native_host.stage, problems);
+        }
+
+        if let Some(stage) = self.stage.as_mut() {
+            expand_opt_field("stage.path", &mut stage.path, problems);
+            // A relative stage would name a different directory for every
+            // working directory, and this one is deleted from.
+            if let Some(path) = stage.path.as_deref() {
+                if !Path::new(path).is_absolute() {
+                    problems.push(
+                        "stage.path: must be an absolute path (or start with `~/`)".to_string(),
+                    );
+                    stage.path = None;
+                }
+            }
         }
 
         if let Some(cache) = self.cache.as_mut() {
@@ -2192,6 +2346,29 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# chat-stasher configuration
 # the weekly clean-up run exactly as before either way. Same dual spelling as
 # the cache quota: "10GB" is 10 x 10^9, "10GiB" is 10 x 2^30. Default 10 GiB.
 # stage_cap_bytes = "10GiB"
+
+# ------------------------------------------------------------------- stage
+# The stage: the plain local copy a run collects into before it pushes, and how
+# long it is kept (ADR-067). An unknown key or value here stops every command
+# that reads this file.
+#
+# [stage]
+# Where the stage is. `--stage` on a command wins over this, and this wins over
+# `[native_host] stage`.
+# path = "~/stash/chat-stasher/stage"
+#
+# "auto": after a backup run, delete staged session bodies once every healthy
+# destination proves it holds the same bytes. "off": keep them. No line: not
+# answered; an installed weekly reclaim job for this stage keeps working, and
+# otherwise nothing is deleted.
+# reclaim = "auto"
+#
+# Days between two automatic reclaims, 1 to 90. Default 7.
+# reclaim_every_days = 7
+#
+# Stage size alarm only: never a stop and never a forced delete. Wins over
+# `[reclaim] stage_cap_bytes`. Default 10 GiB.
+# warn_over = "10GiB"
 
 # ---------------------------------------------------------------- sources
 # Which tools' sessions chat-stasher collects, keyed by registry harness id.
@@ -4064,6 +4241,100 @@ fn collect_value_string_spans(value: &toml_edit::Value, spans: &mut Vec<std::ops
     }
 }
 
+/// The comment block that heads a `[stage]` table this tool appends.
+const STAGE_SECTION_HEADER: &str = "\
+# ---------------------------------------------------------------- stage
+# The stage and its retention. reclaim = \"auto\" deletes staged copies, after a
+# backup run, once every healthy destination proves it holds the same bytes.
+# \"off\" keeps them. Change it with `chat-stasher stage reclaim auto|off`.
+";
+
+/// Set `[stage] path` and `reclaim` in config text without touching any other
+/// byte. `None` means the text already says exactly this.
+fn apply_stage_edits(
+    raw: &str,
+    path: &str,
+    choice: StageReclaimChoice,
+) -> anyhow::Result<Option<String>> {
+    // A byte-order mark shifts every span the parser reports, so it is set
+    // aside and put back.
+    let (bom, body) = match raw.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", raw),
+    };
+    let path_literal = toml_edit::Value::from(path).to_string();
+    let choice_literal = toml_edit::Value::from(choice.word()).to_string();
+    let mut text = body.to_string();
+
+    let doc = toml_edit::ImDocument::parse(&text).context("parse the config as TOML")?;
+    if doc.get("stage").is_none() {
+        let ending = dominant_line_ending(&text, text.len());
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push_str(ending);
+        }
+        let mut section = String::from(if text.is_empty() { "" } else { "\n" });
+        section.push_str(STAGE_SECTION_HEADER);
+        section.push_str(&format!(
+            "[stage]\npath = {path_literal}\nreclaim = {choice_literal}\n"
+        ));
+        if ending == "\r\n" {
+            section = section.replace('\n', "\r\n");
+        }
+        text.push_str(&section);
+        return Ok(Some(format!("{bom}{text}")));
+    }
+
+    let mut changed = false;
+    for (key, value, literal) in [
+        ("path", path, &path_literal),
+        ("reclaim", choice.word(), &choice_literal),
+    ] {
+        let next = {
+            let doc = toml_edit::ImDocument::parse(&text).context("parse the config as TOML")?;
+            let table = doc
+                .get("stage")
+                .and_then(|item| item.as_table())
+                .filter(|table| !table.is_dotted())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`stage` is written as an inline table or with dotted keys, so it cannot \
+                         be edited in place; rewrite it as a [stage] table"
+                    )
+                })?;
+            match table.get(key) {
+                Some(existing) => {
+                    let same = existing.as_str().is_some_and(|old| {
+                        old == value
+                            || (key == "path"
+                                && matches!(
+                                    (expand_tilde(old), expand_tilde(value)),
+                                    (Ok(a), Ok(b)) if a == b
+                                ))
+                    });
+                    if same {
+                        None
+                    } else {
+                        let span = existing.span().ok_or_else(|| {
+                            anyhow::anyhow!("`stage.{key}` has no byte span to replace")
+                        })?;
+                        Some(format!(
+                            "{}{literal}{}",
+                            &text[..span.start],
+                            &text[span.end..]
+                        ))
+                    }
+                }
+                None => Some(insert_source_line(&text, table, key, literal)?),
+            }
+        };
+        if let Some(next) = next {
+            text = next;
+            changed = true;
+        }
+    }
+    Ok(changed.then(|| format!("{bom}{text}")))
+}
+
 /// The comment block that heads a `[sources]` table this tool appends.
 const SOURCES_SECTION_HEADER: &str = "\
 # ---------------------------------------------------------------- sources
@@ -4202,7 +4473,8 @@ fn apply_source_edits(
     ))
 }
 
-/// Add `<key> = <literal>` as a new line inside an existing `[sources]` table:
+/// Add `<key> = <literal>` as a new line inside an existing `[sources]` or
+/// `[stage]` table:
 /// after its last key, or straight under the header when it has none. Same
 /// line-ending rules as [`insert_missing_stage_line`], which this mirrors for a
 /// different table and key.
@@ -4222,7 +4494,7 @@ fn insert_source_line(
         None => {
             table
                 .span()
-                .ok_or_else(|| anyhow::anyhow!("`sources` has no byte span; cannot insert"))?
+                .ok_or_else(|| anyhow::anyhow!("the table has no byte span; cannot insert"))?
                 .end
         }
     };
@@ -4525,5 +4797,133 @@ mod sources_edit_tests {
         assert!(out.starts_with(DEFAULT_CONFIG_TEMPLATE));
         let cfg: Config = toml::from_str(&out).unwrap();
         assert_eq!(cfg.sources.unwrap()["codex"], SourceChoice::On);
+    }
+}
+
+#[cfg(test)]
+mod stage_section_tests {
+    use super::*;
+
+    fn parse_err(raw: &str) -> String {
+        Config::from_text(raw)
+            .expect_err("the file must be unusable")
+            .to_string()
+    }
+
+    fn splice(raw: &str, path: &str, choice: StageReclaimChoice) -> String {
+        apply_stage_edits(raw, path, choice)
+            .unwrap()
+            .expect("an edit was expected")
+    }
+
+    fn reads(text: &str) -> StageSectionConfig {
+        toml::from_str::<Config>(text.trim_start_matches('\u{feff}'))
+            .unwrap()
+            .stage
+            .unwrap()
+    }
+
+    #[test]
+    fn a_stage_table_parses_with_every_key() {
+        let cfg = Config::from_text(
+            "[stage]\npath = \"/tmp/s\"\nreclaim = \"auto\"\nreclaim_every_days = 90\nwarn_over = \"1GiB\"\n",
+        )
+        .unwrap();
+        let stage = cfg.stage.unwrap();
+        assert_eq!(stage.path.as_deref(), Some("/tmp/s"));
+        assert_eq!(stage.reclaim, Some(StageReclaimChoice::Auto));
+        assert_eq!(stage.reclaim_every_days, Some(90));
+        assert_eq!(stage.warn_over.map(|v| v.bytes()), Some(1 << 30));
+        assert!(Config::from_text("").unwrap().stage.is_none());
+    }
+
+    #[test]
+    fn a_typo_or_unknown_value_makes_the_file_unusable() {
+        assert!(parse_err("[stage]\nreclam = \"off\"\n").contains("reclam"));
+        assert!(parse_err("[stage]\nreclaim = \"Auto\"\n").contains("Auto"));
+        assert!(parse_err("[stage]\nreclaim = true\n").contains("reclaim"));
+        assert!(parse_err("[stage]\npath = \"relative/stage\"\n").contains("stage.path"));
+    }
+
+    #[test]
+    fn reclaim_every_days_outside_the_band_names_the_key() {
+        for bad in ["0", "91", "-1"] {
+            let why = parse_err(&format!("[stage]\nreclaim_every_days = {bad}\n"));
+            assert!(why.contains("stage.reclaim_every_days"), "{why}");
+        }
+        for good in ["1", "90"] {
+            Config::from_text(&format!("[stage]\nreclaim_every_days = {good}\n")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tilde_path_is_expanded_on_load() {
+        let cfg = Config::from_text("[stage]\npath = \"~/x/stage\"\n").unwrap();
+        let path = cfg.stage.unwrap().path.unwrap();
+        assert_eq!(Path::new(&path), home_dir().join("x/stage"));
+    }
+
+    #[test]
+    fn appending_a_table_keeps_every_byte() {
+        for raw in [
+            "# mine\n[reclaim]\ndegrade_after_days = 3\n",
+            "# mine\r\n[reclaim]\r\ndegrade_after_days = 3",
+            "\u{feff}machine = \"m\"\n",
+            DEFAULT_CONFIG_TEMPLATE,
+        ] {
+            let out = splice(raw, "/tmp/s", StageReclaimChoice::Off);
+            assert!(out.starts_with(raw), "{raw:?}");
+            assert_eq!(reads(&out).reclaim, Some(StageReclaimChoice::Off));
+            if raw.contains("\r\n") {
+                assert_eq!(out.matches('\n').count(), out.matches("\r\n").count());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_two_values_change_inside_an_existing_table() {
+        let raw = "\u{feff}# top\r\n[stage] # here\r\npath = \"/old\"   # p\r\nreclaim = 'off' # why\r\nreclaim_every_days = 3\r\n\r\n[cache]\r\n";
+        let out = splice(raw, "/new", StageReclaimChoice::Auto);
+        assert_eq!(
+            out,
+            raw.replace("\"/old\"", "\"/new\"")
+                .replace("'off'", "\"auto\"")
+        );
+        assert!(apply_stage_edits(&out, "/new", StageReclaimChoice::Auto)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_missing_key_is_inserted_in_a_table_at_eof_without_newline() {
+        let raw = "[stage]\r\npath = \"/s\"";
+        let out = splice(raw, "/s", StageReclaimChoice::Auto);
+        assert_eq!(out, "[stage]\r\npath = \"/s\"\r\nreclaim = \"auto\"");
+        let out = splice("[stage]", "/s", StageReclaimChoice::Auto);
+        let stage = reads(&out);
+        assert_eq!(stage.path.as_deref(), Some("/s"));
+        assert_eq!(stage.reclaim, Some(StageReclaimChoice::Auto));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tilde_spelling_of_the_same_path_is_kept() {
+        let full = home_dir().join("st").to_string_lossy().into_owned();
+        let out = splice("[stage]\npath = \"~/st\"\n", &full, StageReclaimChoice::Off);
+        assert_eq!(out, "[stage]\npath = \"~/st\"\nreclaim = \"off\"\n");
+    }
+
+    #[test]
+    fn dotted_and_inline_stage_are_refused() {
+        for raw in [
+            "stage.reclaim = \"off\"\n",
+            "stage = { reclaim = \"off\" }\n",
+        ] {
+            let why = apply_stage_edits(raw, "/s", StageReclaimChoice::Auto)
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains("[stage] table"), "{why}");
+        }
     }
 }
