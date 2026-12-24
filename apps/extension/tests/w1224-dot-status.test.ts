@@ -21,10 +21,8 @@ const model = (over: Partial<PopupModel> = {}): PopupModel => ({
 describe('the status row', () => {
   it.each(['HTTP 403', 'the message page has an unknown shape or did not advance'])(
     'a Dot stopped by %s is reported with its reason', async (why) => {
-      const rows = await dotStatusRows(
-        [{ platform: 'chatgpt', scope: 's', fingerprint: 'f'.repeat(64) }, { platform: 'grok', scope: 'g' }],
-        async (key) => (key === `${DOT_STATE_PREFIX}s` ? stopped(why) : undefined),
-      );
+      const key = `${DOT_STATE_PREFIX}chatgpt:fp1:${'f'.repeat(64)}`;
+      const rows = await dotStatusRows([key, 'cs_backfill_v2:grok:g'], async (k) => (k === key ? stopped(why) : undefined));
       expect(rows).toEqual([{
         platform: 'chatgpt-dot', captured_by_this_browser: 1, pending: 1, paused_reason: why,
         account_fingerprint: 'f'.repeat(64),
@@ -36,13 +34,18 @@ describe('the status row', () => {
     expect(summary).toEqual({ captured: 0, pending: 0, paused: 'HTTP 403' });
   });
 
+  it('waiting for the account is reported', async () => {
+    const rows = await dotStatusRows(['cs_dot_waiting_v1'], async () => ({ at: 1 }));
+    expect(rows[0]?.paused_reason).toContain('waiting');
+  });
+
   it('unreadable stored positions are reported', () => {
     expect(dotSummary({ v: 9 })?.paused).toContain('unreadable');
   });
 
   it.each([undefined, null, { v: 1, rooms: {}, listedAt: 1 }])('no Dot (%o) is nothing at all', async (raw) => {
     expect(dotSummary(raw)).toBeNull();
-    expect(await dotStatusRows([{ platform: 'chatgpt', scope: 's' }], async () => raw)).toEqual([]);
+    expect(await dotStatusRows([`${DOT_STATE_PREFIX}s`], async () => raw)).toEqual([]);
   });
 });
 

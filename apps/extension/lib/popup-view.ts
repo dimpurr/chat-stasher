@@ -30,7 +30,7 @@ import {
   type UndeliveredReason,
 } from './native-host';
 import { formatProgress, progressOfHeader } from './backfill/progress';
-import { DOT_STATE_PREFIX, dotSummary, mergeDotSummaries, type DotSummary } from './backfill/dot';
+import { dotSummaries, type DotSummary } from './backfill/dot';
 import { haltNote } from './halt-note';
 import {
   describeFailureReason,
@@ -2097,9 +2097,7 @@ export function backfillStateEntries(
 
 /** Every account's Dots in the snapshot, summed. */
 export function collectDots(snapshot: Record<string, unknown> | null): DotSummary | null {
-  return mergeDotSummaries(Object.entries(snapshot ?? {})
-    .filter(([key]) => key.startsWith(DOT_STATE_PREFIX))
-    .map(([, value]) => dotSummary(value)));
+  return dotSummaries(Object.entries(snapshot ?? {}));
 }
 
 /**

@@ -1692,6 +1692,27 @@ export async function pickLiveTab(
  * to read — a caller that started matching on `url` would be the wrong fix
  * (that is the permission this product does not add).
  */
+/**
+ * A live tab of `origin`, found without touching the registry: no strike and no
+ * forget. For a second reader in the same wake, so one silent tab is not struck
+ * twice by one alarm.
+ */
+export async function peekLiveTab(
+  store: BackfillStore | null,
+  origin: string,
+  ping: (tabId: number) => Promise<unknown>,
+  channel: ReleaseChannel = currentReleaseChannel(),
+): Promise<TabEntry | null> {
+  for (const entry of await loadTabs(store, channel)) {
+    if (entry.origin !== origin) continue;
+    try {
+      const reply = await withReplyTimeout(ping(entry.tabId), entry.tabId, BACKFILL_PING_TIMEOUT_MS, 'the backfill ping');
+      if (isRecord(reply) && reply.ok === true) return entry;
+    } catch { /* not this one */ }
+  }
+  return null;
+}
+
 export interface TabQueryRow {
   id?: number;
   discarded?: boolean;

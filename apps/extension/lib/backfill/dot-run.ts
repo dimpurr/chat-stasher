@@ -1,0 +1,125 @@
+/**
+ * One wake's worth of Dot archiving (lib/backfill/dot.ts holds what is read and
+ * stored). It needs the login, the account identity and pacing, and nothing from
+ * the history ledger, so a halted or unfinished history leg does not stop it.
+ */
+import type { CapturedFetch } from '../contract';
+import { fingerprintedChatGptScope, fingerprintedChatGptWorkspace, chatGptWorkspaceScope } from './chatgpt-workspace';
+import {
+  DOT_STATE_PREFIX,
+  DOT_WAITING_KEY,
+  loadDotState,
+  runDotSync,
+  type Delivery,
+  type DotReply,
+} from './dot';
+import type { HttpPort, HttpResponse, SinkOutcome } from './engine';
+import { drawDailyCap, Pacer, type Clock, type PacePlan } from './pace';
+import { systemRandom, type RandomFn } from './random';
+import type { BackfillStore } from './store';
+import { dayKeyOf, parseRetryAfterMs, type AccountIdentity } from './types';
+
+/** How long a refused login or an unproven account pauses Dot requests. */
+export const DOT_LOGIN_PAUSE_MS = 30 * 60_000;
+export const DOT_RATE_PAUSE_MS = 15 * 60_000;
+
+export interface DotJob {
+  origin: string;
+  store: BackfillStore;
+  /** null = the account is not known: nothing is requested. */
+  identity: AccountIdentity | null;
+  http: HttpPort;
+  clock: Clock;
+  pace: PacePlan;
+  random?: RandomFn;
+  sink(captured: CapturedFetch): Promise<SinkOutcome | void>;
+}
+
+export type DotJobResult = 'ran' | 'waiting-identity' | 'paused' | 'unreachable';
+
+/** Errors the page side throws before a request leaves, when it cannot say whose it is. */
+const IDENTITY_MISS = new Set(['chatgpt-account-header-unavailable', 'org-unresolved', 'org-ambiguous', 'scope-mismatch']);
+
+export async function runDotJob(job: DotJob): Promise<DotJobResult> {
+  const { store, identity, clock } = job;
+  const wait = async (): Promise<DotJobResult> => {
+    await store.save(DOT_WAITING_KEY, { at: clock.now() });
+    return 'waiting-identity';
+  };
+  if (identity === null) return wait();
+  if (await store.load(DOT_WAITING_KEY)) await store.remove(DOT_WAITING_KEY);
+
+  const scope = fingerprintedChatGptScope(identity.value);
+  const key = `${DOT_STATE_PREFIX}${scope}`;
+  const state = await loadDotState(store, key);
+  if (state === null) return 'paused';
+  if (state.blocked && clock.now() < state.blocked.retryAt) return 'paused';
+
+  const pacer = new Pacer(job.pace, clock, 'detail', state.lastAt ?? null, job.random ?? systemRandom);
+  let result: DotJobResult = 'ran';
+  const block = async (why: string, pauseMs: number): Promise<DotReply> => {
+    state.blocked = { at: clock.now(), count: (state.blocked?.count ?? 0) + 1, why, retryAt: clock.now() + pauseMs };
+    await store.save(key, state);
+    console.warn(`[chat-stasher] Dot requests paused: ${why}`);
+    result = 'paused';
+    return { kind: 'end' };
+  };
+
+  const get = async (url: string): Promise<DotReply> => {
+    const day = dayKeyOf(clock.now());
+    if (state.today?.day !== day) {
+      const cap = drawDailyCap(job.pace.maxPerDay, job.random ?? systemRandom, job.pace.dailyCapBand) ?? undefined;
+      state.today = { day, count: 0, ...(cap === undefined ? {} : { cap }) };
+    }
+    if (job.pace.maxPerDay !== null && state.today.count >= Math.min(state.today.cap ?? job.pace.maxPerDay, job.pace.maxPerDay)) {
+      return { kind: 'end' };
+    }
+    await pacer.gate();
+    state.lastAt = pacer.lastAt ?? undefined;
+    state.today.count += 1;
+    await store.save(key, state);
+    let res: HttpResponse;
+    try {
+      res = await job.http(url, { method: 'GET' });
+    } catch (error) {
+      if (IDENTITY_MISS.has((error as Error).message)) {
+        result = await wait();
+        return { kind: 'end' };
+      }
+      return { kind: 'failed', why: 'transport-error' };
+    }
+    // A 403 here may only mean that this account has no access to Dots.
+    if (res.status === 403) return { kind: 'failed', why: 'HTTP 403' };
+    if (res.status === 401) return block('HTTP 401: the login was refused', DOT_LOGIN_PAUSE_MS);
+    // Nothing is stored unless the request is proven to have gone out as this account.
+    const sent = res.chatgptAccountIdentity;
+    if (!sent || sent.value !== identity.value || sent.saltId !== identity.saltId) {
+      return block('the response was not proven to be for this account', DOT_LOGIN_PAUSE_MS);
+    }
+    if (res.status === 429) {
+      return block('HTTP 429', parseRetryAfterMs(res.retryAfter, clock.now()) ?? DOT_RATE_PAUSE_MS);
+    }
+    if (res.status < 200 || res.status > 299) return { kind: 'failed', why: `HTTP ${res.status}` };
+    delete state.blocked;
+    return { kind: 'ok', text: res.text };
+  };
+
+  await runDotSync({
+    origin: job.origin,
+    scope,
+    workspace: chatGptWorkspaceScope(fingerprintedChatGptWorkspace(identity.value))!,
+    store,
+    now: () => clock.now(),
+    get,
+    deliver: async (captured): Promise<Delivery> => {
+      const outcome = await job.sink(captured);
+      if (!outcome || (outcome.retryLater !== true && outcome.saved === true
+        && (outcome.sessionId === undefined || outcome.sessionId === captured.sessionId))) return 'stored';
+      console.warn(`[chat-stasher] a Dot page was not stored: ${outcome.reason ?? 'not saved'}`);
+      if (outcome.retryLater !== true) return 'refused';
+      result = 'unreachable';
+      return 'unreachable';
+    },
+  }, state);
+  return result;
+}

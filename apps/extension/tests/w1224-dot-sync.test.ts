@@ -3,7 +3,9 @@
  * and the request allowlist. Every id and body is synthetic, in the measured shapes.
  */
 import { describe, expect, it } from 'vitest';
-import { runBackfill, type HttpResponse } from '../lib/backfill/engine';
+import type { HttpResponse } from '../lib/backfill/engine';
+import { runDotJob } from '../lib/backfill/dot-run';
+import type { DotState } from '../lib/backfill/dot';
 import { memoryStore } from '../lib/backfill/store';
 import { checkBackfillRequest } from '../lib/backfill/tab-port';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
@@ -12,7 +14,7 @@ import { CHATGPT_LIST_PATH } from '../lib/backfill/enumerate';
 import { fingerprintedChatGptScope } from '../lib/backfill/chatgpt-workspace';
 import type { AccountIdentity } from '../lib/backfill/types';
 import type { CapturedFetch } from '../lib/contract';
-import type { Clock } from '../lib/backfill/pace';
+import { DEFAULT_PACE, type Clock } from '../lib/backfill/pace';
 
 const ORIGIN = 'https://chatgpt.com';
 const HOUR = 60 * 60_000;
@@ -119,11 +121,11 @@ function world(rooms: Room[]) {
   }, {
     chatgptAccountIdentity: async () => IDENTITY,
   });
-  let store = memoryStore();
+  const store = memoryStore();
   const tick = async (after = 5 * 60_000) => {
     t += after;
-    return runBackfill({
-      platform: 'chatgpt', origin: ORIGIN, scope: SCOPE, store, http, clock, dot: true,
+    return runDotJob({
+      origin: ORIGIN, store, identity: IDENTITY, http, clock, pace: DEFAULT_PACE.detail,
       sink: async (captured) => {
         if (control.refuseDelivery) return { saved: false, reason: 'host-unavailable', retryLater: true };
         delivered.push(captured);
@@ -141,7 +143,8 @@ function world(rooms: Room[]) {
     .filter((c) => session === undefined || c.sessionId === session)
     .flatMap((c) => (JSON.parse(c.text) as { messages: Array<Record<string, any>> }).messages);
   const latest = (session?: string) => new Map(versions(session).map((m) => [m.id as string, m]));
-  return { tick, run, asked, delivered, control, versions, latest };
+  const state = async () => (await store.load(`cs_dot_v1:${SCOPE}`)) as DotState;
+  return { tick, run, state, asked, delivered, control, versions, latest };
 }
 
 const pages = (asked: string[]) => asked.filter((url) => url.includes('/messages?'));
@@ -184,8 +187,7 @@ describe('the backward walk', () => {
   it('a position does not move when the page could not be committed', async () => {
     const w = world([room('a', 40)]);
     w.control.refuseDelivery = true;
-    const report = await w.run(2);
-    expect(report.stopped).toBe('host-unavailable');
+    expect(await w.run(2)).toBe('unreachable');
     w.control.refuseDelivery = false;
     await w.run(4);
     expect(w.latest().size).toBe(40);
@@ -349,28 +351,39 @@ describe('refusals', () => {
   const failMessages = (status: number) => (u: URL): HttpResponse | null =>
     (u.pathname.endsWith('/messages') ? { status, text: '{}', chatgptAccountIdentity: IDENTITY } : null);
 
-  it('a 429 pauses the platform like any other request and keeps the position', async () => {
+  it('a 429 pauses Dot requests for as long as asked and keeps the position', async () => {
     const w = world([room('a', 40)]);
     w.control.respond = failMessages(429);
-    const report = await w.run(1);
-    expect(report.halted?.reason).toBe('rate-limited');
+    expect(await w.run(1)).toBe('paused');
+    expect((await w.state()).blocked?.why).toBe('HTTP 429');
+    const asked = w.asked.length;
+    await w.run(1, 60_000);
+    expect(w.asked).toHaveLength(asked);
     w.control.respond = null;
     await w.run(3, DAY);
     expect(w.latest().size).toBe(40);
   });
 
-  it('a 401 suspends the scope', async () => {
+  it('a 401 pauses Dot requests and stores nothing', async () => {
     const w = world([room('a', 4)]);
     w.control.respond = failMessages(401);
-    const report = await w.run(1);
-    expect(report.state.suspended?.reason).toBe('request-refused');
+    expect(await w.run(1)).toBe('paused');
+    expect(w.delivered).toHaveLength(0);
+  });
+
+  it('a response for another account stores nothing', async () => {
+    const w = world([room('a', 4)]);
+    w.control.respond = (u) => (u.pathname.endsWith('/messages')
+      ? { status: 200, text: JSON.stringify({ items: [] }), chatgptAccountIdentity: { ...IDENTITY, value: 'b'.repeat(64) } }
+      : null);
+    expect(await w.run(1)).toBe('paused');
+    expect(w.delivered).toHaveLength(0);
   });
 
   it('a 422 on the page size stops that Dot for a while, not the platform', async () => {
     const w = world([room('a', 4)]);
     w.control.respond = failMessages(422);
-    const report = await w.run(1);
-    expect(report.halted).toBeNull();
+    expect(await w.run(1)).toBe('ran');
     const asked = pages(w.asked).length;
     await w.run(3);
     expect(pages(w.asked)).toHaveLength(asked);

@@ -113,6 +113,8 @@ import { bakedBuildStamp, runningBuildId } from '../lib/extension-build';
 import { isClaudeOrgId, orgFromRequestUrl, type OrgResolution } from '../lib/backfill/claude-org';
 import { chatGptUnresolvedScope, chatGptWorkspaceScope, fingerprintedChatGptScope, isChatGptFingerprint, isChatGptScope, isDefaultChatGptScope, isUnresolvedChatGptScope } from '../lib/backfill/chatgpt-workspace';
 import { dotStatusRows } from '../lib/backfill/dot';
+import { systemClock } from '../lib/backfill/pace';
+import { runDotJob } from '../lib/backfill/dot-run';
 import { migrateChatGptWorkspaceScopes } from '../lib/backfill/chatgpt-scope-migration';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
 import { accountSuspensionHolds, dayKeyOf, haltClassOf, haltStillApplies, isHaltRetry, isHeader, parseRetryAfterMs, readAccountLease, readAccountSuspension, stateKey, type AccountIdentity, type AccountSuspension, type HaltReason } from '../lib/backfill/types';
@@ -120,6 +122,7 @@ import {
   BACKFILL_PING_MESSAGE,
   askTabForClaudeOrg,
   isTabHello,
+  peekLiveTab,
   pickLiveTab,
   rememberTab,
   sweepUnregisteredTabs,
@@ -1110,7 +1113,7 @@ async function presetTickOptions(
   store: ReturnType<typeof browserLocalStore>,
   platform: string,
   gentle = false,
-): Promise<{ pace: BackfillOptions['pace']; maxDetails: number; dot: boolean }> {
+): Promise<{ pace: BackfillOptions['pace']; maxDetails: number }> {
   // The seam's preset, when a test named one, is read here rather than at the spread below because the
   // plan has to be resolved to get `maxDetails` out of it — the seam itself carries no `maxDetails`.
   const plan = backfillPaceOverride?.preset
@@ -1120,7 +1123,7 @@ async function presetTickOptions(
   // `gentle && !backfillPaceOverride` spread it replaces did.
   const chosen = gentle && !backfillPaceOverride ? SPEED_PLANS.gentle : plan;
   const slowed = (await isPlatformDaySlowed(store, platform, tickNow())) ? daySlowPlan(chosen) : chosen;
-  return { pace: slowed.pace, maxDetails: slowed.tickDetails, dot: platform === 'chatgpt' };
+  return { pace: slowed.pace, maxDetails: slowed.tickDetails };
 }
 
 /** Run only while the gateway holds this install's machine-wide platform lease. */
@@ -2520,6 +2523,76 @@ async function resolveScopeForTick(
   return { scope: resolved.org, request: scopeRequestSpend(answer), source };
 }
 
+/**
+ * Dots use ChatGPT's own wakes (and wakes that asked no site), so one wake still
+ * asks only one site. Only when history has nothing to run for ChatGPT (no
+ * target, or every ledger held) and other sites keep the wakes busy do Dots take
+ * one, this often.
+ */
+const DOT_TURN_MS = 10 * 60_000;
+const DOT_TURN_KEY = 'cs_dot_turn_v1';
+
+/** Whether this wake is the Dots' own, and they used it. */
+async function takeDotTurn(
+  store: ReturnType<typeof browserLocalStore>,
+  targets: readonly { platform: string; scope: string }[],
+): Promise<boolean> {
+  if (!store) return false;
+  for (const { platform, scope } of targets) {
+    if (platform === 'chatgpt' && await tickHoldReason(store, platform, scope, tickNow()) === null
+      && await tickIdleReason(store, platform, scope, tickNow()) === null) return false;
+  }
+  const last = (await store.load(DOT_TURN_KEY) as { at?: unknown } | null | undefined)?.at;
+  if (typeof last !== 'number') {
+    await store.save(DOT_TURN_KEY, { at: tickNow() });
+    return false;
+  }
+  return tickNow() - last >= DOT_TURN_MS && await runDotTick(store);
+}
+
+/**
+ * The Dot job for one alarm wake. It runs when history backfill is switched on,
+ * the archive is reachable and a ChatGPT tab is open, whatever state the history
+ * ledgers are in. Answers whether it sent a request.
+ */
+async function runDotTick(store: ReturnType<typeof browserLocalStore>): Promise<boolean> {
+  let requested = false;
+  try {
+    if (!store || !(await isBackfillEnabled(store)) || await isBackfillHostPaused(store)
+      || await productionOutboxNearFull()) return false;
+    for (const origin of PLATFORMS.find((row) => row.id === 'chatgpt')?.origins ?? []) {
+      const tabs = tabsApi();
+      const live = backfillTransport || !tabs ? null : await peekLiveTab(store, origin, (id) =>
+        tabs.sendMessage(id, { type: BACKFILL_PING_MESSAGE }));
+      const http = backfillTransport ?? (live && tabs ? tabHttpPort(live.tabId, tabs.sendMessage, undefined, store) : undefined);
+      if (!http?.chatgptAccountIdentity) continue;
+      const identity = await http.chatgptAccountIdentity().catch(() => null);
+      const run = async (port: HttpPort | undefined, gentle: boolean): Promise<TickResult> => {
+        if (!port) return { ran: false, reason: 'no-http-port', report: null };
+        const counted: HttpPort = (url, init) => {
+          requested = true;
+          return port(url, init);
+        };
+        await runDotJob({
+          origin, store, identity, http: counted,
+          clock: backfillPaceOverride?.clock ?? systemClock,
+          pace: (backfillPaceOverride?.pace ?? (await presetTickOptions(store, 'chatgpt', gentle)).pace ?? DEFAULT_PACE).detail,
+          sink: (captured) => deliverBackfillItem(captured),
+        });
+        return { ran: true, reason: 'ran', report: null };
+      };
+      // Without an identity nothing is requested, so no lease is taken.
+      if (identity === null) await run(http, false);
+      else await coordinatedTick('chatgpt', fingerprintedChatGptScope(identity.value), http, run);
+      break;
+    }
+    if (requested) await store.save(DOT_TURN_KEY, { at: tickNow() });
+  } catch (err) {
+    console.warn('[chat-stasher] the Dot job did not complete', (err as Error).message);
+  }
+  return requested;
+}
+
 async function runAlarmTickBody(): Promise<TickResult> {
   const store = browserLocalStore();
   try {
@@ -2582,6 +2655,7 @@ async function runAlarmTickBody(): Promise<TickResult> {
     migration.refusal ?? await findUnreadableState(store);
 
   if (targets.length === 0) {
+    await runDotTick(store);
     // No targets at all ⇒ the user has never been captured on a supported
     // platform. The gates are still run once, so that the popup's lastTickReason
     // can tell the truth.
@@ -2685,6 +2759,11 @@ async function runAlarmTickBody(): Promise<TickResult> {
 
   if (gateProbe.reason !== 'no-http-port') {
     last = gateProbe;
+    return await conclude();
+  }
+
+  if (await takeDotTurn(store, targets)) {
+    last = { ran: true, reason: 'ran', report: null };
     return await conclude();
   }
 
@@ -2950,6 +3029,8 @@ async function runAlarmTickBody(): Promise<TickResult> {
   ) {
     last = { ran: false, reason: 'no-runnable-target', report: null };
   }
+  // This wake asked ChatGPT or no site at all, so Dots may use it too.
+  if (schedule.served === null || schedule.served === 'chatgpt') await runDotTick(store);
   return await conclude();
 }
 
@@ -3133,10 +3214,7 @@ async function recordAlarmTick(
       grouped.set(key, existing);
     }
     // Dots are rows of their own, so a stopped Dot is visible beside a healthy ChatGPT.
-    const dots = store ? await dotStatusRows(
-      report.rows.map((row) => ({ platform: row.platform, scope: row.scope, fingerprint: row.accountLease?.value })),
-      (key) => store.load(key),
-    ) : [];
+    const dots = store ? await dotStatusRows(await store.keys(), (key) => store.load(key)) : [];
     const version = (globalThis as { chrome?: { runtime?: { getManifest?: () => { version?: string } } } }).chrome?.runtime?.getManifest?.().version ?? runningBuildId();
     if (typeof version !== 'string' || version.length === 0) throw new Error('extension version unavailable');
     await reportInstallStatus({

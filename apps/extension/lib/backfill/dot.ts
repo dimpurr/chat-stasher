@@ -27,6 +27,8 @@ export const DOT_ROOMS_PATH = '/backend-api/messaging/rooms/';
 export const DOT_PAGE_SIZE = 32;
 export const DOT_LIST_LIMIT = 10;
 export const DOT_STATE_PREFIX = 'cs_dot_v1:';
+/** Set while the account identity is not known, so that nothing is asked and it shows. */
+export const DOT_WAITING_KEY = 'cs_dot_waiting_v1';
 /** How often the Dot list is read and each room is checked for new messages. */
 export const DOT_CHECK_INTERVAL_MS = 60 * 60_000;
 /** How often a room is walked again in full, to see old edits. */
@@ -150,6 +152,10 @@ export interface DotState {
   v: 1;
   listedAt?: number;
   listFailed?: DotFailure;
+  /** Dot requests keep their own pace anchor, daily count and pause (lib/backfill/dot-run.ts). */
+  lastAt?: number;
+  today?: { day: string; count: number; cap?: number };
+  blocked?: DotFailure & { retryAt: number };
   rooms: Record<string, DotRoomState>;
 }
 
@@ -170,10 +176,19 @@ export function dotSummary(raw: unknown): DotSummary | null {
   if (raw === undefined || raw === null) return null;
   if (!isState(raw)) return { captured: 0, pending: 0, paused: 'the stored Dot positions are unreadable' };
   const rooms = Object.values(raw.rooms);
-  const paused = raw.listFailed?.why ?? rooms.find((room) => room.failed)?.failed?.why ?? null;
+  const paused = raw.blocked?.why ?? raw.listFailed?.why ?? rooms.find((room) => room.failed)?.failed?.why ?? null;
   if (rooms.length === 0 && paused === null) return null;
   const captured = rooms.filter((room) => room.walkedAt !== undefined).length;
   return { captured, pending: rooms.length - captured, paused: paused?.slice(0, 120) ?? null };
+}
+
+const waiting = (raw: unknown): DotSummary | null => (raw === undefined || raw === null ? null
+  : { captured: 0, pending: 0, paused: 'waiting: the ChatGPT account is not known yet' });
+
+/** Every account's Dot summary among these storage entries, plus the wait for an identity. */
+export function dotSummaries(entries: ReadonlyArray<readonly [string, unknown]>): DotSummary | null {
+  return mergeDotSummaries(entries.map(([key, value]) => (key.startsWith(DOT_STATE_PREFIX) ? dotSummary(value)
+    : key === DOT_WAITING_KEY ? waiting(value) : null)));
 }
 
 export function mergeDotSummaries(all: ReadonlyArray<DotSummary | null>): DotSummary | null {
@@ -194,28 +209,27 @@ export interface DotStatusRow {
 
 /**
  * The `chatgpt-dot` rows of `chat-stasher/ext-status@1`: a platform row of their
- * own, with only the keys every host already accepts.
+ * own, with only the keys every host already accepts. One per account.
  */
 export async function dotStatusRows(
-  scopes: ReadonlyArray<{ platform: string; scope: string; fingerprint?: string }>,
+  keys: readonly string[],
   load: (key: string) => Promise<unknown>,
 ): Promise<DotStatusRow[]> {
-  const grouped = new Map<string, Array<DotSummary | null>>();
-  for (const { platform, scope, fingerprint } of scopes) {
-    if (platform !== 'chatgpt') continue;
-    const summary = dotSummary(await load(`${DOT_STATE_PREFIX}${scope}`));
-    if (summary) grouped.set(fingerprint ?? '', [...grouped.get(fingerprint ?? '') ?? [], summary]);
-  }
-  return [...grouped].map(([fingerprint, all]) => {
-    const sum = mergeDotSummaries(all)!;
-    return {
+  const rows: DotStatusRow[] = [];
+  for (const key of keys) {
+    if (!key.startsWith(DOT_STATE_PREFIX) && key !== DOT_WAITING_KEY) continue;
+    const summary = dotSummaries([[key, await load(key)]]);
+    if (!summary) continue;
+    const fingerprint = /([0-9a-f]{64})$/.exec(key)?.[1];
+    rows.push({
       platform: 'chatgpt-dot',
-      captured_by_this_browser: sum.captured,
-      pending: sum.pending,
-      paused_reason: sum.paused,
+      captured_by_this_browser: summary.captured,
+      pending: summary.pending,
+      paused_reason: summary.paused,
       ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
-    };
-  });
+    });
+  }
+  return rows;
 }
 
 export type DotReply =
@@ -322,14 +336,18 @@ function normalize(message: Json, senderRef: string): Json {
   };
 }
 
-export async function runDotSync(env: DotSyncEnv): Promise<void> {
-  const key = `${DOT_STATE_PREFIX}${env.scope}`;
-  const raw = await env.store.load(key);
+/** `null` = something is stored there that this build cannot read: it is left alone. */
+export async function loadDotState(store: BackfillStore, key: string): Promise<DotState | null> {
+  const raw = await store.load(key);
   if (raw !== undefined && raw !== null && !isState(raw)) {
     console.warn('[chat-stasher] the stored Dot positions are unreadable; Dots are left alone and nothing is overwritten');
-    return;
+    return null;
   }
-  const state: DotState = (raw as DotState | null | undefined) ?? { v: 1, rooms: {} };
+  return (raw as DotState | null | undefined) ?? { v: 1, rooms: {} };
+}
+
+export async function runDotSync(env: DotSyncEnv, state: DotState): Promise<void> {
+  const key = `${DOT_STATE_PREFIX}${env.scope}`;
   const save = (): Promise<void> => env.store.save(key, state);
 
   if (state.listedAt === undefined || env.now() - state.listedAt >= DOT_CHECK_INTERVAL_MS) {
