@@ -1529,7 +1529,7 @@ export interface BackfillState {
     complete: boolean;
     cursor?: number | string | null;
     /** Set once this cursor was written by `lte_cursor` paging; absent = an older build's. */
-    scheme?: 'lte';
+    scheme?: 'lte'; restarted?: true;
     /** Short hashes of the ids this pass has listed (cursor paging); dropped when the pass completes. */
     seen?: string[];
     /**
@@ -1956,7 +1956,7 @@ export interface BackfillHeader {
   /** Independent ChatGPT source cursors for this workspace, optional for older headers. */
   chatgptEnumeration?: ChatGptEnumerationState;
   /** W124b · Same meaning and same compatibility rule as `BackfillState.enumCursor.pageFingerprints`. */
-  enumCursor: { offset: number; complete: boolean; cursor?: number | string | null; scheme?: 'lte'; seen?: string[]; token?: string | null; truncated?: EnumTruncation; pageFingerprints?: string[] };
+  enumCursor: { offset: number; complete: boolean; cursor?: number | string | null; scheme?: 'lte'; restarted?: true; seen?: string[]; token?: string | null; truncated?: EnumTruncation; pageFingerprints?: string[] };
   /** How many debts were still owed when this header was written. */
   pendingCount: number;
   /** How many conversations had been settled when this header was written. */

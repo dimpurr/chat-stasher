@@ -44,6 +44,7 @@ import { withClaudeAccountReading, type ClaudeAccountReading } from '../claude-a
 import { isClaudeOrgId } from './claude-org';
 import { recordDebtListings, recordDebtTimes } from './debt-store';
 import { runDotSync, type DotReply } from './dot';
+import { REFUSED_URL_REASON } from './tab-port';
 import { dropDebt, enqueueDebts, settleDebt, unavailableBlocked,
 } from './debts';
 import { recordFailure, type FailureEntry, type FailureReason } from './failures';
@@ -1158,8 +1159,12 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   // A cursor an older build saved for cursor paging (a `seq_id` number, or a stop
   // for want of one) cannot be translated, so the listing restarts from the top.
   // Ids already owed or archived are not owed twice.
+  // The stored value may be a number or its digits as a string: anything that is
+  // not the current `<pinned>|<updated_at>` form is from an older build.
+  const storedCursor = state.enumCursor.cursor;
   if (plannedPlan?.listCursorUrl !== undefined && state.enumCursor.scheme !== 'lte'
-    && (typeof state.enumCursor.cursor === 'number' || state.enumCursor.truncated === 'cursor-missing')) {
+    && ((storedCursor !== undefined && storedCursor !== null && !/^(true|false)\|\d+(\.\d+)?$/.test(String(storedCursor)))
+      || state.enumCursor.truncated === 'cursor-missing')) {
     state.enumCursor = { offset: 0, complete: false };
   }
   let enumTruncated: EnumTruncation | null = state.enumCursor.truncated ?? null;
@@ -2245,6 +2250,15 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         return halt(pageReason, pageReason === 'scope-mismatch'
           ? 'the page active organization differs from the stored backfill scope'
           : `the page could not establish an organization (${pageReason})`);
+      }
+      // Our own saved cursor built a URL our own page side refuses: start the
+      // listing over, once, rather than asking for the same refused URL for ever.
+      if (cursorMode && pageReason === REFUSED_URL_REASON
+        && state.enumCursor.cursor != null && !state.enumCursor.restarted) {
+        state.enumCursor = { offset: 0, complete: false, restarted: true };
+        await persist(state);
+        console.warn('[chat-stasher] backfill: the saved list position was refused; listing restarts from the top once');
+        continue;
       }
       return halt('transport-error', `${listWhere()}: ${(err as Error).message}`);
     }
