@@ -620,6 +620,7 @@ tick:
 
 progress:
   haltedPrefix: "[已停止：{reason}] "
+  unavailable: "；待补的里有 {count} 条在网站上已不可用"
   retryPrefix: "[等待重试：{reason}（第 {attempts} 次，约 {minutes} 分钟后）] "
   # 🔴 D6（EXT-10）· 这三句是本浏览器自己的回溯记录确认的数字，所以用扩展这一侧的说法
   #    「这个浏览器已捕获」开头，永远不说「已归档」——那是归档层的话，两边不许互串。
@@ -744,6 +745,7 @@ coverage:
     pending: 仍欠
     percent: "占已列出的对话"
     failures: 没有存下的（按原因）
+    unavailable: 网站上已不可用（仍算待补，每月再问一次）
     failuresDropped: "这份列表里较早的 {count} 条已被丢弃（它是有上限的）"
     parked: >-
       被搁置：它们的正文回来是空的，而且还没有任何东西证明这个平台仍然会返回对话

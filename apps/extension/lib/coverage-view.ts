@@ -521,6 +521,9 @@ function cardOf(row: CoverageRow, now: number): CoverageCardView {
   if (row.parkedEmpty > 0) {
     detailRows.push({ label: t('coverage.labels.parked'), value: String(row.parkedEmpty) });
   }
+  if (row.unavailable > 0) {
+    detailRows.push({ label: t('coverage.labels.unavailable'), value: String(row.unavailable) });
+  }
   if (row.emptyStreak > 0) {
     detailRows.push({ label: '', value: t('coverage.labels.emptyStreak', { count: row.emptyStreak }) });
   }

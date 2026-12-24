@@ -1619,6 +1619,14 @@ export interface BackfillState {
    */
   deferredDetail?: string[];
   /**
+   * Conversations whose body request answered 404 or 410. They stay in `pending`
+   * (never archived, never dropped). `confirmed` = answered that way again on a
+   * later day, which is the named state "not available on the site".
+   */
+  unavailable?: Record<string, UnavailableDebt>;
+  /** Conversations newly answering 404/410 since the last body that was archived. */
+  unavailableStreak?: number;
+  /**
    * 🔴 W92d · **The ids parked because their body came back empty and nothing has
    * yet proven the endpoint works.**
    *
@@ -1930,6 +1938,15 @@ export interface AccountSuspension {
   observed?: AccountIdentity;
 }
 
+export interface UnavailableDebt {
+  status: number;
+  /** Local day of the first such answer. */
+  firstDay: string;
+  /** When it was last asked. */
+  lastAt: number;
+  confirmed?: true;
+}
+
 export interface BackfillHeader {
   v: typeof BACKFILL_STATE_VERSION;
   platform: string;
@@ -1951,6 +1968,9 @@ export interface BackfillHeader {
   detailStall?: BackfillState['detailStall'];
   /** Same meaning as `BackfillState.deferredDetail`; absent in an older record. */
   deferredDetail?: string[];
+  /** Same meaning as `BackfillState.unavailable`; absent in an older record. */
+  unavailable?: BackfillState['unavailable'];
+  unavailableStreak?: number;
   /** W92d · Same meaning and same compatibility rule as `BackfillState.parkedEmpty`; spelled out here so a change to one is forced to be a change to the other. */
   parkedEmpty?: string[];
   detailToday: DailyCounter;
@@ -2001,6 +2021,8 @@ export function headerOf(state: BackfillState): BackfillHeader {
     emptyStreak: state.emptyStreak,
     ...(state.detailStall ? { detailStall: state.detailStall } : {}),
     ...(state.deferredDetail?.length ? { deferredDetail: state.deferredDetail } : {}),
+    ...(state.unavailable && Object.keys(state.unavailable).length > 0 ? { unavailable: state.unavailable } : {}),
+    ...(state.unavailableStreak ? { unavailableStreak: state.unavailableStreak } : {}),
     parkedEmpty: state.parkedEmpty,
     detailToday: state.detailToday,
     lastFetchAt: state.lastFetchAt,
@@ -2050,6 +2072,9 @@ export function stateFrom(
       ? { detailStall: { ...header.detailStall } } : {}),
     ...(Array.isArray(header.deferredDetail)
       ? { deferredDetail: header.deferredDetail.filter((id) => typeof id === 'string') } : {}),
+    ...(header.unavailable && typeof header.unavailable === 'object'
+      ? { unavailable: { ...header.unavailable } } : {}),
+    ...(typeof header.unavailableStreak === 'number' ? { unavailableStreak: header.unavailableStreak } : {}),
     emptyStreak: typeof header.emptyStreak === 'number' && Number.isFinite(header.emptyStreak) && header.emptyStreak > 0
       ? Math.floor(header.emptyStreak)
       : 0,

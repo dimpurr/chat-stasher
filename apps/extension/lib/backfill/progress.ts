@@ -32,6 +32,7 @@
  */
 
 import { t } from '../i18n';
+import { unavailableCount } from './debts';
 import { haltClassOf, type BackfillHeader, type BackfillState, type HaltRecord } from './types';
 
 /**
@@ -100,6 +101,8 @@ export interface ProgressInput {
   pending: number;
   archived: number;
   halted: BackfillState['halted'];
+  /** Owed conversations the site no longer serves; part of `pending`. */
+  unavailable?: number;
 }
 
 /** The in-memory state's counting face. */
@@ -111,6 +114,7 @@ export function countsOf(state: BackfillState): ProgressInput {
     pending: state.pending.length,
     archived: state.archived.length,
     halted: state.halted,
+    unavailable: unavailableCount(state.unavailable),
   };
 }
 
@@ -123,6 +127,7 @@ export function progressOfHeader(header: BackfillHeader): ProgressInput {
     pending: header.pendingCount,
     archived: header.archivedCount,
     halted: header.halted,
+    unavailable: unavailableCount(header.unavailable),
   };
 }
 
@@ -218,5 +223,6 @@ export function formatProgress(state: ProgressInput, now: number = Date.now()): 
           percent: view.percent,
           pending: view.pending,
         });
-  return head + body;
+  const gone = state.unavailable ? t('progress.unavailable', { count: state.unavailable }) : '';
+  return head + body + gone;
 }

@@ -60,3 +60,20 @@ export function nextDebt(state: BackfillState): string | null {
 export function isArchived(state: BackfillState, id: string): boolean {
   return state.archived.includes(id);
 }
+
+/** How long a conversation confirmed "not available on the site" waits before it is asked again. */
+export const UNAVAILABLE_RETRY_MS = 30 * 24 * 60 * 60_000;
+
+/**
+ * Debts that must not be asked right now: a 404/410 earlier today, or a confirmed
+ * "not available on the site" asked less than a month ago.
+ */
+export function unavailableBlocked(state: BackfillState, today: string, now: number): Set<string> {
+  return new Set(Object.entries(state.unavailable ?? {})
+    .filter(([, row]) => (row.confirmed ? now - row.lastAt < UNAVAILABLE_RETRY_MS : row.firstDay === today))
+    .map(([id]) => id));
+}
+
+export function unavailableCount(rows: BackfillState['unavailable']): number {
+  return Object.values(rows ?? {}).filter((row) => row.confirmed).length;
+}

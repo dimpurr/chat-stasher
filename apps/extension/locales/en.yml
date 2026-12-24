@@ -917,6 +917,7 @@ tick:
 # ---------------------------------------------------------------------------
 progress:
   haltedPrefix: "[stopped: {reason}] "
+  unavailable: " · of those still owed, {count} not available on the site"
   # 🔴 W13 · The other half of that sentence. A transient stop has NOT stopped the
   # leg, so it must not borrow `haltedPrefix`: this one says it is waiting, how many
   # attempts deep the streak is, and when it tries again. Nothing has been written off.
@@ -1107,6 +1108,7 @@ coverage:
     pending: still owed
     percent: "of the listed conversations" 
     failures: not stored, by reason
+    unavailable: not available on the site (still owed, asked again once a month)
     failuresDropped: "{count} older entries were dropped from this list (it is capped)"
     parked: >-
       parked because their body came back empty and nothing has yet proved the

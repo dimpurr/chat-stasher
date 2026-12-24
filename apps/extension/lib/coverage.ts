@@ -44,6 +44,7 @@ import type { AccountIdSource } from './contract';
 import { t } from './i18n';
 import { planScopeIsOrganization } from './backfill/enumerate';
 import { describeFailureReason, droppedOf, failuresOf, type FailureEntry } from './backfill/failures';
+import { unavailableCount } from './backfill/debts';
 import { computeProgress, retryMinutesLeft, type ProgressInput } from './backfill/progress';
 import { SPEED_PLANS, presetFrom, type SpeedPreset } from './backfill/speed';
 import { haltNote } from './halt-note';
@@ -236,6 +237,8 @@ export interface CoverageRow {
   /** Conversations parked because the body came back empty and nothing yet proves the endpoint works. */
   parkedEmpty: number;
   emptyStreak: number;
+  /** Owed conversations confirmed "not available on the site"; part of `pending`. */
+  unavailable: number;
   /** Months with at least one conversation, ascending. Only months we have a time for. */
   months: CoverageMonth[];
   /**
@@ -496,6 +499,7 @@ function rowOf(input: CoverageScopeInput, opts: {
     failuresDropped: droppedOf(header),
     parkedEmpty: header.parkedEmpty?.length ?? 0,
     emptyStreak: header.emptyStreak ?? 0,
+    unavailable: unavailableCount(header.unavailable),
     months,
     unknownTime: { archived: archivedMonths?.unknown ?? 0, pending: pendingMonths?.unknown ?? 0 },
     timed: { archived: archivedMonths?.timed ?? 0, pending: pendingMonths?.timed ?? 0 },

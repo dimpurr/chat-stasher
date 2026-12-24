@@ -43,7 +43,8 @@ import type { AccountIdentity } from './types';
 import { withClaudeAccountReading, type ClaudeAccountReading } from '../claude-account';
 import { isClaudeOrgId } from './claude-org';
 import { recordDebtListings, recordDebtTimes } from './debt-store';
-import { dropDebt, enqueueDebts, nextDebt, settleDebt } from './debts';
+import { dropDebt, enqueueDebts, settleDebt, unavailableBlocked,
+} from './debts';
 import { recordFailure, type FailureEntry, type FailureReason } from './failures';
 import {
   applyScope,
@@ -746,6 +747,12 @@ export async function markScopeRetried(
 
 /** Consecutive failed body requests for one conversation before it steps aside. */
 export const DETAIL_STALL_LIMIT = 3;
+
+/**
+ * This many conversations in a row newly answering 404/410, with no body archived
+ * between them, is read as the route having moved: the leg stops as before.
+ */
+export const UNAVAILABLE_STREAK_HALT = 20;
 
 /** Classify a non-2xx: rate-limit family vs everything else. Both stop, but they leave different traces. */
 function haltReasonForStatus(
@@ -2691,7 +2698,8 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   // prevent auxiliary sources from ever being discovered.
   if (opts.platform === 'chatgpt' && state.enumCursor.complete
     && listPagesFetched < listPagesThisTick
-    && (state.pending.length === 0 || state.pending.every((id) => isParkedEmpty(state, id)))) {
+    && (state.pending.length === 0 || state.pending.every((id) => isParkedEmpty(state, id)
+      || unavailableBlocked(state, dayKeyOf(clock.now()), clock.now()).has(id)))) {
     const enumeration = state.chatgptEnumeration!;
     const workspaceScoped = chatGptWorkspaceOfScope(opts.scope) !== null;
     const project = enumeration.projects.entries.find((entry) => !entry.complete);
@@ -2956,17 +2964,50 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
    */
   const bumpEmptyStreak = (): number => (state.emptyStreak = (state.emptyStreak ?? 0) + 1);
 
+  /**
+   * A body request for one conversation answered 404 or 410. Records it and keeps
+   * the debt; returns a halt only when so many in a row say it that the route
+   * itself is in doubt.
+   */
+  const setUnavailable = async (id: string, status: number): Promise<RunReport | null> => {
+    const at = clock.now();
+    const known = state.unavailable?.[id];
+    state.unavailable = {
+      ...state.unavailable,
+      [id]: {
+        status,
+        firstDay: known?.firstDay ?? today,
+        lastAt: at,
+        ...(known && (known.confirmed || known.firstDay !== today) ? { confirmed: true as const } : {}),
+      },
+    };
+    state.detailToday.count += 1;
+    if (!known) state.unavailableStreak = (state.unavailableStreak ?? 0) + 1;
+    if ((state.unavailableStreak ?? 0) >= UNAVAILABLE_STREAK_HALT) {
+      delete state.unavailableStreak;
+      return halt('shape-changed', `detail returned HTTP ${status} for ${UNAVAILABLE_STREAK_HALT} conversations in a row`);
+    }
+    await persist(state);
+    console.warn(`[chat-stasher] backfill: a conversation answered HTTP ${status}; it stays owed and the next one is fetched`);
+    return null;
+  };
+  const isGone = (status: number): boolean => status === 404 || status === 410;
+
   while (state.pending.length > 0) {
     if (opts.shouldAbort?.()) return finish('aborted');
     if (archivedThisRun.length >= budget) return finish('budget-exhausted');
     if (dailyCap !== null && state.detailToday.count >= dailyCap) return finish('daily-cap');
 
     const deferred = new Set(state.deferredDetail ?? []);
-    let id = state.pending.find((pendingId) => !deferred.has(pendingId)) ?? null;
+    const blocked = unavailableBlocked(state, today, clock.now());
+    const open = (pendingId: string): boolean => !deferred.has(pendingId) && !blocked.has(pendingId);
+    // A slow retry of a conversation the site stopped serving waits behind everything else.
+    let id = state.pending.find((pendingId) => open(pendingId) && !state.unavailable?.[pendingId])
+      ?? state.pending.find(open) ?? null;
     if (id === null) {
       // Only the ones that kept failing are left: try them again.
       delete state.deferredDetail;
-      id = nextDebt(state);
+      id = state.pending.find((pendingId) => !blocked.has(pendingId)) ?? null;
     }
     if (id === null) break;
 
@@ -2990,8 +3031,10 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
      */
     if (isParkedEmpty(state, id)) {
       const parked = new Set(state.parkedEmpty ?? []);
-      if (state.pending.every((pendingId) => parked.has(pendingId) || deferred.has(pendingId))) {
-        if (state.pending.every((pendingId) => parked.has(pendingId))) return finish('detail-empty-parked');
+      if (state.pending.every((pendingId) => parked.has(pendingId) || deferred.has(pendingId) || blocked.has(pendingId))) {
+        if (state.pending.every((pendingId) => parked.has(pendingId) || blocked.has(pendingId))) {
+          return finish('detail-empty-parked');
+        }
         delete state.deferredDetail;
         continue;
       }
@@ -3042,6 +3085,11 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     }
     const firstDetailStop = await stopForUnattributableChatGptResponse(url, res, id, 'detail');
     if (firstDetailStop) return firstDetailStop;
+    if (isGone(res.status)) {
+      const stop = await setUnavailable(id, res.status);
+      if (stop) return stop;
+      continue;
+    }
     if (res.status < 200 || res.status > 299) {
       return halt(haltReasonForStatus(res.status, plan.platform, res.survivedCredentialReread === true), `detail returned HTTP ${res.status}`, { retryAfterMs: retryAfterMsFor(res, clock.now()) });
     }
@@ -3100,6 +3148,11 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       }
       const step2Stop = await stopForUnattributableChatGptResponse(step2Url, res2, id, 'detail step 2');
       if (step2Stop) return step2Stop;
+      if (isGone(res2.status)) {
+        const stop = await setUnavailable(id, res2.status);
+        if (stop) return stop;
+        continue;
+      }
       if (res2.status < 200 || res2.status > 299) {
         return halt(haltReasonForStatus(res2.status, plan.platform, res2.survivedCredentialReread === true), `detail step 2 returned HTTP ${res2.status}`, { retryAfterMs: retryAfterMsFor(res2, clock.now()) });
       }
@@ -3145,6 +3198,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       const seenResponseIds = new Set<string>();
       let step = pages.nextPage(res.text, id);
       let tooLong = false;
+      let goneStatus: number | null = null;
       for (;;) {
         if (step.kind === 'unreadable') {
           return halt('shape-changed', `detail page: ${step.reason}`);
@@ -3180,6 +3234,10 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         }
         const pageStop = await stopForUnattributableChatGptResponse(pageUrl, next, id, 'detail page');
         if (pageStop) return pageStop;
+        if (isGone(next.status)) {
+          goneStatus = next.status;
+          break;
+        }
         if (next.status < 200 || next.status > 299) {
           return halt(haltReasonForStatus(next.status, plan.platform, next.survivedCredentialReread === true), `detail page returned HTTP ${next.status}`, { retryAfterMs: retryAfterMsFor(next, clock.now()) });
         }
@@ -3188,6 +3246,11 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         }
         rawPages.push(next.text);
         step = pages.nextPage(next.text, id);
+      }
+      if (goneStatus !== null) {
+        const stop = await setUnavailable(id, goneStatus);
+        if (stop) return stop;
+        continue;
       }
       if (tooLong) {
         // 🔴 W92d · This `continue` is above the empty-body branch, so it is also
@@ -3536,6 +3599,11 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     if (verdict.ok) {
       settleDebt(state, id);
       archivedThisRun.push(id);
+      delete state.unavailableStreak;
+      if (state.unavailable?.[id]) {
+        delete state.unavailable[id];
+        if (Object.keys(state.unavailable).length === 0) delete state.unavailable;
+      }
       // 🔴 W92d · **A real body archived is proof the endpoint works, and only that
       //    settles the parked empties.** The scope has just answered with a
       //    conversation, so "these earlier bodies really were empty" is now
