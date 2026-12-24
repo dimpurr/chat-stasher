@@ -147,3 +147,19 @@ describe.each([
     expect(targets().includes(other)).toBe(!placeholder);
   });
 });
+
+describe('a platform seen but not collected has a status row', () => {
+  it('says why, whether it is a target or only a page that was seen', async () => {
+    store['cs_hook_v1:https://gemini.google.com'] = {
+      origin: 'https://gemini.google.com', platform: 'gemini', at: now,
+      reasons: [{ reason: 'hook-was-replaced', at: now, since: now }],
+    };
+    store['cs_live_capture_v1:grok'] = { platform: 'grok', at: now, count: 1 };
+    const mod = await boot(null);
+    await mod.runAlarmTick();
+    expect(reports.at(-1).platforms.map((r: any) => [r.platform, r.paused_reason]).sort()).toEqual([
+      ['gemini', 'seen, but not a history backfill target: open a conversation there'],
+      ['grok', 'seen, but not a history backfill target: open a conversation there'],
+    ]);
+  });
+});

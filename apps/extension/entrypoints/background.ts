@@ -28,17 +28,18 @@ import {
 } from '../lib/backfill/account-lease';
 import { attachInstallIdentityToConsole, getInstallIdentity, rekeyInstallIdentity, setProfileLabel } from '../lib/install-identity';
 import { refreshBadge } from '../lib/badge';
-import { browserLocalStore, type BackfillStore } from '../lib/backfill/store';
+import { browserLocalSnapshot, browserLocalStore, type BackfillStore } from '../lib/backfill/store';
 import {
   HOOK_DECLINE_NOT_A_PLATFORM_ORIGIN,
   HOOK_DECLINE_UNREADABLE_MESSAGE,
   recordHookDecline,
   recordHookStatus,
+  HOOK_STATUS_KEY_PREFIX,
 } from '../lib/hook-status';
 import { coordinate, deliver, has, identityState, isItemRejected, isValidDeliverName, otherInstalls, reportInstallStatus } from '../lib/native-host';
 import { readCoverageInputs } from '../lib/coverage-read';
 import { buildCoverage } from '../lib/coverage';
-import { recordLiveCapture } from '../lib/live-capture';
+import { recordLiveCapture, LIVE_CAPTURE_KEY_PREFIX } from '../lib/live-capture';
 import {
   captureFingerprint,
   contentFingerprint,
@@ -3237,6 +3238,16 @@ async function recordAlarmTick(
     for (const { platform } of await loadTargets(store)) {
       if (![...grouped.values()].some((row) => row.platform === platform)) {
         grouped.set(platform, { platform, captured_by_this_browser: 0, pending: 0, paused_reason: 'history backfill has not run yet' });
+      }
+    }
+    // A platform can be seen (a live capture, a page's hook report) and still not
+    // be a target, so it too needs a row to be told apart from one with nothing.
+    const seen = Object.keys(await browserLocalSnapshot() ?? {}).flatMap((key) => (
+      key.startsWith(LIVE_CAPTURE_KEY_PREFIX) ? [key.slice(LIVE_CAPTURE_KEY_PREFIX.length)]
+        : key.startsWith(HOOK_STATUS_KEY_PREFIX) ? [getPlatformByOrigin(key.slice(HOOK_STATUS_KEY_PREFIX.length))?.id ?? ''] : []));
+    for (const platform of seen) {
+      if (backfillPlanFor(platform) && ![...grouped.values()].some((row) => row.platform === platform)) {
+        grouped.set(platform, { platform, captured_by_this_browser: 0, pending: 0, paused_reason: 'seen, but not a history backfill target: open a conversation there' });
       }
     }
     // Dots are rows of their own, so a stopped Dot is visible beside a healthy ChatGPT.
