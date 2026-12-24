@@ -3,7 +3,7 @@ import { rekeyDebtScope } from './debt-store';
 import { BACKFILL_TARGETS_KEY } from './alarm';
 import type { BackfillStore } from './store';
 import { isHeader, isLegacyState, legacyStateKey, stateKey } from './types';
-import { chatGptScopeWorkspace, fingerprintedChatGptScope, fingerprintedChatGptWorkspace, isChatGptScope, isFingerprintedChatGptScope } from './chatgpt-workspace';
+import { chatGptScopeWorkspace, fingerprintedChatGptScope, fingerprintedChatGptWorkspace, isChatGptScope, isFingerprintedChatGptScope, isUnresolvedChatGptScope } from './chatgpt-workspace';
 
 const CURRENT_PREFIX = stateKey('chatgpt', '');
 const LEGACY_PREFIX = legacyStateKey('chatgpt', '');
@@ -25,6 +25,11 @@ function scrubKnownRaw(value: unknown, fingerprints: ReadonlyMap<string, string>
   return value;
 }
 
+/** A scope carrying a raw account id. The "unknown workspace" placeholders carry none. */
+function namesRawWorkspace(scope: string): boolean {
+  return isChatGptScope(scope) && !isFingerprintedChatGptScope(scope) && !isUnresolvedChatGptScope(scope);
+}
+
 /** Remove pre-fingerprint ChatGPT workspace ids from durable storage before any backfill work. */
 export async function migrateChatGptWorkspaceScopes(store: BackfillStore | null): Promise<void> {
   if (!store) return;
@@ -36,8 +41,7 @@ export async function migrateChatGptWorkspaceScopes(store: BackfillStore | null)
     candidates = allKeys.filter((key) => {
       const prefix = key.startsWith(CURRENT_PREFIX) ? CURRENT_PREFIX
         : key.startsWith(LEGACY_PREFIX) ? LEGACY_PREFIX : null;
-      return prefix !== null && isChatGptScope(key.slice(prefix.length))
-        && !isFingerprintedChatGptScope(key.slice(prefix.length));
+      return prefix !== null && namesRawWorkspace(key.slice(prefix.length));
     });
   } catch {
     // A restricted embedder may not support listing storage.local. Migrate all
@@ -48,15 +52,14 @@ export async function migrateChatGptWorkspaceScopes(store: BackfillStore | null)
         if (!item || typeof item !== 'object' || (item as { platform?: unknown }).platform !== 'chatgpt'
           || typeof (item as { scope?: unknown }).scope !== 'string') return [];
         const scope = (item as { scope: string }).scope;
-        if (!isChatGptScope(scope) || isFingerprintedChatGptScope(scope)) return [];
+        if (!namesRawWorkspace(scope)) return [];
         return [stateKey('chatgpt', scope)];
       });
     }
   }
   const hasRawTargets = Array.isArray(targetsRaw) && targetsRaw.some((item) => item && typeof item === 'object'
     && (item as { platform?: unknown }).platform === 'chatgpt' && typeof (item as { scope?: unknown }).scope === 'string'
-    && isChatGptScope((item as { scope: string }).scope)
-    && !isFingerprintedChatGptScope((item as { scope: string }).scope));
+    && namesRawWorkspace((item as { scope: string }).scope));
   if (candidates.length === 0 && !hasRawTargets) return;
   const salt = await loadOrCreateAccountSalt(store);
   if (!salt || salt === 'unreadable') throw new Error('ChatGPT scope migration requires the existing account fingerprint key');
@@ -100,7 +103,7 @@ export async function migrateChatGptWorkspaceScopes(store: BackfillStore | null)
         continue;
       }
       const target = item as { scope: string; [key: string]: unknown };
-      if (!isChatGptScope(target.scope) || isFingerprintedChatGptScope(target.scope)) {
+      if (!namesRawWorkspace(target.scope)) {
         migrated.push(item);
         continue;
       }

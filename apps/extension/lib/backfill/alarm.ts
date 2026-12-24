@@ -1059,6 +1059,18 @@ async function recordEvictions(
 }
 
 /**
+ * Every registry write reads the list, changes it and saves it. Two of them
+ * overlapping lost a row (a live capture of one platform beside a tick for
+ * another), so they run one after another.
+ */
+let registryQueue: Promise<unknown> = Promise.resolve();
+function inRegistryOrder<T>(write: () => Promise<T>): Promise<T> {
+  const next = registryQueue.then(write, write);
+  registryQueue = next.catch(() => undefined);
+  return next;
+}
+
+/**
  * Record one target (deduplicated by platform+scope, most recent first).
  *
  * 🔴 W91b · The cap is applied to the **active** rows only, and the leftover
@@ -1082,6 +1094,14 @@ export async function rememberTarget(
   store: BackfillStore | null,
   target: BackfillTarget,
   channel: ReleaseChannel = currentReleaseChannel(),
+): Promise<BackfillTarget[]> {
+  return inRegistryOrder(() => rememberTargetNow(store, target, channel));
+}
+
+async function rememberTargetNow(
+  store: BackfillStore | null,
+  target: BackfillTarget,
+  channel: ReleaseChannel,
 ): Promise<BackfillTarget[]> {
   if (!store) return [];
   if (!isPlatformActiveInChannel(target.platform, channel)) {
@@ -1123,6 +1143,14 @@ export async function rememberTarget(
  *    carried through the write byte-for-byte.
  */
 export async function forgetTarget(
+  store: BackfillStore | null,
+  platform: string,
+  scope: string,
+): Promise<void> {
+  return inRegistryOrder(() => forgetTargetNow(store, platform, scope));
+}
+
+async function forgetTargetNow(
   store: BackfillStore | null,
   platform: string,
   scope: string,
@@ -1197,6 +1225,15 @@ export async function rememberOrganizationScopedTarget(
   isOrganizationScope: (scope: string) => boolean,
   channel: ReleaseChannel = currentReleaseChannel(),
 ): Promise<BackfillTarget[]> {
+  return inRegistryOrder(() => rememberOrganizationScopedTargetNow(store, target, isOrganizationScope, channel));
+}
+
+async function rememberOrganizationScopedTargetNow(
+  store: BackfillStore | null,
+  target: BackfillTarget,
+  isOrganizationScope: (scope: string) => boolean,
+  channel: ReleaseChannel,
+): Promise<BackfillTarget[]> {
   if (!store) return [];
   const { active: current, leftover } = partitionTargetsByChannel(await loadRawTargets(store), channel);
   const incomingIsOrg = isOrganizationScope(target.scope);
@@ -1250,6 +1287,14 @@ export async function rememberOrganizationScopedTarget(
  *    platform, so another channel's leftover rows survive the write untouched.
  */
 export async function forgetNonOrganizationTargets(
+  store: BackfillStore | null,
+  platform: string,
+  isOrganizationScope: (scope: string) => boolean,
+): Promise<void> {
+  return inRegistryOrder(() => forgetNonOrganizationTargetsNow(store, platform, isOrganizationScope));
+}
+
+async function forgetNonOrganizationTargetsNow(
   store: BackfillStore | null,
   platform: string,
   isOrganizationScope: (scope: string) => boolean,
