@@ -5229,7 +5229,8 @@ fn read_archive_writer_statuses(
 fn read_overview_indexes(cfg: &StoreConfig, mk: &MasterKey) -> anyhow::Result<OverviewRead> {
     let store = BackupStore::for_metadata_query(cfg.clone());
     let backends = store.backends()?;
-    store.read_lazily(&backends, mk, "open repository for overview", |repo, _miss| {
+    let (repo, _adoption) = chat_stasher::orphans::open_adopting(&cfg, &backends, mk)
+        .context("open repository for overview")?;
     let snaps = repo
         .get_all_snapshots()
         .context("list snapshots for overview")
@@ -5378,7 +5379,6 @@ fn read_overview_indexes(cfg: &StoreConfig, mk: &MasterKey) -> anyhow::Result<Ov
         }
     }
     Ok(out)
-    })
 }
 
 /// The private marker the reader sets on a record it read from the legacy flat
@@ -13137,233 +13137,228 @@ fn cmd_index(action: IndexAction) -> ExitCode {
                     return ExitCode::from(3);
                 }
             };
+            let repo_result = (|| -> anyhow::Result<_> {
+                chat_stasher::orphans::open_adopting(&cfg, &backends, &mk)
+                    .context("open destination for FTS build")
+                    .map(|(repo, _adoption)| repo)
+            })();
+            let repo = match repo_result {
+                Ok(repo) => repo,
+                Err(error) => {
+                    eprintln!("index: cannot open archive: {error:#}; this is not an empty index");
+                    reap_remote(&cfg, args.keep_ssh_masters);
+                    return ExitCode::from(3);
+                }
+            };
             use rustic_core::repofile::NodeType;
-            let build_result = backup.read_lazily(
-                &backends,
-                &mk,
-                "open destination for FTS build",
-                |repo, miss| {
-                    let snapshots = repo
-                        .get_all_snapshots()
-                        .context("list archive snapshots for FTS")
-                        .map_err(|error| {
-                            chat_stasher::orphans::explain_short_files(&backends, error)
-                        })?;
-                    // ADR-046 (draft) Phase 1: the index is a reader cache of the
-                    // archive, so it is built from the same folded control policy
-                    // every read applies. Hidden identities never enter the index,
-                    // which — because the query path reads only this database —
-                    // keeps `ui /search` and `index query` from resurrecting them.
-                    // `index build` must be re-run after a hide or unhide for the
-                    // index to reflect it; the commands say so.
-                    let control_policy =
-                        chat_stasher::deletion_control::load_strict_reader_policy_watching(
-                            repo,
-                            &readback::snapshots_by_host_newest_first(snapshots.clone()),
-                            miss,
-                        )?;
-                    let mut entries_all = Vec::new();
-                    let mut paths_by_id = BTreeMap::<String, Vec<usize>>::new();
-                    let mut titles = BTreeMap::<String, String>::new();
-                    let grouped = Grouped::from_items(
-                        snapshots,
-                        SnapshotGroupCriterion::new().hostname(true),
-                    );
-                    for group in grouped.groups {
-                        let mut snapshots = group.items;
-                        snapshots.sort_by(|a, b| b.time.cmp(&a.time));
-                        let mut resolved_sessions = BTreeSet::new();
-                        for snapshot in snapshots {
-                            let root = repo
-                                .node_from_snapshot_and_path(&snapshot, "")
-                                .context("read snapshot root for FTS")?;
-                            let entries = repo
-                                .ls(&root, &LsOptions::default())
-                                .context("list snapshot files for FTS")?
-                                .collect::<rustic_core::RusticResult<Vec<_>>>()
-                                .context("collect snapshot files for FTS")?;
-                            let snapshot_sessions = unresolved_index_sessions(
-                                entries.iter().filter_map(|(path, node)| {
-                                    (node.node_type == NodeType::File).then_some(path.as_path())
-                                }),
-                                &resolved_sessions,
-                            );
-                            for (path, node) in &entries {
-                                if node.node_type != NodeType::File {
-                                    continue;
-                                }
-                                if let Some((machine, session, _)) =
-                                    readback::bucket_shard_path(path)
-                                {
-                                    if !control_policy.omitted_from_readers(&machine, &session) {
-                                        let id = format!("{machine}/{session}");
-                                        if snapshot_sessions.contains(&id) {
-                                            paths_by_id
-                                                .entry(id)
-                                                .or_default()
-                                                .push(entries_all.len());
-                                        }
-                                    }
-                                } else if let Some(machine) = sidecar::activity_index_machine(path)
-                                {
-                                    let mut bytes = Vec::new();
-                                    repo.dump(node, &mut bytes)
-                                        .context("read FTS title metadata")?;
-                                    for line in String::from_utf8_lossy(&bytes)
-                                        .lines()
-                                        .filter(|line| !line.trim().is_empty())
-                                    {
-                                        if let Ok(row) =
-                                            serde_json::from_str::<activity::ActivityRow>(line)
-                                        {
-                                            if let Some(activity::SessionTitle::Known {
-                                                text,
-                                                ..
-                                            }) = row.title
-                                            {
-                                                titles
-                                                    .entry(format!("{machine}/{}", row.session_id))
-                                                    .or_insert(text);
-                                            }
-                                        }
-                                    }
-                                }
-                                entries_all.push((path.clone(), node.clone()));
+            let build_result = (|| -> anyhow::Result<chat_stasher::fts::BuildStats> {
+                let snapshots = repo
+                    .get_all_snapshots()
+                    .context("list archive snapshots for FTS")
+                    .map_err(|error| {
+                        chat_stasher::orphans::explain_short_files(&backends, error)
+                    })?;
+                // ADR-046 (draft) Phase 1: the index is a reader cache of the
+                // archive, so it is built from the same folded control policy
+                // every read applies. Hidden identities never enter the index,
+                // which — because the query path reads only this database —
+                // keeps `ui /search` and `index query` from resurrecting them.
+                // `index build` must be re-run after a hide or unhide for the
+                // index to reflect it; the commands say so.
+                let control_policy = chat_stasher::deletion_control::load_strict_reader_policy(
+                    &repo,
+                    &readback::snapshots_by_host_newest_first(snapshots.clone()),
+                )?;
+                let mut entries_all = Vec::new();
+                let mut paths_by_id = BTreeMap::<String, Vec<usize>>::new();
+                let mut titles = BTreeMap::<String, String>::new();
+                let grouped =
+                    Grouped::from_items(snapshots, SnapshotGroupCriterion::new().hostname(true));
+                for group in grouped.groups {
+                    let mut snapshots = group.items;
+                    snapshots.sort_by(|a, b| b.time.cmp(&a.time));
+                    let mut resolved_sessions = BTreeSet::new();
+                    for snapshot in snapshots {
+                        let root = repo
+                            .node_from_snapshot_and_path(&snapshot, "")
+                            .context("read snapshot root for FTS")?;
+                        let entries = repo
+                            .ls(&root, &LsOptions::default())
+                            .context("list snapshot files for FTS")?
+                            .collect::<rustic_core::RusticResult<Vec<_>>>()
+                            .context("collect snapshot files for FTS")?;
+                        let snapshot_sessions = unresolved_index_sessions(
+                            entries.iter().filter_map(|(path, node)| {
+                                (node.node_type == NodeType::File).then_some(path.as_path())
+                            }),
+                            &resolved_sessions,
+                        );
+                        for (path, node) in &entries {
+                            if node.node_type != NodeType::File {
+                                continue;
                             }
-                            resolved_sessions.extend(snapshot_sessions);
+                            if let Some((machine, session, _)) = readback::bucket_shard_path(path) {
+                                if !control_policy.omitted_from_readers(&machine, &session) {
+                                    let id = format!("{machine}/{session}");
+                                    if snapshot_sessions.contains(&id) {
+                                        paths_by_id.entry(id).or_default().push(entries_all.len());
+                                    }
+                                }
+                            } else if let Some(machine) = sidecar::activity_index_machine(path) {
+                                let mut bytes = Vec::new();
+                                repo.dump(node, &mut bytes)
+                                    .context("read FTS title metadata")?;
+                                for line in String::from_utf8_lossy(&bytes)
+                                    .lines()
+                                    .filter(|line| !line.trim().is_empty())
+                                {
+                                    if let Ok(row) =
+                                        serde_json::from_str::<activity::ActivityRow>(line)
+                                    {
+                                        if let Some(activity::SessionTitle::Known {
+                                            text, ..
+                                        }) = row.title
+                                        {
+                                            titles
+                                                .entry(format!("{machine}/{}", row.session_id))
+                                                .or_insert(text);
+                                        }
+                                    }
+                                }
+                            }
+                            entries_all.push((path.clone(), node.clone()));
                         }
+                        resolved_sessions.extend(snapshot_sessions);
                     }
-                    for indexes in paths_by_id.values_mut() {
-                        indexes.sort_by_key(|idx| {
+                }
+                for indexes in paths_by_id.values_mut() {
+                    indexes.sort_by_key(|idx| {
+                        entries_all[*idx]
+                            .0
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .and_then(store::parse_shard_seq)
+                            .unwrap_or(u64::MAX)
+                    });
+                }
+                // An index has no `--no-collapse` flag; its opt-out is the
+                // environment, decided once per build (see
+                // [`chat_stasher::store::KEEP_ALL_SHARDS_ENV`]).
+                let fts_shard_policy = store::DuplicateShardPolicy::from_env();
+                let sources = index_sources(&paths_by_id, &entries_all, &titles, fts_shard_policy);
+                index.build(&sources, |id| {
+                    use chat_stasher::fts::LoadFailure;
+                    let indexes = paths_by_id.get(id).ok_or_else(|| {
+                        LoadFailure::new(
+                            0,
+                            anyhow::anyhow!("changed source disappeared during index build"),
+                        )
+                    })?;
+                    let mut bytes_read = 0u64;
+                    // One entry per (sequence number, archive path), keeping
+                    // the copy the newest snapshot holds: the walk below visits
+                    // a machine's snapshots newest-first, so the first entry
+                    // seen for a path is its newest version, exactly the copy
+                    // the cumulative reads keep. Older snapshots of the same
+                    // file stop here instead of becoming extra bodies.
+                    let mut held: BTreeMap<(Option<u64>, String), (usize, Vec<u8>)> =
+                        BTreeMap::new();
+                    for idx in indexes {
+                        let (path, node) = &entries_all[*idx];
+                        let key = (
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .and_then(store::parse_shard_seq),
+                            path.to_string_lossy().into_owned(),
+                        );
+                        if held.contains_key(&key) {
+                            continue;
+                        }
+                        let mut shard = Vec::new();
+                        if let Err(error) = repo.dump(node, &mut shard) {
+                            // Whatever was read from this shard before the read
+                            // failed was still read, and the build's volume counts it.
+                            return Err(LoadFailure::new(
+                                bytes_read + shard.len() as u64,
+                                anyhow::Error::new(error).context("read changed archived document"),
+                            ));
+                        }
+                        bytes_read += shard.len() as u64;
+                        held.insert(key, (*idx, shard));
+                    }
+                    // The map's order is the accumulated order every reader
+                    // uses — sequence number first, archive path as the
+                    // tiebreak — so the fold rule sees the same shape a
+                    // cumulative `read` sees.
+                    let held_indexes: Vec<usize> = held.values().map(|(idx, _)| *idx).collect();
+                    let shard_bodies: Vec<Vec<u8>> =
+                        held.into_values().map(|(_, body)| body).collect();
+                    let sequences: Vec<Option<u64>> = held_indexes
+                        .iter()
+                        .map(|idx| {
                             entries_all[*idx]
                                 .0
                                 .file_name()
-                                .and_then(|s| s.to_str())
+                                .and_then(|name| name.to_str())
                                 .and_then(store::parse_shard_seq)
-                                .unwrap_or(u64::MAX)
-                        });
-                    }
-                    // An index has no `--no-collapse` flag; its opt-out is the
-                    // environment, decided once per build (see
-                    // [`chat_stasher::store::KEEP_ALL_SHARDS_ENV`]).
-                    let fts_shard_policy = store::DuplicateShardPolicy::from_env();
-                    let sources =
-                        index_sources(&paths_by_id, &entries_all, &titles, fts_shard_policy);
-                    index.build(&sources, |id| {
-                        use chat_stasher::fts::LoadFailure;
-                        let indexes = paths_by_id.get(id).ok_or_else(|| {
-                            LoadFailure::new(
-                                0,
-                                anyhow::anyhow!("changed source disappeared during index build"),
-                            )
-                        })?;
-                        let mut bytes_read = 0u64;
-                        // One entry per (sequence number, archive path), keeping
-                        // the copy the newest snapshot holds: the walk below visits
-                        // a machine's snapshots newest-first, so the first entry
-                        // seen for a path is its newest version, exactly the copy
-                        // the cumulative reads keep. Older snapshots of the same
-                        // file stop here instead of becoming extra bodies.
-                        let mut held: BTreeMap<(Option<u64>, String), (usize, Vec<u8>)> =
-                            BTreeMap::new();
-                        for idx in indexes {
-                            let (path, node) = &entries_all[*idx];
-                            let key = (
-                                path.file_name()
-                                    .and_then(|name| name.to_str())
-                                    .and_then(store::parse_shard_seq),
-                                path.to_string_lossy().into_owned(),
-                            );
-                            if held.contains_key(&key) {
-                                continue;
-                            }
-                            let mut shard = Vec::new();
-                            if let Err(error) = miss.watch(repo.dump(node, &mut shard)) {
-                                // Whatever was read from this shard before the read
-                                // failed was still read, and the build's volume counts it.
-                                return Err(LoadFailure::new(
-                                    bytes_read + shard.len() as u64,
-                                    anyhow::Error::new(error)
-                                        .context("read changed archived document"),
-                                ));
-                            }
-                            bytes_read += shard.len() as u64;
-                            held.insert(key, (*idx, shard));
-                        }
-                        // The map's order is the accumulated order every reader
-                        // uses — sequence number first, archive path as the
-                        // tiebreak — so the fold rule sees the same shape a
-                        // cumulative `read` sees.
-                        let held_indexes: Vec<usize> = held.values().map(|(idx, _)| *idx).collect();
-                        let shard_bodies: Vec<Vec<u8>> =
-                            held.into_values().map(|(_, body)| body).collect();
-                        let sequences: Vec<Option<u64>> = held_indexes
-                            .iter()
-                            .map(|idx| {
-                                entries_all[*idx]
-                                    .0
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .and_then(store::parse_shard_seq)
-                            })
-                            .collect();
-                        let selected: Vec<Vec<u8>> = store::select_shard_bodies_sequenced(
-                            shard_bodies,
-                            &sequences,
-                            fts_shard_policy,
-                        );
-                        // ADR-061: a snapshot-source session is indexed as its
-                        // assembled current-state body, so repeated whole-file
-                        // copies cannot inflate the text and deleted turns stay
-                        // out of the searchable index (they remain reachable
-                        // through `read`/`export --include-deleted`). An
-                        // assembly failure is a load failure, never an empty
-                        // document.
-                        let raw: Vec<u8> = match id.split_once('/') {
-                            Some((_machine, session))
-                                if chat_stasher::opencode_records::harness_is_opencode(session) =>
-                            {
-                                chat_stasher::opencode_records::project_session_body(
-                                    session,
-                                    &selected,
-                                    chat_stasher::opencode_records::BodyView::Current,
-                                )
-                                .map_err(|error| {
-                                    LoadFailure::new(
-                                        bytes_read,
-                                        anyhow::anyhow!("assembling `{id}`: {error}"),
-                                    )
-                                })?
-                            }
-                            _ => selected.into_iter().flatten().collect(),
-                        };
-                        // The shard was read in full before it was handed to the
-                        // extractor, so those bytes are part of what this build read
-                        // whatever comes back (C6). Only a *read* that failed is
-                        // returned as a failure: a shard in a format no reader of
-                        // this build knows is a document state, and it must not put
-                        // the rest of the archive out of reach (W255 C1).
-                        let extracted = chat_stasher::fts::extract_index_document_for(
-                            chat_stasher::fts::harness_of_document_id(id),
-                            &raw,
-                        )
-                        .map_err(|error| LoadFailure::new(bytes_read, error))?;
-                        Ok(chat_stasher::fts::LoadedDoc {
-                            text: chat_stasher::fts::DocText {
-                                // The machine's activity index names the session;
-                                // the shard's own label is the fallback for a
-                                // destination whose activity index is missing.
-                                title: titles.get(id).cloned().unwrap_or(extracted.title),
-                                body: extracted.body,
-                                message_offsets: extracted.message_offsets,
-                                not_indexable: extracted.not_indexable,
-                                unread_lines: extracted.unread_lines,
-                            },
-                            bytes_read,
                         })
+                        .collect();
+                    let selected: Vec<Vec<u8>> = store::select_shard_bodies_sequenced(
+                        shard_bodies,
+                        &sequences,
+                        fts_shard_policy,
+                    );
+                    // ADR-061: a snapshot-source session is indexed as its
+                    // assembled current-state body, so repeated whole-file
+                    // copies cannot inflate the text and deleted turns stay
+                    // out of the searchable index (they remain reachable
+                    // through `read`/`export --include-deleted`). An
+                    // assembly failure is a load failure, never an empty
+                    // document.
+                    let raw: Vec<u8> = match id.split_once('/') {
+                        Some((_machine, session))
+                            if chat_stasher::opencode_records::harness_is_opencode(session) =>
+                        {
+                            chat_stasher::opencode_records::project_session_body(
+                                session,
+                                &selected,
+                                chat_stasher::opencode_records::BodyView::Current,
+                            )
+                            .map_err(|error| {
+                                LoadFailure::new(
+                                    bytes_read,
+                                    anyhow::anyhow!("assembling `{id}`: {error}"),
+                                )
+                            })?
+                        }
+                        _ => selected.into_iter().flatten().collect(),
+                    };
+                    // The shard was read in full before it was handed to the
+                    // extractor, so those bytes are part of what this build read
+                    // whatever comes back (C6). Only a *read* that failed is
+                    // returned as a failure: a shard in a format no reader of
+                    // this build knows is a document state, and it must not put
+                    // the rest of the archive out of reach (W255 C1).
+                    let extracted = chat_stasher::fts::extract_index_document_for(
+                        chat_stasher::fts::harness_of_document_id(id),
+                        &raw,
+                    )
+                    .map_err(|error| LoadFailure::new(bytes_read, error))?;
+                    Ok(chat_stasher::fts::LoadedDoc {
+                        text: chat_stasher::fts::DocText {
+                            // The machine's activity index names the session;
+                            // the shard's own label is the fallback for a
+                            // destination whose activity index is missing.
+                            title: titles.get(id).cloned().unwrap_or(extracted.title),
+                            body: extracted.body,
+                            message_offsets: extracted.message_offsets,
+                            not_indexable: extracted.not_indexable,
+                            unread_lines: extracted.unread_lines,
+                        },
+                        bytes_read,
                     })
-                },
-            );
+                })
+            })();
             match build_result {
                 Ok(stats) => {
                     // `read`, `indexed`, `empty_body`, `bytes_read` and
@@ -13930,27 +13925,6 @@ fn cmd_verify(
             _ => {}
         }
     }
-    // Readers open a pack no index file names only when a snapshot needs it,
-    // so whatever the levels above said, it was not said about those.
-    let unexamined = match store.unexamined_packs(&mk) {
-        Ok((0, _)) => String::new(),
-        Ok((packs, bytes)) => {
-            println!(
-                "[verify] not examined   : {packs} pack(s), {}, that no index file names exist \
-                 (left by a push that is still running or was cut off); their content was not \
-                 examined",
-                fmt_bytes(bytes)
-            );
-            format!(" ({packs} pack(s) that no index names were not examined)")
-        }
-        Err(error) => {
-            println!(
-                "[verify] not examined   : unknown — whether packs exist that no index file names \
-                 could not be established: {error:#}"
-            );
-            " (whether unexamined packs exist is unknown)".to_string()
-        }
-    };
     if !offline {
         reap_remote(&cfg, keep_ssh_masters);
     }
@@ -13962,7 +13936,7 @@ fn cmd_verify(
         }
         ExitCode::from(3)
     } else if failed == 0 {
-        println!("[verify] RESULT         : OK{unexamined}");
+        println!("[verify] RESULT         : OK");
         ExitCode::SUCCESS
     } else {
         println!("[verify] RESULT         : FAILED ({failed} level(s) reported failures)");
