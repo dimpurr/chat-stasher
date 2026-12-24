@@ -15305,39 +15305,6 @@ fn reclaim_plan(
     })
 }
 
-/// Whether a destination survives the loss of the disk that holds the stage
-/// (ADR-067 D3): a network backend, or a local repository on another device.
-/// Anything that cannot be shown to is `false`.
-fn destination_is_off_the_stage_disk(cfg: &StoreConfig, stage: &Path) -> bool {
-    let root = cfg.repo_root.as_str();
-    let service = root.strip_prefix("opendal:");
-    if service.is_some_and(|service| service.starts_with("fs") || service.starts_with("memory")) {
-        return false;
-    }
-    if service.is_some() || root.starts_with("rest:") || root.starts_with("rclone:") {
-        let loopback = |text: &str| {
-            ["localhost", "127.", "[::1]", "0.0.0.0"]
-                .iter()
-                .any(|name| text.contains(name))
-        };
-        return !loopback(root) && !cfg.options.get("endpoint").is_some_and(|e| loopback(e));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let path = root.strip_prefix("local:").unwrap_or(root);
-        match (fs::metadata(path), fs::metadata(stage)) {
-            (Ok(repo), Ok(stage)) => repo.dev() != stage.dev(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = stage;
-        false
-    }
-}
-
 /// What the automatic step is given; tests state all of it.
 struct StageStepEnv<'a> {
     state_dir: PathBuf,
@@ -15352,19 +15319,6 @@ struct StageStepEnv<'a> {
     retire_weekly_unit: &'a dyn Fn(&Config, &Path, &str) -> Result<(), String>,
 }
 
-fn local_date(at_unix: u64) -> String {
-    i64::try_from(at_unix)
-        .ok()
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
-        .map(|at| {
-            at.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
-        // reason: a time outside the calendar has no date to print.
-        .unwrap_or_else(|| "an unreadable date".to_string())
-}
-
 /// The automatic reclaim of one pass's own stage (ADR-067 D3), as the text of
 /// its one output line.
 fn stage_reclaim_step(
@@ -15377,9 +15331,8 @@ fn stage_reclaim_step(
     let warn_over = chat_stasher::stagepolicy::warn_over_bytes(config);
     match chat_stasher::destdiag::stage_shard_body_bytes(stage) {
         Ok(bytes) if bytes > warn_over => line.push_str(&format!(
-            "; warning: the stage holds {} of shard body, over {}",
-            fmt_bytes(bytes),
-            fmt_bytes(warn_over)
+            "; warning: the stage holds {}",
+            chat_stasher::destdiag::size_words(bytes, warn_over)
         )),
         Ok(_) => {}
         Err(e) => line.push_str(&format!("; stage size unknown: {e}")),
@@ -15393,6 +15346,7 @@ fn stage_reclaim_decide_and_run(
     overrides: &ReclaimOverrides,
     env: &StageStepEnv<'_>,
 ) -> String {
+    use chat_stasher::destdiag;
     use chat_stasher::stagepolicy::{self, AutoSource, Due, EffectivePolicy, NotBeforeReason};
 
     let id = match stagepolicy::stage_id(stage) {
@@ -15407,17 +15361,18 @@ fn stage_reclaim_decide_and_run(
         units: &env.units,
         scheduler_readable: env.scheduler_readable,
     });
-    let source = match policy {
-        EffectivePolicy::Auto { source } => source,
-        EffectivePolicy::Off => return "off; nothing is deleted".to_string(),
-        EffectivePolicy::Undecided { .. } => {
-            return "undecided for this stage; nothing is deleted — answer with `chat-stasher \
-                    stage reclaim auto` or `chat-stasher stage reclaim off`"
-                .to_string()
+    let words = destdiag::policy_words(Some(&policy));
+    let source = match &policy {
+        EffectivePolicy::Auto { source } => *source,
+        EffectivePolicy::Off => return format!("{words}; nothing is deleted"),
+        EffectivePolicy::Undecided { why } => {
+            return format!(
+                "{words} ({}); nothing is deleted — `{}` (or `off`) answers it",
+                destdiag::undecided_words(why),
+                destdiag::stage_answer_command(stage)
+            )
         }
-        EffectivePolicy::Invalid { why } => {
-            return format!("stopped by an error in `[stage]` ({why}); nothing is deleted")
-        }
+        EffectivePolicy::Invalid { why } => return destdiag::invalid_stage_words(why),
     };
     let Some(now) = env.now_unix else {
         return "the clock is unusable; nothing is deleted".to_string();
@@ -15440,9 +15395,17 @@ fn stage_reclaim_decide_and_run(
                 NotBeforeReason::Retry => "retrying after an attempt that did not finish",
                 NotBeforeReason::RecordUnreadable => "the record of this stage is unreadable",
             };
-            return format!("auto, next not before {} ({why})", local_date(at));
+            return format!(
+                "{words} · next due {} ({why})",
+                destdiag::next_due_words(Due::NotBefore(at, reason), every, true)
+            );
         }
-        Due::ClockUnusable => return "the clock is unusable; nothing is deleted".to_string(),
+        due @ Due::ClockUnusable => {
+            return format!(
+                "{words} · next due {}; nothing is deleted",
+                destdiag::next_due_words(due, every, true)
+            )
+        }
     }
 
     // Without declared destinations the proof is against the config's own
@@ -15466,14 +15429,16 @@ fn stage_reclaim_decide_and_run(
         Ok(plan) => plan,
         Err(problem) => return format!("waiting: {problem}; nothing is deleted"),
     };
-    if !plan
+    let mut healthy = plan
         .destinations
         .iter()
-        .any(|dest| !dest.health.is_degraded() && (env.off_this_disk)(&dest.cfg, stage))
-    {
-        return "waiting: no healthy destination is off the disk that holds the stage; nothing \
-                is deleted"
-            .to_string();
+        .filter(|dest| !dest.health.is_degraded())
+        .peekable();
+    if healthy.peek().is_none() {
+        return "waiting: no healthy destination to prove against; nothing is deleted".to_string();
+    }
+    if !healthy.any(|dest| (env.off_this_disk)(&dest.cfg, stage)) {
+        return destdiag::no_off_disk_words(stage);
     }
 
     let still_due = |record: &chat_stasher::reclaimstate::StageRecordRead| {
@@ -15629,6 +15594,10 @@ fn reclaim_step_after_pass(stage: &Path, overrides: &ReclaimOverrides) {
             Ok(config) => config,
             Err(e) => return format!("the config cannot be read ({e:#}); nothing is deleted"),
         };
+        #[cfg(test)]
+        if std::env::var_os("CHAT_STASHER_TEST_PANIC_IN_RECLAIM_STEP").is_some() {
+            panic!("synthetic panic in the reclaim step");
+        }
         let (units, scheduler_readable) = read_weekly_units();
         let retire = |config: &Config, stage: &Path, id: &str| {
             record_auto_for_stage(config, stage, id)?;
@@ -15654,7 +15623,7 @@ fn reclaim_step_after_pass(stage: &Path, overrides: &ReclaimOverrides) {
                 units,
                 scheduler_readable,
                 now_unix: unix_now_secs(),
-                off_this_disk: &destination_is_off_the_stage_disk,
+                off_this_disk: &chat_stasher::stagepolicy::destination_is_off_the_stage_disk,
                 timing: chat_stasher::stagelock::LockTiming::default(),
                 retire_weekly_unit: &retire,
             },
@@ -23719,7 +23688,12 @@ fn cmd_status(
     // code, which this command documents as "is the timer healthy" — a
     // destination that cannot be reached is a fact about coverage, and
     // `doctor` is the command that fails on it.
-    for alert in dest_reconciliation(&config, &info).all_alerts() {
+    let reconciled = dest_reconciliation(&config, &info);
+    // ADR-067 D7: the stage's policy, alarm or not; nothing without a stage.
+    for line in chat_stasher::destdiag::stage_lines(&reconciled) {
+        eprintln!("{line}");
+    }
+    for alert in reconciled.all_alerts() {
         eprintln!("{}", alert.sentence);
         if let Some(fix) = &alert.fix {
             eprintln!("    fix: {fix}");

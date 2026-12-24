@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Config, StageReclaimChoice};
 use crate::reclaimstate::{StageOutcome, StageRecordRead};
+use crate::store::StoreConfig;
 
 /// `stage.reclaim_every_days` when the key is absent.
 pub const DEFAULT_RECLAIM_EVERY_DAYS: u64 = 7;
@@ -105,6 +106,52 @@ fn same_directory(a: &Path, b: &Path) -> bool {
 /// `[stage] path` names that very directory.
 pub fn config_covers_stage(config: &Config, id: &str) -> bool {
     table_path(config).is_some_and(|path| stage_id(&path).is_ok_and(|named| named == id))
+}
+
+/// Whether a destination survives the loss of the disk that holds the stage
+/// (ADR-067 D3): a network service at an address that is not loopback, or a
+/// local repository on another device. Anything that cannot be shown to is
+/// `false`.
+///
+/// A local path is stat'ed, a mounted one too; a read path that must not touch
+/// mounted storage asks [`crate::store::repository_is_local`] first.
+pub fn destination_is_off_the_stage_disk(cfg: &StoreConfig, stage: &Path) -> bool {
+    let root = cfg.repo_root.as_str();
+    let service = root.strip_prefix("opendal:");
+    if service.is_some_and(|service| service.starts_with("fs") || service.starts_with("memory")) {
+        return false;
+    }
+    if is_network_repository(cfg) {
+        let loopback = |text: &str| {
+            ["localhost", "127.", "[::1]", "0.0.0.0"]
+                .iter()
+                .any(|name| text.contains(name))
+        };
+        return !loopback(root) && !cfg.options.get("endpoint").is_some_and(|e| loopback(e));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path = root.strip_prefix("local:").unwrap_or(root);
+        match (std::fs::metadata(path), std::fs::metadata(stage)) {
+            (Ok(repo), Ok(stage)) => repo.dev() != stage.dev(),
+            _ => false,
+        }
+    }
+    // A build that cannot compare devices never counts a local repository as
+    // off the disk.
+    #[cfg(not(unix))]
+    {
+        let _ = stage;
+        false
+    }
+}
+
+/// Whether the repository string names a service rather than a path.
+pub fn is_network_repository(cfg: &StoreConfig) -> bool {
+    ["opendal:", "rest:", "rclone:"]
+        .iter()
+        .any(|scheme| cfg.repo_root.starts_with(scheme))
 }
 
 /// Whether the scheduler has the unit loaded (launchd) or enabled (systemd).

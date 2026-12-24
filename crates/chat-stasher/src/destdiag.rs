@@ -533,18 +533,7 @@ impl StageFacts {
 
     /// The one sentence every surface prints about this stage.
     fn line(&self, size: &StageCapFact) -> String {
-        let policy = match &self.policy {
-            None => "not decided yet (the stage does not exist)".to_string(),
-            Some(EffectivePolicy::Auto {
-                source: AutoSource::Config,
-            }) => "auto (set in the config)".to_string(),
-            Some(EffectivePolicy::Auto {
-                source: AutoSource::WeeklyTimer { .. },
-            }) => "auto (from the weekly timer)".to_string(),
-            Some(EffectivePolicy::Off) => "off (set in the config)".to_string(),
-            Some(EffectivePolicy::Undecided { .. }) => "undecided".to_string(),
-            Some(EffectivePolicy::Invalid { .. }) => "stopped by a `[stage]` error".to_string(),
-        };
+        let policy = policy_words(self.policy.as_ref());
         let last = match (&self.record, self.last_reclaim_unix()) {
             (StageRecordRead::Unreadable(_), _) => "unknown".to_string(),
             (_, Some(at)) => date(at),
@@ -552,22 +541,14 @@ impl StageFacts {
         };
         let next = match self.next_due() {
             None => "none".to_string(),
-            Some(Due::Now) => "now (the next backup run)".to_string(),
-            Some(Due::NotBefore(_, NotBeforeReason::RecordUnreadable)) => "unknown".to_string(),
-            Some(Due::NotBefore(_, NotBeforeReason::FirstSeen))
-                if self.present().and_then(|r| r.first_seen_unix).is_none() =>
-            {
-                format!("{} day(s) after the next backup run", self.every_days)
-            }
-            Some(Due::NotBefore(at, _)) => date(at),
-            Some(Due::ClockUnusable) => "unknown (the clock is unusable)".to_string(),
+            Some(due) => next_due_words(
+                due,
+                self.every_days,
+                self.present().and_then(|r| r.first_seen_unix).is_some(),
+            ),
         };
         let size = match size {
-            StageCapFact::Measured { bytes, cap } => format!(
-                "{} of shard body (warns over {})",
-                fmt_bytes(*bytes),
-                fmt_bytes(*cap)
-            ),
+            StageCapFact::Measured { bytes, cap } => size_words(*bytes, *cap),
             _ => "size unknown".to_string(),
         };
         format!(
@@ -575,6 +556,96 @@ impl StageFacts {
             self.path.display()
         )
     }
+}
+
+// The words every surface, the run-once line included, uses about a stage's
+// policy (ADR-067 D7).
+
+/// The policy and where it comes from. `None`: there is no stage to judge yet.
+pub fn policy_words(policy: Option<&EffectivePolicy>) -> &'static str {
+    match policy {
+        None => "not decided yet (the stage does not exist)",
+        Some(EffectivePolicy::Auto {
+            source: AutoSource::Config,
+        }) => "auto (set in the config)",
+        Some(EffectivePolicy::Auto {
+            source: AutoSource::WeeklyTimer { .. },
+        }) => "auto (from the weekly timer)",
+        Some(EffectivePolicy::Off) => "off (set in the config)",
+        Some(EffectivePolicy::Undecided { .. }) => "undecided",
+        Some(EffectivePolicy::Invalid { .. }) => "stopped by a `[stage]` error",
+    }
+}
+
+/// When an `auto` stage is next due. `first_seen_recorded` is whether the
+/// seven days have already started counting.
+pub fn next_due_words(due: Due, every_days: u64, first_seen_recorded: bool) -> String {
+    match due {
+        Due::Now => "now (the next backup run)".to_string(),
+        Due::NotBefore(_, NotBeforeReason::RecordUnreadable) => "unknown".to_string(),
+        Due::NotBefore(_, NotBeforeReason::FirstSeen) if !first_seen_recorded => {
+            format!("{every_days} day(s) after the next backup run")
+        }
+        Due::NotBefore(at, _) => date(at),
+        Due::ClockUnusable => "unknown (the clock is unusable)".to_string(),
+    }
+}
+
+/// The stage's size against its warning threshold.
+pub fn size_words(bytes: u64, cap: u64) -> String {
+    format!(
+        "{} of shard body (warns over {})",
+        fmt_bytes(bytes),
+        fmt_bytes(cap)
+    )
+}
+
+pub fn invalid_stage_words(why: &str) -> String {
+    format!("[stage] {why}: nothing is reclaimed until this is fixed; the backup still runs")
+}
+
+pub fn undecided_words(why: &UndecidedWhy) -> String {
+    match why {
+        UndecidedWhy::NoWeeklyUnit => {
+            "no answer is in the config and there is no weekly reclaim job".to_string()
+        }
+        UndecidedWhy::UnitNamesAnotherStage => {
+            "the weekly reclaim job names another stage".to_string()
+        }
+        UndecidedWhy::UnitDoesNotApply => {
+            "the weekly reclaim job runs without `--apply`".to_string()
+        }
+        UndecidedWhy::UnitNotActive => {
+            "the weekly reclaim job's file is there and the job is not loaded or enabled"
+                .to_string()
+        }
+        UndecidedWhy::UnitActivityUnknown => {
+            "whether the weekly reclaim job is loaded could not be asked".to_string()
+        }
+        UndecidedWhy::UnitUnreadable(why) => {
+            format!("the weekly reclaim job cannot be read: {why}")
+        }
+        UndecidedWhy::SchedulerUnreadable => {
+            "this build cannot read this platform's scheduler".to_string()
+        }
+        UndecidedWhy::ConfigDoesNotNameThisStage => {
+            "`[stage] reclaim` is written and `[stage] path` does not name this stage".to_string()
+        }
+    }
+}
+
+/// The command that answers an undecided stage.
+pub fn stage_answer_command(path: &Path) -> String {
+    format!("chat-stasher stage reclaim auto --stage {}", path.display())
+}
+
+pub fn no_off_disk_words(path: &Path) -> String {
+    format!(
+        "[stage] no destination holds a copy off the disk that holds the stage at {}, so the \
+         automatic reclaim waits and deletes nothing — add a remote destination or one on \
+         another disk",
+        path.display()
+    )
 }
 
 /// How far past due an `auto` stage may run before it is an alarm.
@@ -1140,42 +1211,13 @@ fn no_off_disk_copy(config: &Config, rows: &[DestinationFacts], stage: &Path) ->
         })
 }
 
-/// Whether `cfg` names a repository that would be lost with the stage's disk:
-/// a loopback service, this machine's own filesystem through opendal, or a
-/// local path on the stage's device. A path under a mount root is not read.
+/// The reclaim's own off-disk rule, read the other way. Mounted storage is not
+/// stat'ed from a report (a stale share hangs), so it keeps this quiet.
 fn on_the_stage_disk(cfg: &crate::store::StoreConfig, stage: &Path) -> bool {
-    let root = cfg.repo_root.as_str();
-    let service = root.strip_prefix("opendal:");
-    if service.is_some_and(|service| service.starts_with("fs") || service.starts_with("memory")) {
-        return true;
-    }
-    if service.is_some() || root.starts_with("rest:") || root.starts_with("rclone:") {
-        let loopback = |text: &str| {
-            ["localhost", "127.", "[::1]", "0.0.0.0"]
-                .iter()
-                .any(|name| text.contains(name))
-        };
-        return loopback(root) || cfg.options.get("endpoint").is_some_and(|e| loopback(e));
-    }
-    if !crate::store::repository_is_local(cfg) {
+    if !stagepolicy::is_network_repository(cfg) && !crate::store::repository_is_local(cfg) {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let path = root.strip_prefix("local:").unwrap_or(root);
-        match (std::fs::metadata(path), std::fs::metadata(stage)) {
-            (Ok(repo), Ok(stage)) => repo.dev() == stage.dev(),
-            _ => false,
-        }
-    }
-    // A build that cannot compare devices never counts a local repository as
-    // off the disk, so the reclaim waits and this says so.
-    #[cfg(not(unix))]
-    {
-        let _ = stage;
-        true
-    }
+    !stagepolicy::destination_is_off_the_stage_disk(cfg, stage)
 }
 
 /// The record an older build kept for the whole machine, for when no stage
@@ -2417,9 +2459,7 @@ fn word_stage(
             fix,
         })
     };
-    let invalid = |why: &str| {
-        format!("[stage] {why}: nothing is reclaimed until this is fixed; the backup still runs")
-    };
+    let invalid = invalid_stage_words;
     let facts = match stage {
         StageRetention::Stage(facts) => facts,
         StageRetention::BadPath { why } => return say(Severity::Red, invalid(why), None),
@@ -2460,34 +2500,7 @@ fn word_stage(
             if !matches!(facts.path.join(crate::store::SESSIONS_DIR).try_exists(), Ok(false))
                 && !matches!(stage_shard_body_bytes(&facts.path), Ok(0)) =>
         {
-            let why = match why {
-                UndecidedWhy::NoWeeklyUnit => {
-                    "no answer is in the config and there is no weekly reclaim job".to_string()
-                }
-                UndecidedWhy::UnitNamesAnotherStage => {
-                    "the weekly reclaim job names another stage".to_string()
-                }
-                UndecidedWhy::UnitDoesNotApply => {
-                    "the weekly reclaim job runs without `--apply`".to_string()
-                }
-                UndecidedWhy::UnitNotActive => {
-                    "the weekly reclaim job's file is there and the job is not loaded or enabled"
-                        .to_string()
-                }
-                UndecidedWhy::UnitActivityUnknown => {
-                    "whether the weekly reclaim job is loaded could not be asked".to_string()
-                }
-                UndecidedWhy::UnitUnreadable(why) => {
-                    format!("the weekly reclaim job cannot be read: {why}")
-                }
-                UndecidedWhy::SchedulerUnreadable => {
-                    "this build cannot read this platform's scheduler".to_string()
-                }
-                UndecidedWhy::ConfigDoesNotNameThisStage => {
-                    "`[stage] reclaim` is written and `[stage] path` does not name this stage"
-                        .to_string()
-                }
-            };
+            let why = undecided_words(why);
             say(
                 Severity::Yellow,
                 format!(
@@ -2496,8 +2509,8 @@ fn word_stage(
                      reclaim deletes only what the archive is proven to hold"
                 ),
                 Some(format!(
-                    "chat-stasher stage reclaim auto --stage {path}   # or `off` to keep \
-                     everything"
+                    "{}   # or `off` to keep everything",
+                    stage_answer_command(&facts.path)
                 )),
             );
         }
@@ -2550,15 +2563,7 @@ fn word_stage(
         }
     }
     if facts.no_off_disk_copy {
-        say(
-            Severity::Yellow,
-            format!(
-                "[stage] no destination holds a copy off the disk that holds the stage at {path}, \
-                 so the automatic reclaim waits and deletes nothing — add a remote destination \
-                 or one on another disk"
-            ),
-            None,
-        );
+        say(Severity::Yellow, no_off_disk_words(&facts.path), None);
     }
     let owed = facts
         .present()

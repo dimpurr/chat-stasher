@@ -134,7 +134,12 @@ impl Box_ {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_chat-stasher"))
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_chat-stasher"));
+        command
             .args(args)
             .env("HOME", self.path("home"))
             .env("USERPROFILE", self.path("home"))
@@ -150,9 +155,8 @@ impl Box_ {
             .env("CHAT_STASHER_REGISTRY", self.path("registry.json"))
             .env("CHAT_STASHER_LAUNCHCTL", self.path("scheduler"))
             .env("CHAT_STASHER_SYSTEMCTL", self.path("scheduler"))
-            .env("CHAT_STASHER_LAUNCHD_DOMAIN", "gui/test")
-            .output()
-            .unwrap()
+            .env("CHAT_STASHER_LAUNCHD_DOMAIN", "gui/test");
+        command
     }
 
     /// One pass as a script calls it: no `--stage`.
@@ -278,7 +282,10 @@ fn a_script_calling_run_once_reclaims_when_due_and_the_archive_stays_whole() {
     sandbox.seal("{\"n\":1}");
     let mut source = fs::read(&sandbox.shards()[0].1).unwrap();
     let line = sandbox.pass();
-    assert!(line.starts_with("auto, next not before "), "{line}");
+    assert!(
+        line.starts_with("auto (set in the config) · next due "),
+        "{line}"
+    );
     assert_eq!(sandbox.shards().len(), 1);
 
     sandbox.make_due();
@@ -291,7 +298,10 @@ fn a_script_calling_run_once_reclaims_when_due_and_the_archive_stays_whole() {
     assert_eq!(sandbox.shards()[0].0, 2, "no sequence is reused");
     source.extend(fs::read(&sandbox.shards()[0].1).unwrap());
     let line = sandbox.pass();
-    assert!(line.starts_with("auto, next not before "), "{line}");
+    assert!(
+        line.starts_with("auto (set in the config) · next due "),
+        "{line}"
+    );
     assert_eq!(sandbox.archived_sha256(), sha(&source));
 }
 
@@ -306,7 +316,7 @@ fn a_repository_on_the_stages_disk_is_never_the_only_proof() {
     let line = sandbox.pass();
     #[cfg(unix)]
     assert!(
-        line.starts_with("waiting: no healthy destination is off the disk"),
+        line.starts_with("[stage] no destination holds a copy off the disk"),
         "{line}"
     );
     assert_eq!(sandbox.shards().len(), 1, "{line}");
@@ -353,7 +363,9 @@ fn a_loaded_weekly_job_means_auto_and_is_replaced_after_the_first_deletion() {
     assert!(config.contains("reclaim = \"auto\""), "{config}");
     let log = fs::read_to_string(sandbox.path("scheduler.log")).unwrap();
     assert!(log.contains("bootout") || log.contains("disable"), "{log}");
-    assert!(sandbox.pass().starts_with("auto, next not before "));
+    assert!(sandbox
+        .pass()
+        .starts_with("auto (set in the config) · next due "));
 }
 
 #[test]
@@ -387,7 +399,7 @@ fn stage_reclaim_records_the_answer_the_next_pass_reads() {
     assert!(sandbox.pass().starts_with("off"));
     let out = sandbox.run(&["stage", "reclaim", "auto"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    assert!(sandbox.pass().starts_with("auto, "));
+    assert!(sandbox.pass().starts_with("auto (set in the config)"));
 }
 
 #[test]
@@ -605,4 +617,108 @@ fn a_blocked_reclaim_leaves_the_pass_and_the_old_record_as_they_were() {
     ));
     assert_eq!(sandbox.shards().len(), 1);
     assert_eq!(fs::read(&old).unwrap(), before);
+}
+
+/// D5: a `dest-init` still running holds the stage, so a reclaim that has its
+/// proof deletes nothing. The destination is a listener that never answers.
+#[test]
+fn a_dest_init_in_progress_defers_a_delete() {
+    use chat_stasher::stagereclaim::{self, LockedRequest, NamedStore};
+
+    let sandbox = Box_::new();
+    sandbox.write_config(Some(""));
+    sandbox.seal("{\"n\":1}");
+    sandbox.pass();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let mut config = fs::read_to_string(sandbox.config_file()).unwrap();
+    config.push_str(&format!(
+        "[destinations.slow]\nrepo = 'opendal:s3'\nkey_file = '{}'\n\
+         [destinations.slow.options]\nendpoint = 'http://{}'\nbucket = 'b'\nregion = 'auto'\n\
+         access_key_id = 'synthetic'\nsecret_access_key = 'synthetic'\n",
+        sandbox.path("key-slow.json").display(),
+        server.local_addr().unwrap()
+    ));
+    fs::write(sandbox.config_file(), config).unwrap();
+    let mut dest_init = sandbox
+        .command(&[
+            "dest-init",
+            "--destination",
+            "slow",
+            "--machine",
+            MACHINE,
+            "--stage",
+            sandbox.stage().to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Connected and unanswered: it is under way.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let connection = loop {
+        match server.accept() {
+            Ok(connection) => break Some(connection),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let stage = sandbox.stage();
+    let state = sandbox.state();
+    let destinations = vec![NamedStore {
+        name: "default".to_string(),
+        cfg: sandbox.repo(),
+        health: chat_stasher::destdiag::DestinationHealth::Healthy,
+    }];
+    let reclaim = || {
+        stagereclaim::reclaim_stage_locked(LockedRequest {
+            stage: &stage,
+            destinations: &destinations,
+            apply: true,
+            mirror: None,
+            state_dir: &state,
+            legacy_owner: None,
+            sealed_before: None,
+            timing: chat_stasher::stagelock::LockTiming {
+                wait: Duration::from_millis(200),
+                poll: Duration::from_millis(20),
+            },
+            still_due: None,
+        })
+        .unwrap()
+        .outcome
+    };
+    let during = reclaim();
+    let kept = sandbox.shards().len();
+    dest_init.kill().unwrap();
+    dest_init.wait().unwrap();
+    assert!(
+        connection.is_some(),
+        "dest-init never reached the destination"
+    );
+    assert_eq!(
+        (during, kept),
+        (chat_stasher::reclaimstate::StageOutcome::Deferred, 1)
+    );
+    // The control: with it gone the same reclaim deletes.
+    assert_eq!(reclaim(), chat_stasher::reclaimstate::StageOutcome::Ok);
+    assert!(sandbox.shards().is_empty());
+}
+
+#[test]
+fn status_prints_the_stage_line_only_where_there_is_a_stage() {
+    let sandbox = Box_::new();
+    sandbox.write_config(Some("reclaim = 'off'"));
+    let out = sandbox.run(&["status"]);
+    let line = format!(
+        "[stage] {}: reclaim off (set in the config)",
+        sandbox.stage().display()
+    );
+    assert!(text(&out).contains(&line), "{}", text(&out));
+    fs::write(sandbox.config_file(), "[sources]\n").unwrap();
+    let out = sandbox.run(&["status"]);
+    assert!(!text(&out).contains("[stage]"), "{}", text(&out));
 }

@@ -230,7 +230,10 @@ fn nothing_is_deleted_on_the_day_the_policy_is_first_seen_and_it_is_when_due() {
     rig.pushed_at("a", start - 60);
     for days in [0, 3, 6] {
         let line = rig.step(&config, start + days * DAY);
-        assert!(line.starts_with("auto, next not before "), "{line}");
+        assert!(
+            line.starts_with("auto (set in the config) · next due "),
+            "{line}"
+        );
         assert_eq!(rig.shards(), 1);
     }
     rig.pushed_at("a", start + 8 * DAY - 60);
@@ -308,7 +311,7 @@ fn upgrade_matrix_without_consent_deletes_nothing() {
     typo.stage_error = Some("unknown value".to_string());
     for line in rig.passes(&typo, &[active], true) {
         assert!(
-            line.starts_with("stopped by an error in `[stage]`"),
+            line.starts_with("[stage] unknown value: nothing is reclaimed"),
             "{line}"
         );
     }
@@ -355,7 +358,7 @@ fn a_repository_on_the_stages_own_disk_waits() {
     rig.off_disk.set(false);
     let line = rig.step(&config, now);
     assert!(
-        line.starts_with("waiting: no healthy destination is off the disk"),
+        line.starts_with("[stage] no destination holds a copy off the disk"),
         "{line}"
     );
     assert_eq!(rig.shards(), 1);
@@ -371,7 +374,7 @@ fn what_counts_as_off_the_stages_disk() {
         ..rig.cfg("a")
     };
     #[cfg(unix)]
-    assert!(!destination_is_off_the_stage_disk(&rig.cfg("a"), &stage));
+    assert!(!chat_stasher::stagepolicy::destination_is_off_the_stage_disk(&rig.cfg("a"), &stage));
     for root in [
         "opendal:fs",
         "opendal:memory",
@@ -379,15 +382,15 @@ fn what_counts_as_off_the_stages_disk() {
         "/nowhere/at/all",
     ] {
         assert!(
-            !destination_is_off_the_stage_disk(&with(root), &stage),
+            !chat_stasher::stagepolicy::destination_is_off_the_stage_disk(&with(root), &stage),
             "{root}"
         );
     }
     let mut sftp = with("opendal:sftp");
-    assert!(destination_is_off_the_stage_disk(&sftp, &stage));
+    assert!(chat_stasher::stagepolicy::destination_is_off_the_stage_disk(&sftp, &stage));
     sftp.options
         .insert("endpoint".to_string(), "ssh://u@localhost:22".to_string());
-    assert!(!destination_is_off_the_stage_disk(&sftp, &stage));
+    assert!(!chat_stasher::stagepolicy::destination_is_off_the_stage_disk(&sftp, &stage));
 }
 
 #[test]
@@ -511,4 +514,98 @@ fn a_weekly_unit_that_cannot_be_retired_is_left_in_place_and_said() {
         line.ends_with("the weekly reclaim job is left in place: synthetic refusal"),
         "{line}"
     );
+}
+
+const CHILD: &str = "CHAT_STASHER_TEST_RUN_ONCE_CHILD";
+
+/// Run only as the child of the test below: one real `run-once` of this build.
+#[test]
+fn run_once_child() {
+    let Some(stage) = std::env::var_os(CHILD) else {
+        return;
+    };
+    let code = cmd_run_once(
+        Path::new(&stage),
+        Some(MACHINE.to_string()),
+        store::DEFAULT_SHARD_BUCKET_CAP,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        true,
+    );
+    println!("\nCHILD_EXIT_SUCCESS={}", code == ExitCode::SUCCESS);
+}
+
+#[test]
+fn a_panic_in_the_reclaim_step_leaves_the_pass_as_it_was() {
+    let mut outcomes = Vec::new();
+    for panic in [false, true] {
+        let rig = Rig::new();
+        let config = rig.root().join("config/chat-stasher");
+        fs::create_dir_all(&config).unwrap();
+        // One repository named the old way: `run-once` needs no --destination.
+        let cfg = rig.cfg("a");
+        fs::write(
+            config.join("config.toml"),
+            format!(
+                "push_only_if_changed = false\nrustic_repo = '{}'\nrustic_key_file = '{}'\n\
+                 rustic_no_cache = true\n[sources]\n[stage]\npath = '{}'\nreclaim = 'auto'\n",
+                cfg.repo_root,
+                cfg.key_file.display(),
+                rig.stage().display()
+            ),
+        )
+        .unwrap();
+        let registry = rig.root().join("registry.json");
+        fs::write(
+            &registry,
+            r#"{"schema_version":1,"generated":"synthetic","harnesses":[]}"#,
+        )
+        .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "stage_reclaim_step_tests::run_once_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, rig.stage())
+            .env("HOME", rig.root().join("home"))
+            .env("USERPROFILE", rig.root().join("home"))
+            .env("XDG_CONFIG_HOME", rig.root().join("config"))
+            .env("XDG_DATA_HOME", rig.root().join("data"))
+            .env("XDG_STATE_HOME", rig.root().join("xdg-state"))
+            .env("XDG_CACHE_HOME", rig.root().join("cache"))
+            .env(
+                test_support::RUSTIC_CACHE_DIR_ENV,
+                test_support::rustic_cache_root(rig.root()),
+            )
+            .env("CHAT_STASHER_REGISTRY", &registry);
+        if panic {
+            child.env("CHAT_STASHER_TEST_PANIC_IN_RECLAIM_STEP", "1");
+        }
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.contains("stage reclaim: stopped by an unexpected panic"),
+            panic,
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("CHILD_EXIT_SUCCESS=true"), "{stdout}");
+        let state = rig.root().join("data/chat-stasher/state");
+        let chat_stasher::runstate::RunStateRead::Present(run) =
+            chat_stasher::runstate::load(&state)
+        else {
+            panic!("no run state");
+        };
+        assert_eq!(rig.shards(), 1);
+        outcomes.push((run.outcome, run.failed_step));
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+    assert_eq!(outcomes[0].0, chat_stasher::runstate::RunOutcome::Completed);
 }
