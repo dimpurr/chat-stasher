@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::config::{Config, DEFAULT_BACKUP_INTERVAL_SECS};
+use crate::stagepolicy::{UnitActivity, WeeklyUnit};
 
 pub const LAUNCHD_LABEL: &str = "com.chat-stasher.run-once";
 pub const SYSTEMD_SERVICE: &str = "chat-stasher-run-once.service";
@@ -1243,6 +1244,153 @@ pub fn installed_reclaim_units(format: Format, home: &Path) -> Vec<UnitObservati
     })
 }
 
+/// The scheduler manager a read-only probe runs, honouring the environment
+/// override the installer and the tests inject through.
+pub fn scheduler_tool(format: Format) -> PathBuf {
+    let (variable, default) = match format {
+        Format::Launchd => ("CHAT_STASHER_LAUNCHCTL", "launchctl"),
+        Format::Systemd => ("CHAT_STASHER_SYSTEMCTL", "systemctl"),
+    };
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
+}
+
+/// The installed weekly reclaim unit as the retention policy judges it
+/// (ADR-067 D2): the stage it names, whether it applies, its override flags,
+/// and whether the scheduler has it loaded or enabled now. Read-only. An empty
+/// list means no unit file; a file that cannot be interpreted is a unit marked
+/// unreadable, and a probe that gives no answer is `Unknown`.
+pub fn weekly_units(format: Format, home: &Path, tool: &Path) -> Vec<WeeklyUnit> {
+    let observed = installed_reclaim_units(format, home);
+    if observed.is_empty() {
+        return Vec::new();
+    }
+    let activity = weekly_activity(format, tool);
+    let dir = install_dir(format, home);
+    observed
+        .into_iter()
+        .map(|unit| {
+            let words = fs::read_to_string(dir.join(&unit.file))
+                .map_err(|error| format!("the unit file could not be read: {error}"))
+                .and_then(|text| match format {
+                    Format::Launchd => launchd_command_words(&text),
+                    Format::Systemd => systemd_command_words(&text),
+                });
+            let why = match words {
+                Ok(words) if words.iter().any(|word| word == "reclaim-stage") => {
+                    return WeeklyUnit::from_command_tokens(&unit.file, &words, activity);
+                }
+                Ok(_) => "its command does not run reclaim-stage".to_string(),
+                Err(why) => why,
+            };
+            WeeklyUnit {
+                unreadable: Some(why),
+                file: unit.file,
+                activity,
+                ..WeeklyUnit::default()
+            }
+        })
+        .collect()
+}
+
+/// The command a plist's `ProgramArguments` runs, as separate words. A
+/// `sh -c` job holds one shell line, which is split the way `sh` would.
+fn launchd_command_words(text: &str) -> std::result::Result<Vec<String>, String> {
+    let arguments = text
+        .split_once("<key>ProgramArguments</key>")
+        .and_then(|(_, rest)| rest.split_once("</array>"))
+        .map(|(array, _)| collect_xml_strings(array))
+        .filter(|arguments| !arguments.is_empty())
+        .ok_or_else(|| "the plist has no readable ProgramArguments".to_string())?;
+    Ok(match arguments.as_slice() {
+        [_, flag, line] if flag == "-c" => shell_tokens(line),
+        _ => arguments,
+    })
+}
+
+/// The words of a unit's `ExecStart=` line, with the escapes
+/// [`systemd_quote_arg`] writes undone.
+fn systemd_command_words(text: &str) -> std::result::Result<Vec<String>, String> {
+    let line = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ExecStart="))
+        .ok_or_else(|| "the unit declares no ExecStart line".to_string())?;
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+            '%' if chars.peek() == Some(&'%') => {
+                chars.next();
+                word.get_or_insert_with(String::new).push('%');
+            }
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(ch);
+                word.get_or_insert_with(String::new);
+            }
+            c if quote == Some(c) => quote = None,
+            c if quote.is_none() && c.is_whitespace() => words.extend(word.take()),
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    Ok(words)
+}
+
+/// Whether the scheduler has the weekly job loaded (launchd) or its timer
+/// enabled (systemd). Anything that is not a clear yes or no is `Unknown`.
+fn weekly_activity(format: Format, tool: &Path) -> UnitActivity {
+    match format {
+        Format::Launchd => {
+            let Some(domain) = probe_domain() else {
+                return UnitActivity::Unknown;
+            };
+            let status = Command::new(tool)
+                .arg("print")
+                .arg(format!("{domain}/{LAUNCHD_LABEL_RECLAIM_STAGE}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match status {
+                Ok(status) if status.success() => UnitActivity::Active,
+                // launchctl's "could not find service".
+                Ok(status) if status.code() == Some(113) => UnitActivity::Inactive,
+                _ => UnitActivity::Unknown,
+            }
+        }
+        Format::Systemd => {
+            let output = Command::new(tool)
+                .args(["--user", "is-enabled", SYSTEMD_TIMER_RECLAIM_STAGE])
+                .stderr(Stdio::null())
+                .output();
+            match output {
+                Ok(output) if output.status.success() => UnitActivity::Active,
+                Ok(output) => match String::from_utf8_lossy(&output.stdout).trim() {
+                    "disabled" | "masked" | "masked-runtime" | "linked" | "not-found" => {
+                        UnitActivity::Inactive
+                    }
+                    _ => UnitActivity::Unknown,
+                },
+                Err(_) => UnitActivity::Unknown,
+            }
+        }
+    }
+}
+
+/// The launchd domain of this login, or `None` when it cannot be resolved.
+fn probe_domain() -> Option<String> {
+    if let Some(domain) = std::env::var_os("CHAT_STASHER_LAUNCHD_DOMAIN") {
+        return Some(domain.to_string_lossy().into_owned());
+    }
+    let output = Command::new("id").arg("-u").output().ok()?;
+    let uid = String::from_utf8(output.stdout).ok()?;
+    let uid = uid.trim();
+    (output.status.success() && !uid.is_empty()).then(|| format!("gui/{uid}"))
+}
+
 /// The files under the format's install directory whose names `relevant`
 /// accepts, each parsed as that format's unit file.
 fn installed_units(
@@ -2462,6 +2610,124 @@ mod tests {
     /// ever reached the machine's own launchd would find nothing rather than
     /// unload something.
     const TEST_DOMAIN: &str = "gui/test";
+
+    /// A fake scheduler that answers every probe with `stdout` and `code`.
+    #[cfg(unix)]
+    fn scheduler_saying(dir: &Path, stdout: &str, code: i32) -> PathBuf {
+        let script = dir.join("scheduler");
+        crate::test_support::plant_executable(
+            &script,
+            &format!("#!/bin/sh\necho '{stdout}'\nexit {code}\n"),
+        );
+        script
+    }
+
+    fn plant_weekly(format: Format, home: &Path, stage: &Path, args: &ReclaimStageArgs) {
+        let files = render(
+            Unit::ReclaimStage,
+            format,
+            Path::new("/usr/local/bin/chat-stasher"),
+            stage,
+            3600,
+            &RunOnceArgs::default(),
+            args,
+            home,
+        );
+        let dir = install_dir(format, home);
+        fs::create_dir_all(&dir).expect("create the unit directory");
+        for file in files {
+            fs::write(dir.join(file.name), file.content).expect("write the unit");
+        }
+    }
+
+    /// L1: what the renderer writes, the reader reads back exactly, in both
+    /// formats and for a path that needs every kind of quoting. Unix only: the
+    /// fake scheduler is a shell script, and this build reads no scheduler on
+    /// Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_rendered_weekly_unit_reads_back_its_stage_apply_and_overrides() {
+        for format in [Format::Launchd, Format::Systemd] {
+            let temp = tempfile::tempdir().expect("create test directory");
+            let stage = temp.path().join("my stage's 100% \\ \"own\" & <co>");
+            fs::create_dir(&stage).expect("create the stage");
+            let tool = scheduler_saying(temp.path(), "enabled", 0);
+            plant_weekly(format, temp.path(), &stage, &ReclaimStageArgs::default());
+            let units = weekly_units(format, temp.path(), &tool);
+            assert_eq!(units.len(), 1, "{format:?}: {units:?}");
+            assert_eq!(
+                units[0].stage.as_deref(),
+                Some(stage.as_path()),
+                "{format:?}"
+            );
+            assert_eq!(
+                units[0].stage_id,
+                crate::stagepolicy::stage_id(&stage).ok(),
+                "{format:?}"
+            );
+            assert!(units[0].apply, "{format:?}");
+            assert!(units[0].overrides.is_empty(), "{format:?}");
+            assert_eq!(units[0].activity, UnitActivity::Active, "{format:?}");
+            assert_eq!(units[0].unreadable, None, "{format:?}");
+
+            let args = ReclaimStageArgs {
+                repo: Some("/elsewhere".to_string()),
+                ..ReclaimStageArgs::default()
+            };
+            plant_weekly(format, temp.path(), &stage, &args);
+            let units = weekly_units(format, temp.path(), &tool);
+            assert_eq!(units[0].overrides, ["--repo"], "{format:?}");
+        }
+    }
+
+    /// L1: only a clear yes is `Active`; a probe with no answer is `Unknown`,
+    /// never either answer. Unix only, for the reason above.
+    #[cfg(unix)]
+    #[test]
+    fn a_weekly_units_activity_is_what_the_scheduler_answered() {
+        use UnitActivity::*;
+        for (format, stdout, code, expected) in [
+            (Format::Launchd, "", 0, Active),
+            (Format::Launchd, "", 113, Inactive),
+            (Format::Launchd, "", 5, Unknown),
+            (Format::Systemd, "enabled", 0, Active),
+            (Format::Systemd, "disabled", 1, Inactive),
+            (Format::Systemd, "", 1, Unknown),
+        ] {
+            let temp = tempfile::tempdir().expect("create test directory");
+            plant_weekly(
+                format,
+                temp.path(),
+                temp.path(),
+                &ReclaimStageArgs::default(),
+            );
+            let tool = scheduler_saying(temp.path(), stdout, code);
+            let units = weekly_units(format, temp.path(), &tool);
+            assert_eq!(units[0].activity, expected, "{format:?} {stdout} {code}");
+            let missing = weekly_units(format, temp.path(), &temp.path().join("absent"));
+            assert_eq!(missing[0].activity, Unknown, "{format:?}");
+        }
+    }
+
+    /// L1: a unit that is there and says nothing usable is not "no unit".
+    #[test]
+    fn a_weekly_unit_that_cannot_be_interpreted_is_unreadable_not_absent() {
+        for format in [Format::Launchd, Format::Systemd] {
+            let temp = tempfile::tempdir().expect("create test directory");
+            let tool = temp.path().join("absent");
+            assert!(weekly_units(format, temp.path(), &tool).is_empty());
+            let dir = install_dir(format, temp.path());
+            fs::create_dir_all(&dir).expect("create the unit directory");
+            let name = match format {
+                Format::Launchd => format!("{LAUNCHD_LABEL_RECLAIM_STAGE}.plist"),
+                Format::Systemd => SYSTEMD_SERVICE_RECLAIM_STAGE.to_string(),
+            };
+            fs::write(dir.join(name), "not a unit\n").expect("write the unit");
+            let units = weekly_units(format, temp.path(), &tool);
+            assert_eq!(units.len(), 1, "{format:?}");
+            assert!(units[0].unreadable.is_some(), "{format:?}");
+        }
+    }
 
     #[test]
     fn default_interval_is_hourly() {
