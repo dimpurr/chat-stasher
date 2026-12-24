@@ -28,7 +28,7 @@
 //!    [`crate::pushstate`] keeps. No record is *absence*, worded as such:
 //!    this CLI started keeping the record with a version number that names
 //!    itself, and an older push is invisible, not disproven.
-//! 4. **Reclaim share** — whether the weekly stage reclamation is blocked
+//! 4. **Reclaim share** — whether the stage reclamation is blocked
 //!    by this destination, and how much it holds back, from the durable
 //!    record [`crate::reclaimstate`] keeps (the alert covers the
 //!    silent-failure shape the log cannot: a job that never starts).
@@ -57,7 +57,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::config::Config;
+use crate::reclaimstate::{self, StageAttempt, StageOutcome, StageRecord, StageRecordRead};
 use crate::schedule::{self, Format};
+use crate::stagepolicy::{
+    self, AutoSource, Due, EffectivePolicy, NotBeforeReason, StagePathSource, UndecidedWhy,
+    WeeklyUnit,
+};
 
 /// The severity a reconciliation alert carries — the two colors §5.3 C1
 /// allows: any fact that is not right shows up yellow or red.
@@ -447,7 +452,151 @@ pub struct DestinationFacts {
     pub upgrade_window: bool,
 }
 
-/// The machine-level half of the reconciliation: the weekly reclaim job
+/// The stage and the retention policy in force for it (ADR-067 D7).
+#[derive(Debug, Clone)]
+pub enum StageRetention {
+    /// Neither the config nor an installed job names a stage.
+    NoStage,
+    /// `[stage] path` is written and unusable.
+    BadPath {
+        why: String,
+    },
+    Stage(Box<StageFacts>),
+}
+
+#[derive(Debug, Clone)]
+pub struct StageFacts {
+    pub path: std::path::PathBuf,
+    /// The key that named it; `None` when only an installed job does.
+    pub path_source: Option<StagePathSource>,
+    /// A `[native_host] stage` that names another directory.
+    pub native_host_disagrees: Option<std::path::PathBuf>,
+    /// The id keying its record; `None` when the path cannot be resolved.
+    pub id: Option<String>,
+    /// Why it cannot, when that is not simply "not created yet".
+    pub unresolved: Option<String>,
+    /// `None` when there is no resolvable directory to judge.
+    pub policy: Option<EffectivePolicy>,
+    pub record: StageRecordRead,
+    pub every_days: u64,
+    pub now_unix: u64,
+    /// Every destination that could prove a delete sits on the disk that
+    /// holds the stage (ADR-067 D3).
+    pub no_off_disk_copy: bool,
+}
+
+impl StageFacts {
+    fn present(&self) -> Option<&StageRecord> {
+        match &self.record {
+            StageRecordRead::Present(record) => Some(record),
+            _ => None,
+        }
+    }
+
+    fn last_reclaim_unix(&self) -> Option<u64> {
+        self.present()?.last_applied_ok_unix
+    }
+
+    fn auto(&self) -> bool {
+        matches!(self.policy, Some(EffectivePolicy::Auto { .. }))
+    }
+
+    /// When an `auto` stage is next due; `None` when it is not `auto`.
+    fn next_due(&self) -> Option<Due> {
+        self.auto()
+            .then(|| stagepolicy::due(self.now_unix, &self.record, None, self.every_days))
+    }
+
+    fn interval_secs(&self) -> u64 {
+        self.every_days.saturating_mul(86_400)
+    }
+
+    /// How long past its due date an `auto` stage is, once that is more than
+    /// the grace week.
+    fn overdue_by(&self) -> Option<u64> {
+        if !self.auto() {
+            return None;
+        }
+        let record = self.present()?;
+        let from = record
+            .last_applied_ok_unix
+            .or(record.first_seen_unix)
+            .or_else(|| {
+                let attempt = record.last_attempt.as_ref()?;
+                Some(attempt.finished_at_unix.unwrap_or(attempt.started_at_unix))
+            })?;
+        let late = self
+            .now_unix
+            .saturating_sub(from.saturating_add(self.interval_secs()));
+        (late > OVERDUE_GRACE_SECS).then_some(late)
+    }
+
+    /// The one sentence every surface prints about this stage.
+    fn line(&self, size: &StageCapFact) -> String {
+        let policy = match &self.policy {
+            None => "not decided yet (the stage does not exist)".to_string(),
+            Some(EffectivePolicy::Auto {
+                source: AutoSource::Config,
+            }) => "auto (set in the config)".to_string(),
+            Some(EffectivePolicy::Auto {
+                source: AutoSource::WeeklyTimer { .. },
+            }) => "auto (from the weekly timer)".to_string(),
+            Some(EffectivePolicy::Off) => "off (set in the config)".to_string(),
+            Some(EffectivePolicy::Undecided { .. }) => "undecided".to_string(),
+            Some(EffectivePolicy::Invalid { .. }) => "stopped by a `[stage]` error".to_string(),
+        };
+        let last = match (&self.record, self.last_reclaim_unix()) {
+            (StageRecordRead::Unreadable(_), _) => "unknown".to_string(),
+            (_, Some(at)) => date(at),
+            (_, None) => "none on record".to_string(),
+        };
+        let next = match self.next_due() {
+            None => "none".to_string(),
+            Some(Due::Now) => "now (the next backup run)".to_string(),
+            Some(Due::NotBefore(_, NotBeforeReason::RecordUnreadable)) => "unknown".to_string(),
+            Some(Due::NotBefore(_, NotBeforeReason::FirstSeen))
+                if self.present().and_then(|r| r.first_seen_unix).is_none() =>
+            {
+                format!("{} day(s) after the next backup run", self.every_days)
+            }
+            Some(Due::NotBefore(at, _)) => date(at),
+            Some(Due::ClockUnusable) => "unknown (the clock is unusable)".to_string(),
+        };
+        let size = match size {
+            StageCapFact::Measured { bytes, cap } => format!(
+                "{} of shard body (warns over {})",
+                fmt_bytes(*bytes),
+                fmt_bytes(*cap)
+            ),
+            _ => "size unknown".to_string(),
+        };
+        format!(
+            "[stage] {}: reclaim {policy} · last reclaim {last} · next due {next} · {size}",
+            self.path.display()
+        )
+    }
+}
+
+/// How far past due an `auto` stage may run before it is an alarm.
+pub const OVERDUE_GRACE_SECS: u64 = 7 * 86_400;
+
+/// An attempt with a start and no end younger than this is taken to be running.
+const RUNNING_ATTEMPT_SECS: u64 = 2 * 3600;
+
+fn date(unix: u64) -> String {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        // reason: a time no calendar holds is printed as the number it is.
+        .unwrap_or_else(|| format!("unix {unix}"))
+}
+
+/// The machine-level half of the reconciliation: the reclaim of the stage
 /// itself, which the per-destination shares only ever describe through the
 /// latest attempt.
 #[derive(Debug, Clone)]
@@ -472,14 +621,13 @@ pub struct ReclaimJobFacts {
 /// The durable record's content, in the shapes a reader needs.
 #[derive(Debug, Clone)]
 pub enum ReclaimJobRecord {
-    /// No `reclaim-state.json` was ever written here.
     Missing,
-    /// A record exists but could not be parsed (its own state, never
-    /// "healthy" and never "never ran").
     Unreadable(String),
-    /// The recorded attempt plus its age at read time.
+    /// The last attempt on the stage, the streak of blocked, refused or
+    /// never-finished attempts, and the attempt's age.
     Present {
-        attempt: crate::reclaimstate::ReclaimAttempt,
+        attempt: StageAttempt,
+        consecutive_blocked: u32,
         age_secs: u64,
     },
 }
@@ -532,6 +680,7 @@ and the next pass pulls it again"
 pub struct Reconciliation {
     pub destinations: Vec<DestinationFacts>,
     pub reclaim: ReclaimJobFacts,
+    pub stage: StageRetention,
     /// The stage-cap arm (ADR-060 D5): the measured shard-body bytes of the
     /// configured stage against the effective cap — alarm-only, so the
     /// fact is data for the alerts and the surfaces, never an input to any
@@ -597,6 +746,12 @@ pub struct Inputs<'a> {
 /// The one function (C1): read the local, read-only facts and turn them into
 /// per-destination verdicts plus the worded alerts.
 pub fn reconcile(inputs: &Inputs) -> Reconciliation {
+    reconcile_with_tool(inputs, &schedule::scheduler_tool(inputs.format))
+}
+
+/// [`reconcile`] with the scheduler manager stated, so a test can answer for
+/// it.
+fn reconcile_with_tool(inputs: &Inputs, tool: &Path) -> Reconciliation {
     let (run_once_units, reclaim_units) = if inputs.scheduler_readable {
         (
             schedule::installed_run_once_units(inputs.format, inputs.home),
@@ -611,6 +766,18 @@ pub fn reconcile(inputs: &Inputs) -> Reconciliation {
         // job's already do — the record-based facts still speak, because
         // the state files they read are platform-independent.
         (Vec::new(), Vec::new())
+    };
+    let weekly = if inputs.scheduler_readable {
+        schedule::weekly_units(inputs.format, inputs.home, tool)
+    } else {
+        Vec::new()
+    };
+    let stage = stage_retention(inputs, &weekly);
+    let (stage_path, record) = match &stage {
+        StageRetention::Stage(facts) => (Some(facts.path.clone()), facts.record.clone()),
+        // reason: with no stage to key a record on, the one machine-wide
+        // record an older build left is still what was last done here.
+        _ => (None, machine_record(inputs.state_dir)),
     };
     let read_failures: Vec<&schedule::UnitObservation> = run_once_units
         .iter()
@@ -633,7 +800,6 @@ pub fn reconcile(inputs: &Inputs) -> Reconciliation {
     };
 
     let push_records = crate::pushstate::load(inputs.state_dir);
-    let reclaim_read = crate::reclaimstate::load(inputs.state_dir);
 
     let mut destinations = Vec::with_capacity(names.len());
     for name in &names {
@@ -757,10 +923,12 @@ pub fn reconcile(inputs: &Inputs) -> Reconciliation {
         // was not asked anything, which is neither "did not block" (a
         // state the user must see, folded into the shred it exists to
         // forbid) nor a block.
-        let reclaim_share = match &reclaim_read {
-            crate::reclaimstate::ReclaimStateRead::Present(attempt) => match attempt.outcome {
-                crate::reclaimstate::ReclaimOutcome::Ok
-                | crate::reclaimstate::ReclaimOutcome::Blocked => {
+        let reclaim_share = match &record {
+            StageRecordRead::Present(StageRecord {
+                last_attempt: Some(attempt),
+                ..
+            }) => match attempt.outcome {
+                Some(StageOutcome::Ok | StageOutcome::Blocked) => {
                     if let Some(block) = attempt
                         .blocked
                         .iter()
@@ -788,8 +956,8 @@ pub fn reconcile(inputs: &Inputs) -> Reconciliation {
                         ReclaimShare::NotBlocking
                     }
                 }
-                crate::reclaimstate::ReclaimOutcome::Refused => ReclaimShare::UnknownRun {
-                    outcome: "refused".to_string(),
+                other => ReclaimShare::UnknownRun {
+                    outcome: other.map_or("unfinished", StageOutcome::slug).to_string(),
                 },
             },
             _ => ReclaimShare::UnknownRun {
@@ -810,7 +978,7 @@ pub fn reconcile(inputs: &Inputs) -> Reconciliation {
 
     let reclaim = reclaim_job_facts(
         &reclaim_units,
-        &reclaim_read,
+        &record,
         inputs.now_unix,
         inputs.scheduler_readable,
     );
@@ -839,21 +1007,12 @@ pub fn reconcile(inputs: &Inputs) -> Reconciliation {
     // unconfigured stage has its own state, never a guessed path; a stage
     // that could not be walked is an unknown the alerts stay quiet about
     // and the table names, never zero.
-    let stage_cap = match inputs.stage {
+    let stage_cap = match &stage_path {
         None => StageCapFact::NoStage,
         Some(stage) => match stage_shard_body_bytes(stage) {
             Ok(bytes) => StageCapFact::Measured {
                 bytes,
-                cap: inputs
-                    .config
-                    .reclaim
-                    .as_ref()
-                    .and_then(|reclaim| reclaim.stage_cap_bytes)
-                    .map(crate::body_cache::CacheSize::bytes)
-                    // reason: absence of the key is ADR-060 D5's documented
-                    // default (10 GiB) — a configured default like the body
-                    // cache's quota, not an unknown turned into a number.
-                    .unwrap_or(DEFAULT_STAGE_CAP_BYTES),
+                cap: stagepolicy::warn_over_bytes(inputs.config),
             },
             Err(e) => StageCapFact::Unmeasurable {
                 why: format!("the configured stage's sessions tree could not be walked: {e}"),
@@ -861,16 +1020,168 @@ pub fn reconcile(inputs: &Inputs) -> Reconciliation {
         },
     };
 
+    let mut stage = stage;
+    if let StageRetention::Stage(facts) = &mut stage {
+        if facts.auto() {
+            facts.no_off_disk_copy = no_off_disk_copy(inputs.config, &destinations, &facts.path);
+        }
+    }
+
     let reconciliation = Reconciliation {
         destinations,
         reclaim,
+        stage,
         stage_cap,
         pull_producer,
         format: inputs.format,
         alerts: Vec::new(),
         job_alerts: Vec::new(),
     };
-    word_alerts(reconciliation)
+    word_alerts(reconciliation, inputs.config)
+}
+
+/// The stage this machine backs up and the policy in force for it. The stage
+/// is the config's; a config that names none is read off the installed jobs,
+/// so an upgraded machine is told about the stage it actually fills.
+fn stage_retention(inputs: &Inputs, weekly: &[WeeklyUnit]) -> StageRetention {
+    let config = inputs.config;
+    let configured = stagepolicy::configured_stage(config);
+    let (path, path_source, native_host_disagrees) = match configured {
+        Some(found) => (found.path, Some(found.source), found.native_host_disagrees),
+        None if config.stage_path_bad => {
+            return StageRetention::BadPath {
+                why: config
+                    .stage_error
+                    .clone()
+                    // reason: the path is known to be bad even if the loader
+                    // worded nothing about it.
+                    .unwrap_or_else(|| "`stage.path` is not usable".to_string()),
+            };
+        }
+        None => {
+            let from_jobs = || {
+                if let Some(path) = weekly.iter().find_map(|unit| unit.stage.clone()) {
+                    return Some(path);
+                }
+                if !inputs.scheduler_readable {
+                    return None;
+                }
+                let mut stages = schedule::run_once_stages(inputs.format, inputs.home);
+                stages.dedup();
+                (stages.len() == 1).then(|| stages.remove(0))
+            };
+            match inputs.stage.map(Path::to_path_buf).or_else(from_jobs) {
+                Some(path) => (path, None, None),
+                None => return StageRetention::NoStage,
+            }
+        }
+    };
+    let (id, unresolved) = match stagepolicy::stage_id(&path) {
+        Ok(id) => (Some(id), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let choice = config.stage.as_ref().and_then(|stage| stage.reclaim);
+    let policy = match (&id, &config.stage_error) {
+        (_, Some(why)) => Some(EffectivePolicy::Invalid { why: why.clone() }),
+        (None, None) => None,
+        (Some(id), None) => Some(stagepolicy::effective(stagepolicy::PolicyInputs {
+            stage_error: None,
+            choice,
+            covered: stagepolicy::config_covers_stage(config, id),
+            id,
+            units: weekly,
+            scheduler_readable: inputs.scheduler_readable,
+        })),
+    };
+    let configured_id = stagepolicy::configured_stage(config)
+        .and_then(|found| stagepolicy::stage_id(&found.path).ok());
+    let owner = stagepolicy::legacy_owner(weekly, configured_id.as_deref());
+    let record = match &id {
+        Some(id) => match reclaimstate::load_stage(inputs.state_dir, id, owner.as_deref()) {
+            // An older build's one record with no knowable owner is still
+            // said, so an unreadable or blocked one does not fall silent.
+            StageRecordRead::Missing if owner.is_none() => machine_record(inputs.state_dir),
+            record => record,
+        },
+        None => machine_record(inputs.state_dir),
+    };
+    StageRetention::Stage(Box::new(StageFacts {
+        path,
+        path_source,
+        native_host_disagrees,
+        id,
+        unresolved,
+        policy,
+        record,
+        every_days: stagepolicy::reclaim_every_days(config),
+        now_unix: inputs.now_unix,
+        no_off_disk_copy: false,
+    }))
+}
+
+/// Whether every destination that could prove a delete is shown to sit on the
+/// disk that holds the stage. The healthy ones are asked, or all of them when
+/// none is healthy. Anything that cannot be shown keeps this quiet.
+fn no_off_disk_copy(config: &Config, rows: &[DestinationFacts], stage: &Path) -> bool {
+    let healthy: Vec<&DestinationFacts> = rows
+        .iter()
+        .filter(|row| !row.health.is_degraded())
+        .collect();
+    let asked = if healthy.is_empty() {
+        rows.iter().collect()
+    } else {
+        healthy
+    };
+    !asked.is_empty()
+        && asked.iter().all(|row| {
+            destination_store_config_by_name(config, &row.name)
+                .is_some_and(|cfg| on_the_stage_disk(&cfg, stage))
+        })
+}
+
+/// Whether `cfg` names a repository that would be lost with the stage's disk:
+/// a loopback service, this machine's own filesystem through opendal, or a
+/// local path on the stage's device. A path under a mount root is not read.
+fn on_the_stage_disk(cfg: &crate::store::StoreConfig, stage: &Path) -> bool {
+    let root = cfg.repo_root.as_str();
+    let service = root.strip_prefix("opendal:");
+    if service.is_some_and(|service| service.starts_with("fs") || service.starts_with("memory")) {
+        return true;
+    }
+    if service.is_some() || root.starts_with("rest:") || root.starts_with("rclone:") {
+        let loopback = |text: &str| {
+            ["localhost", "127.", "[::1]", "0.0.0.0"]
+                .iter()
+                .any(|name| text.contains(name))
+        };
+        return loopback(root) || cfg.options.get("endpoint").is_some_and(|e| loopback(e));
+    }
+    if !crate::store::repository_is_local(cfg) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path = root.strip_prefix("local:").unwrap_or(root);
+        match (std::fs::metadata(path), std::fs::metadata(stage)) {
+            (Ok(repo), Ok(stage)) => repo.dev() == stage.dev(),
+            _ => false,
+        }
+    }
+    // A build that cannot compare devices never counts a local repository as
+    // off the disk, so the reclaim waits and this says so.
+    #[cfg(not(unix))]
+    {
+        let _ = stage;
+        true
+    }
+}
+
+/// The record an older build kept for the whole machine, for when no stage
+/// can be named to key one on.
+fn machine_record(state_dir: &Path) -> StageRecordRead {
+    reclaimstate::load_stage(state_dir, "unknown", Some("unknown"))
 }
 
 /// ① for one destination: the installed hourly units naming it, or the
@@ -1462,7 +1773,7 @@ fn scheduler_scope(format: Format) -> (&'static str, &'static str) {
 /// The machine-level reclaim facts.
 fn reclaim_job_facts(
     reclaim_units: &[schedule::UnitObservation],
-    read: &crate::reclaimstate::ReclaimStateRead,
+    read: &StageRecordRead,
     now_unix: u64,
     scheduler_readable: bool,
 ) -> ReclaimJobFacts {
@@ -1481,13 +1792,21 @@ fn reclaim_job_facts(
         .map(|modified| now_unix.saturating_sub(modified))
         .max();
     let record = match read {
-        crate::reclaimstate::ReclaimStateRead::Missing => ReclaimJobRecord::Missing,
-        crate::reclaimstate::ReclaimStateRead::Unreadable(why) => {
-            ReclaimJobRecord::Unreadable(why.clone())
-        }
-        crate::reclaimstate::ReclaimStateRead::Present(attempt) => ReclaimJobRecord::Present {
-            attempt: attempt.clone(),
-            age_secs: now_unix.saturating_sub(attempt.finished_at_unix),
+        StageRecordRead::Missing => ReclaimJobRecord::Missing,
+        StageRecordRead::Unreadable(why) => ReclaimJobRecord::Unreadable(why.clone()),
+        StageRecordRead::Present(record) => match &record.last_attempt {
+            // Only first-seen or an owed destination is on record.
+            None => ReclaimJobRecord::Missing,
+            Some(attempt) => ReclaimJobRecord::Present {
+                attempt: attempt.clone(),
+                consecutive_blocked: record.consecutive_blocked,
+                age_secs: now_unix.saturating_sub(
+                    attempt
+                        .finished_at_unix
+                        // reason: an unfinished attempt is aged from its start.
+                        .unwrap_or(attempt.started_at_unix),
+                ),
+            },
         },
     };
     ReclaimJobFacts {
@@ -1508,12 +1827,23 @@ fn reclaim_job_facts(
 /// timer, record-successful and currently reclaiming — the reconciliation
 /// is a new sound,
 /// not a new hum (same rule as `doctor::key_alert_lines`).
-fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
+fn word_alerts(mut reconciliation: Reconciliation, config: &Config) -> Reconciliation {
     let destinations = reconciliation.destinations.clone();
     let reclaim = reconciliation.reclaim.clone();
     let stage_cap = reconciliation.stage_cap.clone();
     let pull_producer = reconciliation.pull_producer.clone();
     let format = reconciliation.format;
+    let stage = reconciliation.stage.clone();
+    // Switched off on purpose: what an earlier attempt was held back by is
+    // nobody's alarm.
+    let off = matches!(
+        &stage,
+        StageRetention::Stage(facts) if matches!(facts.policy, Some(EffectivePolicy::Off))
+    );
+    let stage_words = match &stage {
+        StageRetention::Stage(facts) => facts.path.display().to_string(),
+        _ => "<stage>".to_string(),
+    };
 
     // ② for the pull producer, after the per-destination alerts: the
     // declared producer whose credential only a login shell could reach is
@@ -1548,7 +1878,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
                     sentence: format!(
                         "[dest] {name}: declared, but no installed {scope_noun} ({scope_dir}) \
                          pushes it — a push reaches it only when a command names it by hand; \
-                         until one succeeds it stays degraded (the weekly stage clean-up does \
+                         until one succeeds it stays degraded (the stage clean-up does \
                          not consult it and alarms every run, and if it is the only declared \
                          destination nothing is ever reclaimed); either install its timer or \
                          remove the declaration from the config",
@@ -1626,7 +1956,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
                         sentence: format!(
                             "[dest] {name}: degraded — its last successful push is older than \
                              its degrade-after of {days} day(s), so it is assumed to be missing \
-                             the recent increment era; the weekly stage clean-up does not \
+                             the recent increment era; the stage clean-up does not \
                              consult it (protection for its copy is this alarm and the union \
                              backfill, never stage retention), and if no healthy destination \
                              remains nothing is reclaimed at all. Two roads: repair the push \
@@ -1659,7 +1989,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
                             sentence: format!(
                                 "[dest] {name}: degraded — {msg}. The repository already \
                                  holds snapshots, so only this machine's push record is \
-                                 missing; the weekly stage clean-up still does not consult \
+                                 missing; the stage clean-up still does not consult \
                                  it, and if no healthy destination remains nothing is \
                                  reclaimed at all. Two roads: give it its next successful \
                                  push (health heals automatically from there), or remove \
@@ -1681,7 +2011,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
                             severity: Severity::Yellow,
                             sentence: format!(
                                 "[dest] {name}: degraded — {no_record}. It has not received this \
-                                 machine's increments on this record, the weekly stage clean-up does \
+                                 machine's increments on this record, the stage clean-up does \
                                  not consult it, and if no healthy destination remains nothing is \
                                  reclaimed at all. Two roads: give it its first successful push \
                                  (health heals automatically from there), or remove \
@@ -1745,6 +2075,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
         // run, with the two-road advice — whether or not a timer covers
         // it, which is the ADR's own unification of the finding.
         match &facts.reclaim_share {
+            _ if off => {}
             ReclaimShare::NotBlocking => {}
             // rev2 ①: a `not-mirrored` share names the destination that
             // *answered* — it proved every session the record counts
@@ -1816,15 +2147,25 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
     }
 
     // The blocked streak colors the *job* alert and raises C2's threshold:
-    // one blocked week can be a bad weekend, two in a row is the machine
-    // SG-1 exists for.
+    // one blocked run can be a bad day, two in a row is the machine SG-1
+    // exists for.
     if let ReclaimJobRecord::Present {
         attempt,
-        age_secs: _,
+        consecutive_blocked,
+        age_secs,
     } = &reclaim.record
     {
-        if attempt.outcome != crate::reclaimstate::ReclaimOutcome::Ok {
-            let streak = attempt.consecutive_blocked;
+        // A start with no end is running, until it is too old to be; then it
+        // was killed, and counts.
+        let killed = attempt.outcome.is_none() && *age_secs > RUNNING_ATTEMPT_SECS;
+        let streak = consecutive_blocked.saturating_add(u32::from(killed));
+        let failed = match attempt.outcome {
+            Some(StageOutcome::Ok) => false,
+            Some(StageOutcome::Blocked | StageOutcome::Refused) => true,
+            Some(StageOutcome::Deferred) => *consecutive_blocked > 0,
+            None => killed,
+        };
+        if failed && !off {
             // rev2 ① / ADR-062 C2, applied to the streak the wired
             // hold-back can grow: split the blocks by kind first. A
             // `not-mirrored` block names a destination that *proved* every
@@ -1837,6 +2178,11 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
             // block that is not the mirror's own earns the streak's red
             // escalation; the mirror's half is worded by the settled
             // sentence whichever shape the attempt has.
+            // Only a blocked or refused attempt says what it held back.
+            let measured = matches!(
+                attempt.outcome,
+                Some(StageOutcome::Blocked | StageOutcome::Refused)
+            );
             let mirror_blocks: Vec<&crate::reclaimstate::ReclaimBlock> = attempt
                 .blocked
                 .iter()
@@ -1893,7 +2239,10 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
             // the refusal reason lives in this one line rather than in a
             // second, milder alert that would contradict its own severity.
             let held_back = match (attempt.outcome, attempt.blocked.is_empty()) {
-                (crate::reclaimstate::ReclaimOutcome::Refused, _) => {
+                _ if !measured => "what it holds back is unknown — the last attempt never \
+                                   finished or was put off"
+                    .to_string(),
+                (Some(StageOutcome::Refused), _) => {
                     "what it holds back is unknown — the attempt ended before the destinations \
                      were consulted"
                         .to_string()
@@ -1982,7 +2331,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
             // round that frees the bytes instead.
             let fix = if mirror_only {
                 "chat-stasher mirror sync   # one more round; a completed round takes the copy \
-                 over the proof's snapshots, then the next weekly clean-up frees the body"
+                 over the proof's snapshots, then the next clean-up frees the body"
             } else {
                 "chat-stasher reclaim-stage --stage <stage>   # dry run: names the destination \
                  and the reason in its output"
@@ -1990,7 +2339,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
             reconciliation.job_alerts.push(Alert {
                 severity,
                 sentence: format!(
-                    "[reclaim] the weekly stage clean-up is {noun} — {held_back}; nothing was \
+                    "[reclaim] the stage clean-up is {noun} — {held_back}; nothing was \
                      deleted and the stage keeps every byte it archives"
                 ),
                 fix: Some(fix.to_string()),
@@ -2010,7 +2359,7 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
             sentence: format!(
                 "[reclaim] the stage holds {} of shard body — over the configured cap of {} \
                  (sessions tree only; meta is excluded). This is an alarm, not a block: \
-                 collection and the weekly clean-up run exactly as before, and the bytes stay \
+                 collection and the reclaim policy are unchanged by it, and the bytes stay \
                  until a proven reclaim removes them. If the stage is not shrinking, run the \
                  dry reclaim and read which destinations it names — repair their pushes, or \
                  remove a destination from the config if it is no longer needed",
@@ -2039,73 +2388,252 @@ fn word_alerts(mut reconciliation: Reconciliation) -> Reconciliation {
         reconciliation.job_alerts.push(Alert {
             severity: Severity::Yellow,
             sentence: format!(
-                "[reclaim] the reclaim record exists but is unreadable ({why}), so what the \
-                 weekly job last did is unknown — not ok, and not never-run"
+                "[reclaim] the reclaim record exists but is unreadable ({why}), so what was \
+                 last done is unknown — not ok, and not never-run; nothing is reclaimed \
+                 automatically while it stays so, and a manual run replaces it"
             ),
-            fix: None,
+            fix: Some(format!(
+                "chat-stasher reclaim-stage --stage {stage_words} --apply   # proves first, \
+                 then replaces the record"
+            )),
         });
     }
-    // The silent-failure shape the log cannot cover (SG-0 E2): the job is
-    // installed and its record has gone quiet. "Never recorded a run" is
-    // only an alarm once the timer file has been installed longer than
-    // the grace window — minutes after `schedule install --unit
-    // reclaim-stage`, the very first run is legitimately still up to a
-    // week away, and alarming then would teach users to ignore the dot.
-    // The unit file's own age is the anchor; a file whose mtime could not
-    // be read keeps the finding quiet in `doctor`'s table rather than
-    // firing an alarm an unknown age cannot justify.
-    if reclaim.unit_installed == Some(true) {
-        match &reclaim.record {
-            ReclaimJobRecord::Missing
-                if reclaim
-                    .unit_age_secs
-                    .is_some_and(|age| age > crate::reclaimstate::RECLAIM_OVERDUE_SECS) =>
-            {
-                reconciliation.job_alerts.push(Alert {
-                    severity: Severity::Red,
-                    sentence: format!(
-                        "[reclaim] the weekly clean-up has never recorded a run on this machine, \
-                         and its timer file has been installed for {} — a job that fails to start \
-                         writes nothing anywhere, so the silence itself is the symptom (a \
-                         chat-stasher older than {} also kept no record); no recorded run means \
-                         no reclaim, and the stage keeps growing",
-                        // reason: the arm above matched on
-                        // `unit_age_secs.is_some_and(...)`, so the value is
-                        // present here; the 0 only satisfies the type and is
-                        // never printed.
-                        human_age(reclaim.unit_age_secs.unwrap_or(0)),
-                        env!("CARGO_PKG_VERSION"),
-                    ),
-                    fix: Some(
-                        "chat-stasher reclaim-stage --stage <stage>   # run it where you can see \
-                         the output"
-                            .to_string(),
-                    ),
-                });
-            }
-            ReclaimJobRecord::Present { age_secs, .. }
-                if *age_secs > crate::reclaimstate::RECLAIM_OVERDUE_SECS =>
-            {
-                reconciliation.job_alerts.push(Alert {
-                    severity: Severity::Red,
-                    sentence: format!(
-                        "[reclaim] the installed weekly clean-up has not recorded a run for {} — \
-                         a job that fails to start writes nothing anywhere, so the silence itself \
-                         is the symptom: no run means no reclaim, and the stage keeps growing",
-                        human_age(*age_secs)
-                    ),
-                    fix: Some(
-                        "chat-stasher reclaim-stage --stage <stage>   # run it where you can see \
-                         the output"
-                            .to_string(),
-                    ),
-                });
-            }
-            _ => {}
-        }
-    }
+    word_stage(&stage, &reclaim, config, &mut reconciliation.job_alerts);
 
     reconciliation
+}
+
+/// The findings about the stage's own policy (ADR-067 D7, D8).
+fn word_stage(
+    stage: &StageRetention,
+    reclaim: &ReclaimJobFacts,
+    config: &Config,
+    alerts: &mut Vec<Alert>,
+) {
+    let mut say = |severity, sentence: String, fix: Option<String>| {
+        alerts.push(Alert {
+            severity,
+            sentence,
+            fix,
+        })
+    };
+    let invalid = |why: &str| {
+        format!("[stage] {why}: nothing is reclaimed until this is fixed; the backup still runs")
+    };
+    let facts = match stage {
+        StageRetention::Stage(facts) => facts,
+        StageRetention::BadPath { why } => return say(Severity::Red, invalid(why), None),
+        StageRetention::NoStage => {
+            if let Some(why) = &config.stage_error {
+                say(Severity::Red, invalid(why), None);
+            }
+            return;
+        }
+    };
+    let path = facts.path.display();
+    if let Some(why) = &facts.unresolved {
+        say(
+            Severity::Yellow,
+            format!(
+                "[stage] the stage at {path} cannot be read ({why}), so what may be removed from \
+                 it is unknown; nothing is reclaimed"
+            ),
+            None,
+        );
+    }
+    if let Some(other) = &facts.native_host_disagrees {
+        say(
+            Severity::Yellow,
+            format!(
+                "[stage] `[stage] path` is {path} and `[native_host] stage` is {}: they are two \
+                 directories, the policy covers only the first, and the second is never \
+                 reclaimed by it — make the two keys name one stage",
+                other.display()
+            ),
+            None,
+        );
+    }
+    match &facts.policy {
+        Some(EffectivePolicy::Invalid { why }) => say(Severity::Red, invalid(why), None),
+        Some(EffectivePolicy::Undecided { why })
+            // An empty stage has nothing to grow yet.
+            if !matches!(facts.path.join(crate::store::SESSIONS_DIR).try_exists(), Ok(false))
+                && !matches!(stage_shard_body_bytes(&facts.path), Ok(0)) =>
+        {
+            let why = match why {
+                UndecidedWhy::NoWeeklyUnit => {
+                    "no answer is in the config and there is no weekly reclaim job".to_string()
+                }
+                UndecidedWhy::UnitNamesAnotherStage => {
+                    "the weekly reclaim job names another stage".to_string()
+                }
+                UndecidedWhy::UnitDoesNotApply => {
+                    "the weekly reclaim job runs without `--apply`".to_string()
+                }
+                UndecidedWhy::UnitNotActive => {
+                    "the weekly reclaim job's file is there and the job is not loaded or enabled"
+                        .to_string()
+                }
+                UndecidedWhy::UnitActivityUnknown => {
+                    "whether the weekly reclaim job is loaded could not be asked".to_string()
+                }
+                UndecidedWhy::UnitUnreadable(why) => {
+                    format!("the weekly reclaim job cannot be read: {why}")
+                }
+                UndecidedWhy::SchedulerUnreadable => {
+                    "this build cannot read this platform's scheduler".to_string()
+                }
+                UndecidedWhy::ConfigDoesNotNameThisStage => {
+                    "`[stage] reclaim` is written and `[stage] path` does not name this stage"
+                        .to_string()
+                }
+            };
+            say(
+                Severity::Yellow,
+                format!(
+                    "[stage] whether backup runs may reclaim the stage at {path} is undecided \
+                     ({why}): nothing is removed and it keeps growing until you answer. A \
+                     reclaim deletes only what the archive is proven to hold"
+                ),
+                Some(format!(
+                    "chat-stasher stage reclaim auto --stage {path}   # or `off` to keep \
+                     everything"
+                )),
+            );
+        }
+        _ => {}
+    }
+    let mirror_only = matches!(
+        &reclaim.record,
+        ReclaimJobRecord::Present { attempt, .. }
+            if !attempt.blocked.is_empty()
+                && attempt.blocked.iter().all(|b| crate::mirror::is_hold_kind(&b.kind))
+    );
+    // A mirror still filling holds the bytes back by design (ADR-062 C2).
+    if !mirror_only {
+        // A loaded weekly job that never recorded anything is as overdue as
+        // its file is old.
+        let never = facts.record == StageRecordRead::Missing
+            && matches!(
+                facts.policy,
+                Some(EffectivePolicy::Auto {
+                    source: AutoSource::WeeklyTimer { .. }
+                })
+            )
+            && reclaim
+                .unit_age_secs
+                .is_some_and(|age| age > facts.interval_secs().saturating_add(OVERDUE_GRACE_SECS));
+        let late = facts
+            .overdue_by()
+            .map(|late| format!("is {} past due", human_age(late)))
+            .or_else(|| {
+                never.then(|| {
+                    format!(
+                        "has never recorded a run, and its timer file is {} old",
+                        // reason: `never` holds only with an age.
+                        human_age(reclaim.unit_age_secs.unwrap_or(0))
+                    )
+                })
+            });
+        if let Some(late) = late {
+            say(
+                Severity::Red,
+                format!(
+                    "[reclaim] the stage at {path} is set to reclaim and {late}: no reclaim \
+                     means the stage keeps growing — check that backup runs are running"
+                ),
+                Some(format!(
+                    "chat-stasher reclaim-stage --stage {path}   # dry run, where you can see \
+                     the output"
+                )),
+            );
+        }
+    }
+    if facts.no_off_disk_copy {
+        say(
+            Severity::Yellow,
+            format!(
+                "[stage] no destination holds a copy off the disk that holds the stage at {path}, \
+                 so the automatic reclaim waits and deletes nothing — add a remote destination \
+                 or one on another disk"
+            ),
+            None,
+        );
+    }
+    let owed = facts
+        .present()
+        .into_iter()
+        .flat_map(|record| &record.skipped_destinations)
+        // A destination removed from the config is owed nothing.
+        .filter(|name| {
+            config.destinations.is_empty() || config.destinations.contains_key(name.as_str())
+        });
+    for name in owed {
+        say(
+            Severity::Yellow,
+            format!(
+                "[reclaim] `{name}` was not consulted by a reclaim, so it may be missing sessions \
+                 the stage no longer holds; a later push does not repair that, a completed \
+                 `dest-init` does"
+            ),
+            Some(format!(
+                "chat-stasher dest-init --destination {name} --stage {path}"
+            )),
+        );
+    }
+}
+
+/// The policy lines `status` and `doctor` print, alarm or not.
+pub fn stage_lines(r: &Reconciliation) -> Vec<String> {
+    match &r.stage {
+        StageRetention::Stage(facts) => vec![facts.line(&r.stage_cap)],
+        StageRetention::BadPath { why } => {
+            vec![format!("[stage] reclaim stopped: {why}")]
+        }
+        StageRetention::NoStage => Vec::new(),
+    }
+}
+
+/// The `--json` shape of the policy. `line` is the sentence the other
+/// surfaces print.
+fn policy_json(r: &Reconciliation) -> serde_json::Value {
+    let line = stage_lines(r).into_iter().next();
+    let facts = match &r.stage {
+        StageRetention::NoStage => return serde_json::json!({ "kind": "no_stage" }),
+        StageRetention::BadPath { why } => {
+            return serde_json::json!({ "kind": "invalid", "why": why, "line": line })
+        }
+        StageRetention::Stage(facts) => facts,
+    };
+    let (policy, source) = match &facts.policy {
+        None => ("unknown", None),
+        Some(EffectivePolicy::Auto { source }) => (
+            "auto",
+            Some(match source {
+                AutoSource::Config => "config",
+                AutoSource::WeeklyTimer { .. } => "weekly_timer",
+            }),
+        ),
+        Some(EffectivePolicy::Off) => ("off", Some("config")),
+        Some(EffectivePolicy::Undecided { .. }) => ("undecided", None),
+        Some(EffectivePolicy::Invalid { .. }) => ("invalid", None),
+    };
+    let next_due = match facts.next_due() {
+        Some(Due::NotBefore(at, reason)) if reason != NotBeforeReason::RecordUnreadable => Some(at),
+        _ => None,
+    };
+    serde_json::json!({
+        "kind": "stage",
+        "path": facts.path.display().to_string(),
+        "policy": policy,
+        "source": source,
+        "every_days": facts.every_days,
+        "last_reclaim_unix": facts.last_reclaim_unix(),
+        "next_due_unix": next_due,
+        "due_now": facts.next_due() == Some(Due::Now),
+        "owed_dest_init": facts.present().map(|record| &record.skipped_destinations),
+        "line": line,
+    })
 }
 
 /// Coarse, honest duration wording — the same bands `runstate::human_age`
@@ -2236,7 +2764,7 @@ pub fn install_warnings(
                 ));
                 lines.push(
                     "schedule install:   A push reaches them only when a command names them by \
-                     hand, and the weekly stage clean-up classifies every declared destination: \
+                     hand, and the stage clean-up classifies every declared destination: \
                      without a recent successful push they are degraded — not consulted for proof, \
                      alarmed on every run, and the stage keeps every byte the healthy set has not \
                      proven. If no healthy destination remains, nothing is reclaimed at all."
@@ -2521,16 +3049,31 @@ fn reclaim_json(r: &Reconciliation) -> serde_json::Value {
             "kind": "unreadable",
             "why": why,
         }),
-        ReclaimJobRecord::Present { attempt, age_secs } => {
+        ReclaimJobRecord::Present {
+            attempt,
+            consecutive_blocked,
+            age_secs,
+        } => {
+            let overdue_after_secs = match &r.stage {
+                StageRetention::Stage(facts) => {
+                    facts.interval_secs().saturating_add(OVERDUE_GRACE_SECS)
+                }
+                _ => OVERDUE_GRACE_SECS
+                    .saturating_add(stagepolicy::DEFAULT_RECLAIM_EVERY_DAYS * 86_400),
+            };
             let mut value = serde_json::json!({
                 "kind": "known",
-                "state": attempt.outcome.slug(),
-                "apply": attempt.apply,
-                "consecutive_blocked": attempt.consecutive_blocked,
-                "finished_at_unix": attempt.finished_at_unix,
+                "state": attempt.outcome.map_or("unfinished", StageOutcome::slug),
+                // Dry runs leave the record as it is.
+                "apply": true,
+                "consecutive_blocked": consecutive_blocked,
+                "finished_at_unix": attempt
+                    .finished_at_unix
+                    // reason: an unfinished attempt is dated by its start.
+                    .unwrap_or(attempt.started_at_unix),
                 "age_secs": age_secs,
-                "overdue": *age_secs > crate::reclaimstate::RECLAIM_OVERDUE_SECS,
-                "overdue_after_secs": crate::reclaimstate::RECLAIM_OVERDUE_SECS,
+                "overdue": matches!(&r.stage, StageRetention::Stage(f) if f.overdue_by().is_some()),
+                "overdue_after_secs": overdue_after_secs,
                 "blocked": attempt.blocked.iter().map(|b| serde_json::json!({
                     "destination": b.destination,
                     "kind": b.kind,
@@ -2577,6 +3120,8 @@ fn reclaim_json(r: &Reconciliation) -> serde_json::Value {
     };
     let mut out = value;
     if let Some(object) = out.as_object_mut() {
+        // Nested here because every consumer already carries this object.
+        object.insert("policy".to_string(), policy_json(r));
         match r.reclaim.unit_installed {
             Some(installed) => {
                 object.insert("unit_installed".to_string(), serde_json::json!(installed));
@@ -2662,7 +3207,10 @@ fn no_record_why(name: &str) -> String {
 /// other two surfaces show, prefix included, because that shared wording is
 /// C1's point). Pure, so the wording is assertable without a machine.
 pub fn doctor_lines(r: &Reconciliation) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = stage_lines(r)
+        .into_iter()
+        .map(|line| format!("  {line}"))
+        .collect();
     // ② for the declared pull producer, whether or not any destination is
     // declared: the producer's credential question is independent of the
     // destination set.
@@ -2684,6 +3232,7 @@ pub fn doctor_lines(r: &Reconciliation) -> Vec<String> {
         lines.push(
             "  no destination is declared; the archive goes to the local repository".to_string(),
         );
+        lines.extend(r.all_alerts().into_iter().map(|alert| alert.sentence));
         return lines;
     }
     for facts in &r.destinations {
@@ -2777,7 +3326,7 @@ pub fn doctor_lines(r: &Reconciliation) -> Vec<String> {
         lines.push(format!(
             "    reclaim share  : {}",
             match &facts.reclaim_share {
-                ReclaimShare::NotBlocking => "not blocking the weekly reclaim".to_string(),
+                ReclaimShare::NotBlocking => "not blocking the reclaim".to_string(),
                 // rev2 ①: `not-mirrored` is the mirror leg's hold on the
                 // bytes, not this destination's verdict — the table says
                 // so rather than reading "blocking" against a destination
@@ -2831,13 +3380,17 @@ pub fn doctor_lines(r: &Reconciliation) -> Vec<String> {
             ));
         }
     }
-    if let ReclaimJobRecord::Present { attempt, age_secs } = &r.reclaim.record {
+    if let ReclaimJobRecord::Present {
+        attempt,
+        consecutive_blocked,
+        age_secs,
+    } = &r.reclaim.record
+    {
         lines.push(format!(
-            "  weekly reclaim    : recorded {} (apply={}), {} ago, consecutive blocked: {}",
-            attempt.outcome.slug(),
-            attempt.apply,
+            "  last attempt     : recorded {}, {} ago, consecutive blocked: {}",
+            attempt.outcome.map_or("unfinished", StageOutcome::slug),
             human_age(*age_secs),
-            attempt.consecutive_blocked,
+            consecutive_blocked,
         ));
     }
     // The machine-level alert that a *missing* record cannot carry: with no
@@ -3076,7 +3629,7 @@ mod tests {
         // The streak reaches two, which is the red line C2 counts from.
         let streak = all
             .iter()
-            .find(|a| a.sentence.contains("[reclaim] the weekly stage clean-up"))
+            .find(|a| a.sentence.contains("[reclaim] the stage clean-up"))
             .expect("streak alert");
         assert_eq!(streak.severity, Severity::Red);
         assert!(streak.sentence.contains("blocked 2 times in a row"));
@@ -3201,7 +3754,7 @@ mod tests {
             .collect::<Vec<_>>();
         let streak = all_alerts
             .iter()
-            .find(|a| a.sentence.contains("[reclaim] the weekly stage clean-up"))
+            .find(|a| a.sentence.contains("[reclaim] the stage clean-up"))
             .cloned()
             .expect("the mirror-held streak still carries the job alert");
         assert_eq!(
@@ -3300,7 +3853,7 @@ mod tests {
         let streak = out
             .all_alerts()
             .iter()
-            .find(|a| a.sentence.contains("[reclaim] the weekly stage clean-up"))
+            .find(|a| a.sentence.contains("[reclaim] the stage clean-up"))
             .cloned()
             .expect("streak alert");
         assert_eq!(
@@ -3450,7 +4003,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         plant_units(home.path(), None);
-        let config = crate::config::Config::default();
+        let config: crate::config::Config = toml::from_str(&format!(
+            "[stage]\npath = '{}'\nreclaim = 'auto'\n",
+            home.path().join("stage").display()
+        ))
+        .unwrap();
         let mut stale = blocked_attempt(1_750_000_000);
         stale.finished_at_unix = 1_750_000_000 - 30 * 86_400;
         stale.outcome = crate::reclaimstate::ReclaimOutcome::Ok;
@@ -3468,7 +4025,7 @@ mod tests {
         let stale_alert = out
             .all_alerts()
             .iter()
-            .find(|a| a.sentence.contains("has not recorded a run"))
+            .find(|a| a.sentence.contains("past due"))
             .cloned()
             .expect("staleness alert");
         assert_eq!(stale_alert.severity, Severity::Red);
@@ -3514,7 +4071,7 @@ mod tests {
         let streak_alerts: Vec<&Alert> = out
             .job_alerts
             .iter()
-            .filter(|a| a.sentence.contains("[reclaim] the weekly stage clean-up"))
+            .filter(|a| a.sentence.contains("[reclaim] the stage clean-up"))
             .collect();
         assert_eq!(
             streak_alerts.len(),
@@ -4631,6 +5188,15 @@ mod tests {
                     toml::from_str(&format!("[reclaim]\nstage_cap_bytes = \"{cap}\"\n")).unwrap()
                 }
             };
+            let mut config = config;
+            if let Some(stage) = stage {
+                config.stage = toml::from_str::<Config>(&format!(
+                    "[stage]\npath = '{}'\nreclaim = 'off'\n",
+                    stage.display()
+                ))
+                .unwrap()
+                .stage;
+            }
             reconcile(&Inputs {
                 config: &config,
                 format: Format::Launchd,
@@ -5377,5 +5943,420 @@ mod tests {
             section.contains("coldly  missing credentials: env W1085_UNSET_KEY not set"),
             "{section}"
         );
+    }
+    const NOW: u64 = 1_750_000_000;
+    const DAY: u64 = 86_400;
+
+    /// A home with no installed job, a state directory, and a stage holding
+    /// one sealed shard of `bytes` bytes.
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            for sub in ["home", "state", "stage/sessions/m/s"] {
+                std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+            }
+            std::fs::write(
+                dir.path().join("stage/sessions/m/s/000001.jsonl"),
+                [b'x'; 64],
+            )
+            .unwrap();
+            Fixture { dir }
+        }
+
+        fn path(&self, sub: &str) -> std::path::PathBuf {
+            self.dir.path().join(sub)
+        }
+
+        fn id(&self) -> String {
+            stagepolicy::stage_id(&self.path("stage")).unwrap()
+        }
+
+        /// `[stage]` naming this stage, plus `rest`.
+        fn config(&self, rest: &str) -> Config {
+            toml::from_str(&format!(
+                "[stage]\npath = '{}'\n{rest}",
+                self.path("stage").display()
+            ))
+            .unwrap()
+        }
+
+        fn inputs<'a>(&self, config: &'a Config, home: &'a Path, state: &'a Path) -> Inputs<'a> {
+            Inputs {
+                config,
+                format: Format::Launchd,
+                home,
+                state_dir: state,
+                now_unix: NOW,
+                scheduler_readable: true,
+                stage: None,
+            }
+        }
+
+        fn run(&self, config: &Config) -> Reconciliation {
+            let (home, state) = (self.path("home"), self.path("state"));
+            reconcile_with_tool(&self.inputs(config, &home, &state), Path::new("/absent"))
+        }
+
+        fn finish(&self, at: u64, outcome: StageOutcome, kind: Option<&str>) {
+            let (state, id) = (self.path("state"), self.id());
+            reclaimstate::mark_started(&state, &id, None, true, at).unwrap();
+            reclaimstate::record_finished(
+                &state,
+                &id,
+                None,
+                &reclaimstate::StageResult {
+                    apply: true,
+                    finished_at_unix: at,
+                    outcome,
+                    blocked: kind
+                        .map(|kind| reclaimstate::ReclaimBlock {
+                            destination: "r2".to_string(),
+                            kind: kind.to_string(),
+                            error_kind: None,
+                            sessions: 3,
+                            bytes: 30,
+                        })
+                        .into_iter()
+                        .collect(),
+                    destination_health: None,
+                    candidates: Some(3),
+                    candidate_bytes: Some(30),
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    /// The findings about the stage, leaving the destination rows out.
+    fn stage_alerts(r: &Reconciliation) -> Vec<Alert> {
+        r.job_alerts.clone()
+    }
+
+    fn only(r: &Reconciliation, needle: &str) -> Alert {
+        let found: Vec<Alert> = stage_alerts(r)
+            .into_iter()
+            .filter(|a| a.sentence.contains(needle))
+            .collect();
+        assert_eq!(found.len(), 1, "one `{needle}`: {:?}", r.job_alerts);
+        found[0].clone()
+    }
+
+    fn none(r: &Reconciliation, needle: &str) {
+        assert!(
+            !stage_alerts(r).iter().any(|a| a.sentence.contains(needle)),
+            "no `{needle}`: {:?}",
+            r.job_alerts
+        );
+    }
+
+    /// L1: an unanswered stage that holds bytes says so, with the command; an
+    /// answered or empty one does not.
+    #[test]
+    fn an_undecided_stage_is_yellow_with_the_one_command() {
+        let f = Fixture::new();
+        let out = f.run(&f.config(""));
+        let alert = only(&out, "undecided");
+        assert_eq!(alert.severity, Severity::Yellow);
+        assert!(alert
+            .fix
+            .unwrap()
+            .starts_with("chat-stasher stage reclaim auto"));
+        none(&f.run(&f.config("reclaim = 'off'\n")), "undecided");
+        none(&f.run(&f.config("reclaim = 'auto'\n")), "undecided");
+        std::fs::remove_dir_all(f.path("stage/sessions")).unwrap();
+        none(&f.run(&f.config("")), "undecided");
+    }
+
+    /// L1: the same policy sentence reaches `status`, `doctor` and `--json`.
+    #[test]
+    fn every_surface_carries_one_policy_line() {
+        let f = Fixture::new();
+        let config = f.config("reclaim = 'auto'\n");
+        f.finish(NOW - 2 * DAY, StageOutcome::Ok, None);
+        let out = f.run(&config);
+        let line = stage_lines(&out).remove(0);
+        for part in [
+            "auto (set in the config)",
+            &format!("last reclaim {}", date(NOW - 2 * DAY)),
+            &format!("next due {}", date(NOW + 5 * DAY)),
+            "64 B of shard body",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(doctor_lines(&out).contains(&format!("  {line}")));
+        let json = destinations_json(&out);
+        let policy = &json["reclaim"]["policy"];
+        assert_eq!(policy["line"], line.as_str());
+        assert_eq!(policy["policy"], "auto");
+        assert_eq!(policy["source"], "config");
+        assert_eq!(policy["last_reclaim_unix"], NOW - 2 * DAY);
+        assert_eq!(policy["next_due_unix"], NOW + 5 * DAY);
+    }
+
+    /// L1: a broken `[stage]` table and an unusable path are red.
+    #[test]
+    fn an_invalid_stage_table_is_red() {
+        let f = Fixture::new();
+        let mut config = f.config("reclaim = 'auto'\n");
+        config.stage_error = Some("`stage.reclaim`: unknown value".to_string());
+        assert_eq!(
+            only(&f.run(&config), "`stage.reclaim`").severity,
+            Severity::Red
+        );
+        config.stage = None;
+        config.stage_path_bad = true;
+        assert_eq!(
+            only(&f.run(&config), "`stage.reclaim`").severity,
+            Severity::Red
+        );
+    }
+
+    /// L1: two keys naming two directories are reported, not merged.
+    #[test]
+    fn two_stage_keys_that_disagree_are_reported() {
+        let f = Fixture::new();
+        let other = f.path("home");
+        let config = f.config(&format!(
+            "reclaim = 'off'\n[native_host]\nstage = '{}'\n",
+            other.display()
+        ));
+        assert_eq!(
+            only(&f.run(&config), "[native_host] stage").severity,
+            Severity::Yellow
+        );
+        let same = f.config(&format!(
+            "[native_host]\nstage = '{}'\n",
+            f.path("stage").display()
+        ));
+        none(&f.run(&same), "[native_host] stage");
+    }
+
+    /// L1: `warn_over` is the cap the alarm uses.
+    #[test]
+    fn a_stage_over_warn_over_is_red() {
+        let f = Fixture::new();
+        let out = f.run(&f.config("reclaim = 'off'\nwarn_over = 5\n"));
+        assert_eq!(
+            only(&out, "over the configured cap").severity,
+            Severity::Red
+        );
+    }
+
+    /// L1: one blocked run is yellow, two red, a filling mirror yellow, and a
+    /// stage switched off says nothing about old attempts.
+    #[test]
+    fn a_twice_blocked_stage_record_is_red_and_mirror_only_stays_yellow() {
+        let f = Fixture::new();
+        let auto = f.config("reclaim = 'auto'\n");
+        f.finish(NOW - 2 * DAY, StageOutcome::Blocked, Some("unreachable"));
+        assert_eq!(
+            only(&f.run(&auto), "blocked once").severity,
+            Severity::Yellow
+        );
+        f.finish(NOW - DAY, StageOutcome::Blocked, Some("unreachable"));
+        assert_eq!(
+            only(&f.run(&auto), "blocked 2 times").severity,
+            Severity::Red
+        );
+        // Putting it off neither ends the streak nor measures a hold-back.
+        f.finish(NOW - 100, StageOutcome::Deferred, None);
+        let deferred = only(&f.run(&auto), "blocked 2 times");
+        assert!(
+            !deferred.sentence.contains("0 session"),
+            "{}",
+            deferred.sentence
+        );
+        none(&f.run(&f.config("reclaim = 'off'\n")), "blocked");
+
+        let f = Fixture::new();
+        let auto = f.config("reclaim = 'auto'\n");
+        for at in [NOW - 40 * DAY, NOW - 30 * DAY] {
+            f.finish(
+                at,
+                StageOutcome::Blocked,
+                Some(crate::mirror::HELD_BACK_KIND),
+            );
+        }
+        let out = f.run(&auto);
+        assert_eq!(only(&out, "blocked 2 times").severity, Severity::Yellow);
+        assert!(
+            out.job_alerts
+                .iter()
+                .all(|a| a.severity == Severity::Yellow),
+            "a filling mirror never turns red: {:?}",
+            out.job_alerts
+        );
+    }
+
+    /// L1: an `auto` stage more than a week past due is red with no timer
+    /// installed at all.
+    #[test]
+    fn an_overdue_auto_stage_is_red_without_any_unit() {
+        let f = Fixture::new();
+        let auto = f.config("reclaim = 'auto'\n");
+        f.finish(NOW - 13 * DAY, StageOutcome::Ok, None);
+        none(&f.run(&auto), "past due");
+        f.finish(NOW - 15 * DAY, StageOutcome::Ok, None);
+        assert_eq!(only(&f.run(&auto), "past due").severity, Severity::Red);
+        none(&f.run(&f.config("")), "past due");
+        none(&f.run(&f.config("reclaim = 'off'\n")), "past due");
+    }
+
+    /// L1: a skipped destination is owed a `dest-init` until that clears it,
+    /// whatever the policy; one no longer declared is owed nothing.
+    #[test]
+    fn a_skipped_destination_is_reported_as_owed() {
+        let f = Fixture::new();
+        let declared = "reclaim = 'off'\n[destinations.r2]\nrepo = 'opendal:s3'\n";
+        let config = f.config(declared);
+        reclaimstate::record_skipped(&f.path("state"), &f.id(), None, &["r2".to_string()]).unwrap();
+        let alert = only(&f.run(&config), "dest-init");
+        assert_eq!(alert.severity, Severity::Yellow);
+        assert!(alert.fix.unwrap().contains("dest-init --destination r2"));
+        none(
+            &f.run(&f.config("[destinations.other]\nrepo = 'opendal:s3'\n")),
+            "dest-init",
+        );
+        reclaimstate::clear_skipped(&f.path("state"), &f.id(), None, "r2").unwrap();
+        none(&f.run(&config), "dest-init");
+    }
+
+    /// L1: a record that cannot be read stops the reclaim, and is said.
+    #[test]
+    fn an_unreadable_stage_record_is_reported() {
+        let f = Fixture::new();
+        std::fs::write(
+            reclaimstate::stage_record_path(&f.path("state"), &f.id()),
+            "not json",
+        )
+        .unwrap();
+        let out = f.run(&f.config("reclaim = 'auto'\n"));
+        assert_eq!(only(&out, "unreadable").severity, Severity::Yellow);
+    }
+
+    /// L1: the v2 record stays visible when the job it came from names a
+    /// stage that is gone, so nothing can say whose it is.
+    #[test]
+    fn a_machine_record_with_no_knowable_owner_is_still_reported() {
+        let f = Fixture::new();
+        let agents = f.path("home/Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        for file in schedule::render(
+            schedule::Unit::ReclaimStage,
+            Format::Launchd,
+            Path::new("/usr/local/bin/chat-stasher"),
+            &f.path("gone"),
+            0,
+            &schedule::RunOnceArgs::default(),
+            &schedule::ReclaimStageArgs::default(),
+            &f.path("home"),
+        ) {
+            std::fs::write(agents.join(file.name), file.content).unwrap();
+        }
+        std::fs::write(
+            reclaimstate::reclaim_state_path(&f.path("state")),
+            "not json",
+        )
+        .unwrap();
+        only(&f.run(&f.config("reclaim = 'auto'\n")), "unreadable");
+    }
+
+    /// L1: a start with no end is an attempt only once it is too old to be
+    /// still running.
+    #[test]
+    fn a_killed_attempt_is_reported_and_a_running_one_is_not() {
+        let f = Fixture::new();
+        let auto = f.config("reclaim = 'auto'\n");
+        let start = |at| {
+            reclaimstate::mark_started(&f.path("state"), &f.id(), None, true, at).unwrap();
+        };
+        start(NOW - 60);
+        none(&f.run(&auto), "clean-up is blocked");
+        let f = Fixture::new();
+        reclaimstate::mark_started(&f.path("state"), &f.id(), None, true, NOW - DAY).unwrap();
+        let alert = only(
+            &f.run(&f.config("reclaim = 'auto'\n")),
+            "clean-up is blocked",
+        );
+        assert!(
+            alert.sentence.contains("never finished"),
+            "{}",
+            alert.sentence
+        );
+    }
+
+    /// L1: an `auto` stage whose only repository is on its own disk says why
+    /// nothing is deleted.
+    #[test]
+    fn no_copy_off_the_stage_disk_is_reported() {
+        let f = Fixture::new();
+        let repo = f.path("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let local = format!(
+            "reclaim = 'auto'\n[destinations.near]\nrepo = '{}'\n",
+            repo.display()
+        );
+        let out = f.run(&f.config(&local));
+        assert_eq!(only(&out, "off the disk").severity, Severity::Yellow);
+        let remote = format!("{local}[destinations.far]\nrepo = 'opendal:sftp'\n");
+        none(&f.run(&f.config(&remote)), "off the disk");
+        none(
+            &f.run(&f.config(&local.replace("'auto'", "'off'"))),
+            "off the disk",
+        );
+    }
+
+    /// L1: with no answer written, a loaded weekly job gives `auto`, one the
+    /// scheduler does not have gives undecided, and a config that names no
+    /// stage still reports the stage the jobs name. Unix only: the fake
+    /// scheduler is a shell script.
+    #[cfg(unix)]
+    #[test]
+    fn installed_jobs_decide_the_source_and_name_the_stage() {
+        let f = Fixture::new();
+        let (home, state) = (f.path("home"), f.path("state"));
+        let agents = home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let plant = |unit| {
+            for file in schedule::render(
+                unit,
+                Format::Launchd,
+                Path::new("/usr/local/bin/chat-stasher"),
+                &f.path("stage"),
+                3600,
+                &schedule::RunOnceArgs::default(),
+                &schedule::ReclaimStageArgs::default(),
+                &home,
+            ) {
+                std::fs::write(agents.join(file.name), file.content).unwrap();
+            }
+        };
+        let answering = |code: i32| {
+            let tool = f.path(&format!("launchctl-{code}"));
+            crate::test_support::plant_executable(&tool, &format!("#!/bin/sh\nexit {code}\n"));
+            tool
+        };
+        let config = Config::default();
+        let ask = |tool: &Path| reconcile_with_tool(&f.inputs(&config, &home, &state), tool);
+
+        plant(schedule::Unit::RunOnce);
+        let out = ask(&answering(0));
+        only(&out, "undecided");
+        assert!(stage_lines(&out)[0].contains(&f.path("stage").display().to_string()));
+
+        plant(schedule::Unit::ReclaimStage);
+        let out = ask(&answering(0));
+        assert!(
+            stage_lines(&out)[0].contains("auto (from the weekly timer)"),
+            "{:?}",
+            stage_lines(&out)
+        );
+        none(&out, "undecided");
+        let out = ask(&answering(113));
+        assert!(only(&out, "undecided").sentence.contains("not loaded"));
     }
 }

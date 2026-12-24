@@ -1294,6 +1294,26 @@ pub fn weekly_units(format: Format, home: &Path, tool: &Path) -> Vec<WeeklyUnit>
         .collect()
 }
 
+/// The stages the installed `run-once` units name, in unit order. A unit that
+/// cannot be read or names no absolute stage contributes nothing.
+pub fn run_once_stages(format: Format, home: &Path) -> Vec<PathBuf> {
+    let dir = install_dir(format, home);
+    installed_run_once_units(format, home)
+        .into_iter()
+        .filter_map(|unit| {
+            let text = fs::read_to_string(dir.join(&unit.file)).ok()?;
+            let words = match format {
+                Format::Launchd => launchd_command_words(&text),
+                Format::Systemd => systemd_command_words(&text),
+            }
+            .ok()?;
+            WeeklyUnit::from_command_tokens(&unit.file, &words, UnitActivity::Unknown)
+                .stage
+                .filter(|stage| stage.is_absolute())
+        })
+        .collect()
+}
+
 /// The command a plist's `ProgramArguments` runs, as separate words. A
 /// `sh -c` job holds one shell line, which is split the way `sh` would.
 fn launchd_command_words(text: &str) -> std::result::Result<Vec<String>, String> {
