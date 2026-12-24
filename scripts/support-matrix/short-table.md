@@ -23,13 +23,13 @@
 | Local | Codebuff / Freebuff | supported | - |
 | Agent platform | WorkBuddy | supported | - |
 | Agent platform | CodeBuddy | supported | - |
-| Web | DeepSeek | verified end-to-end | 2026-11-06 |
+| Web | DeepSeek | verified end-to-end | 2026-12-24 |
 | Web | Perplexity | experimental | - |
-| Web | ChatGPT | verified end-to-end | needs re-check (2026-09-24) |
-| Web | Gemini | verified end-to-end | needs re-check (2026-09-24) |
-| Web | Claude | verified end-to-end | needs re-check (2026-09-24) |
+| Web | ChatGPT | verified end-to-end | 2026-12-24 |
+| Web | Gemini | verified end-to-end | 2026-12-24 |
+| Web | Claude | verified end-to-end | 2026-12-24 |
 | Web | Kimi | experimental | - |
-| Web | Grok | verified end-to-end | needs re-check (2026-09-24) |
+| Web | Grok | verified end-to-end | 2026-12-24 |
 
 Verified means a maintainer archived a real session end to end on their own machine. Formats change, so a date is recorded instead of a permanent check; a date older than 90 days is shown as needs re-check (DATE).
 

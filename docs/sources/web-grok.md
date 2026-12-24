@@ -9,7 +9,7 @@
 | Channel | stable |
 | Capture credibility | from-source |
 | Status | verified end-to-end |
-| Last verified end to end | needs re-check (2026-09-24) (extension 0.1.0.18): live acceptance: real conversations archived end to end on a real machine (main e71eb33) |
+| Last verified end to end | 2026-12-24 (extension 0.2.0): live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill |
 
 OS availability comes from the browser registration table, not from this row: see the browser grid in [the support tables](../support.md).
 <!-- END GENERATED -->
@@ -49,3 +49,4 @@ Load the extension, open grok.com, and open one conversation you want archived: 
 2026-10-07 — a recall oracle measured the live leg's historical gap against the official export; recorded in the capture-gap note.
 2026-10-12 — the delivered capture bundle now carries the conversation's list metadata alongside the responses.
 2026-12-24 — the backfill content request's body ceiling raised from 4 KiB to 256 KiB, so long conversations are no longer refused before they are asked for.
+2026-12-24 — live capture verified end to end (extension 0.2.0, build bmy1o72lg), read back from the archive with an equal hash. Not a finished history backfill.

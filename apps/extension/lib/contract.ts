@@ -463,9 +463,9 @@ export const ALL_PLATFORMS: readonly ChatPlatform[] = [
     // the whole comparison — no message text, title or account identity was read
     // on the way to writing this record.
     lastVerified: {
-      date: '2026-11-06',
+      date: '2026-12-24',
       version: 'extension 0.2.0',
-      scope: 'live acceptance on the narrowed route: a synthetic probe conversation captured live in a logged-in tab was archived end to end, and real sessions the backfill leg staged read back byte-identical (main 757a4764)',
+      scope: 'live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill',
     },
     knownIssue: 'an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4)',
   },
@@ -558,9 +558,9 @@ export const ALL_PLATFORMS: readonly ChatPlatform[] = [
     webSocketCapture: false,
     devPriority: 'high',
     lastVerified: {
-      date: '2026-09-24',
-      version: 'extension 0.1.0.18',
-      scope: 'live acceptance: real conversations archived end to end on a real machine (main e71eb33)',
+      date: '2026-12-24',
+      version: 'extension 0.2.0',
+      scope: 'live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill',
     },
     knownIssue: 'a workspace switch is not yet pinned to the run scope: the new workspace list ids can land in the old scope (see issue #4)',
   },
@@ -607,9 +607,9 @@ export const ALL_PLATFORMS: readonly ChatPlatform[] = [
     webSocketCapture: false,
     devPriority: 'normal',
     lastVerified: {
-      date: '2026-09-24',
-      version: 'extension 0.1.0.18',
-      scope: 'live acceptance: real conversations archived end to end on a real machine (main e71eb33)',
+      date: '2026-12-24',
+      version: 'extension 0.2.0',
+      scope: 'live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill',
     },
     knownIssue: 'a conversation needing more than 20 detail pages is refused and not archived in part (see docs-dev/privacy.md)',
     // W960 · The slot above is spent on the completeness caveat, so the
@@ -682,9 +682,9 @@ export const ALL_PLATFORMS: readonly ChatPlatform[] = [
     webSocketCapture: false,
     devPriority: 'normal',
     lastVerified: {
-      date: '2026-09-24',
-      version: 'extension 0.1.0.18',
-      scope: 'live acceptance: real conversations archived end to end on a real machine (main e71eb33)',
+      date: '2026-12-24',
+      version: 'extension 0.2.0',
+      scope: 'live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill',
     },
     knownIssue: 'two accounts inside one organization are not yet distinguished by the organization check (see issue #4)',
   },
@@ -907,9 +907,9 @@ export const ALL_PLATFORMS: readonly ChatPlatform[] = [
     webSocketCapture: false,
     devPriority: 'normal',
     lastVerified: {
-      date: '2026-09-24',
-      version: 'extension 0.1.0.18',
-      scope: 'live acceptance: real conversations archived end to end on a real machine (main e71eb33)',
+      date: '2026-12-24',
+      version: 'extension 0.2.0',
+      scope: 'live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill',
     },
     knownIssue: 'the body endpoint is not paged; whether a long conversation comes back complete is unverified (see docs-dev/threat-model.md)',
     // W960 · Same reasoning as gemini's row above: the slot is spent on the

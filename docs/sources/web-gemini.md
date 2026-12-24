@@ -9,7 +9,7 @@
 | Channel | stable |
 | Capture credibility | from-source |
 | Status | verified end-to-end |
-| Last verified end to end | needs re-check (2026-09-24) (extension 0.1.0.18): live acceptance: real conversations archived end to end on a real machine (main e71eb33) |
+| Last verified end to end | 2026-12-24 (extension 0.2.0): live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill |
 
 OS availability comes from the browser registration table, not from this row: see the browser grid in [the support tables](../support.md).
 <!-- END GENERATED -->
@@ -55,3 +55,4 @@ Open `https://gemini.google.com` in a browser with the extension installed, then
 2026-08-17 — batchexecute route and XSRF extraction from `WIZ_global_data` established.
 2026-09-14 — canonical `c_` session identity handling and continuation token pagination implemented.
 2026-09-24 — live acceptance: real conversations archived end to end on a real machine by extension build 0.1.0.18 (commit e71eb33).
+2026-12-24 — live capture verified end to end (extension 0.2.0, build bmy1o72lg), read back from the archive with an equal hash. Not a finished history backfill.

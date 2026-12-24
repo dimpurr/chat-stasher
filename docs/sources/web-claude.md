@@ -9,7 +9,7 @@
 | Channel | stable |
 | Capture credibility | from-source |
 | Status | verified end-to-end |
-| Last verified end to end | needs re-check (2026-09-24) (extension 0.1.0.18): live acceptance: real conversations archived end to end on a real machine (main e71eb33) |
+| Last verified end to end | 2026-12-24 (extension 0.2.0): live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill |
 
 OS availability comes from the browser registration table, not from this row: see the browser grid in [the support tables](../support.md).
 <!-- END GENERATED -->
@@ -29,7 +29,7 @@ Live capture covers the conversations you open; unopened conversations remain un
 - On the classic interface the page requests the REST detail itself, and the extension only observes it.
 - On the newer interface the page reads conversations over binary RPC (`/claudeai-rpc/…ConversationService/`) and makes no REST GET. The extension does not read or decode those messages; it notices that the call was made and requests the REST detail for the conversation in the address bar itself, from your logged-in tab, using the same URL the backfill leg uses. It does this once per opened conversation, and again after a send or other action: it waits for quiet, then re-reads with doubling delays until two reads agree on a reply, at most six times. HTTP 401, 403 or 429 stops it until the page is reloaded. Each read that differs is delivered, so a long reply can leave an intermediate revision in the archive before the final one. A conversation changed elsewhere while it stays on screen is not noticed until it is opened again.
 
-On 2026-12-24 a conversation opened on the newer interface in a live browser was read the second way and sealed into the stage. Its push and read-back from an archive have not been shown, and the re-reads after a send and the switch between conversations inside the app have not been tried live.
+On 2026-12-24 a conversation opened on the newer interface in a live browser was read the second way, sealed, and read back from the archive with an equal hash (extension 0.2.0, build `bmy1o72lg`). The re-reads after a send and the switch between conversations inside the app have not been tried live.
 
 A backfill mechanism is implemented to enumerate historical chats across an organization and request conversation bodies sequentially. An organization resolution step runs when neither request headers nor cookies supply the active organization UUID. However, a complete backfill pass has not yet been observed completing in a real browser.
 
@@ -54,3 +54,4 @@ Install the extension, log into claude.ai, and open an existing chat. The extens
 2026-08-17 — interceptor route (`/chat_conversations/`) and body gate (`chat_messages`) defined from reference implementations.
 2026-09-24 — live acceptance: real conversations archived end to end on a real machine by extension build 0.1.0.18 (commit e71eb33).
 2026-12-24 — the newer interface loads conversations over RPC with no REST GET (measured in a logged-in session; the REST detail still answered), so the extension now requests the detail for the opened conversation itself.
+2026-12-24 — live capture verified end to end on the newer interface (extension 0.2.0, build bmy1o72lg), read back from the archive with an equal hash. Not a finished history backfill.

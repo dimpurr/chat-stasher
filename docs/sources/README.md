@@ -36,13 +36,13 @@ The Status column uses exactly the words and rules of [docs/support.md](../suppo
 
 | Page | Surface | Status | Last verified |
 |---|---|---|---|
-| [chat.deepseek.com (web)](web-deepseek.md) | web | verified end-to-end | 2026-11-06 |
+| [chat.deepseek.com (web)](web-deepseek.md) | web | verified end-to-end | 2026-12-24 |
 | [perplexity.ai (web)](web-perplexity.md) | web | experimental | not yet verified end to end |
-| [chatgpt.com (web)](web-chatgpt.md) | web | verified end-to-end | needs re-check (2026-09-24) |
-| [gemini.google.com (web)](web-gemini.md) | web | verified end-to-end | needs re-check (2026-09-24) |
-| [claude.ai (web)](web-claude.md) | web | verified end-to-end | needs re-check (2026-09-24) |
+| [chatgpt.com (web)](web-chatgpt.md) | web | verified end-to-end | 2026-12-24 |
+| [gemini.google.com (web)](web-gemini.md) | web | verified end-to-end | 2026-12-24 |
+| [claude.ai (web)](web-claude.md) | web | verified end-to-end | 2026-12-24 |
 | [kimi.com (web)](web-kimi.md) | web | experimental | not yet verified end to end |
-| [grok.com (web)](web-grok.md) | web | verified end-to-end | needs re-check (2026-09-24) |
+| [grok.com (web)](web-grok.md) | web | verified end-to-end | 2026-12-24 |
 
 These are the platforms the browser extension captures; the row for each is read from the extension's own platform table. `Last verified` for a platform is the date of a live acceptance run of the build the record names.
 

@@ -179,6 +179,7 @@ reclaim = "auto"   # or "off"
 - `off` means off: `reclaim-stage --apply` on this stage, including the one a weekly job runs, deletes nothing, exits `1` and says why. `--even-if-off` does it once by hand. An error in `[stage]` stops `reclaim-stage --apply` too.
 - `chat-stasher stage reclaim auto|off` answers for the directory `[stage] path` names. With a `--stage` that names another directory it writes nothing; edit `[stage] path` first.
 - A staged session is removed only when **every destination that has to prove it** holds exactly those bytes in the archive. A destination that is lagging or was never pushed is not asked, and at least one must answer. If one that has to answer cannot, nothing is removed. At least one of them must be off the disk that holds the stage.
+- The proof reads back only the staged sessions it is about to remove, from each destination that has to prove them, with as many workers as that destination has connections, and prints how far it is once a minute. Its cost grows with what is being removed, not with the size of the archive. It is not a check of the whole archive; that is `verify`.
 - A clean-up never changes the backup's result or exit code. If it is blocked or fails, it tries again a day later.
 
 `chat-stasher status` and `doctor` show the setting, where it comes from, the last clean-up, the next due date and the stage size.

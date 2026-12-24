@@ -21,7 +21,7 @@ under its own heading below.
 
 #### Added
 
-- **ChatGPT Dots read as one conversation.** An archived Dot room is shown, searched and counted as one conversation: the current copy of each message in timestamp order, deleted messages left out (every copy stays in the archive), and "Speaker unknown" where the sender could not be told. Experimental: not verified against the live site.
+- **ChatGPT Dots read as one conversation.** An archived Dot room is shown, searched and counted as one conversation: the current copy of each message in timestamp order, deleted messages left out (every copy stays in the archive), and "Speaker unknown" where the sender could not be told. Experimental.
 - **`chat-stasher stage reclaim auto|off`**, and `--stage` may be left out of `run-once`, `reclaim-stage` and `schedule` when the config names the stage.
 
 - **Backup runs clean up the stage (ADR-067).** One `[stage]` table says where the stage is and whether it may be reclaimed, and `run-once` does it; there is no second timer to install. A fresh `setup` writes `reclaim = "auto"`; the first deletion comes seven days later, then weekly. Nothing is deleted without the proof that the archive holds the same bytes, and never when no healthy destination is off the stage's disk. **If you upgraded:** a loaded weekly reclaim job for the stage keeps it `auto` and is replaced by the setting after the first clean-up a backup run completes; without that job the setting is undecided, nothing is deleted, and `status` asks for `chat-stasher stage reclaim auto` or `off`. `status`, `doctor`, the menu bar app and `status --json` show the setting, last and next clean-up, stage size, and a destination a clean-up skipped that is owed a `dest-init`.
@@ -564,6 +564,8 @@ under its own heading below.
 
 #### Changed
 
+- **The clean-up proof reads only what it is about to delete.** It used to dump every session of every machine one request after another. It now reads the wanted sessions with as many workers as the destination has connections, prints how far it is once a minute, and records how long the attempt took. A damaged or unreadable session elsewhere in the archive no longer blocks a clean-up, and is not checked by it; `verify` is the check of the whole archive.
+
 - **A pass that needs a few sessions from the archive reads those, not every
   tree.** The destination probe that closes a round's debts — and `verify`'s
   manifest reconcile, which asks the same question — used to list every file
@@ -1062,7 +1064,7 @@ under its own heading below.
 
 #### Added
 
-- **ChatGPT Dots are archived (experimental).** While history backfill is switched on, a job of its own reads the account's Dot rooms with GET requests, whatever state the history ledgers are in: new messages at most hourly, the whole room again weekly, only new or changed messages delivered. The popup and the status report say how far it got. Tested on synthetic bodies; not yet run against the live site.
+- **ChatGPT Dots are archived (experimental).** While history backfill is switched on, a job of its own reads the account's Dot rooms with GET requests, whatever state the history ledgers are in: new messages at most hourly, the whole room again weekly, only new or changed messages delivered. The popup and the status report say how far it got. One Dot was archived from the live site on 2026-12-24 and matched in the archive.
 
 - **The extension without any CLI is a supported state, not a breakage.** The
   popup now shows a first-run card: what this is, why the half that writes
@@ -1184,12 +1186,16 @@ under its own heading below.
 
 #### Fixed
 
-- **claude.ai's newer interface is captured.** That interface loads a conversation over binary RPC with no REST request to observe; the extension now requests the REST detail of the conversation on screen itself. One live read reached the stage on 2026-12-24; re-reads after a send are not yet tried live.
+- **claude.ai's newer interface is captured.** That interface loads a conversation over binary RPC with no REST request to observe; the extension now requests the REST detail of the conversation on screen itself. One live read was archived on 2026-12-24; re-reads after a send are not yet tried live.
 - **The DeepSeek history list no longer stops after its first page.** It is paged by `lte_cursor`, as the site's own page does; a listing an older build stopped starts again from the top.
 - **One failing conversation no longer holds a platform's queue.** After three failures in a row it is set aside until the others are done, and a conversation answering HTTP 404 or 410 stays owed, is asked again later and does not stop the platform unless twenty in a row say the same.
 - **A ChatGPT tab that had sent nothing no longer stops the history leg for good.** With history backfill switched on, the account id is read from the signed-in session, and when it is still unknown the leg waits and tries again instead of suspending.
 - **A slow native host is waited for.** Backfill coordination waits 30 seconds instead of 10, asks once more after a timeout, and no longer counts that failure against the conversation that was next.
 - **A DeepSeek list position saved by an older build restarts the listing.**
+- **One daily cap per platform and install.** Every history ledger and the Dot job share one count, one drawn cap and one gap between requests, so two accounts or Dots do not add a second cap.
+- **The signed-in ChatGPT account gets its own history ledger.** A ledger left by an older build that belonged to no account is no longer retried, another account's ledger waits for that account, and nothing already held is fetched twice.
+- **A platform that was seen but is not collected has a status row, and two writes at once no longer drop a platform from the backfill list.**
+- **Expected events stay out of the browser's error list.**
 - **A platform that never ran is reported.** The status report says "history backfill has not run yet" instead of leaving the platform out.
 - **Long Grok conversations are no longer refused before they are asked for.** The content request's body ceiling is 256 KiB instead of 4 KiB.
 

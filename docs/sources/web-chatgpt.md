@@ -9,7 +9,7 @@
 | Channel | stable |
 | Capture credibility | from-source |
 | Status | verified end-to-end |
-| Last verified end to end | needs re-check (2026-09-24) (extension 0.1.0.18): live acceptance: real conversations archived end to end on a real machine (main e71eb33) |
+| Last verified end to end | 2026-12-24 (extension 0.2.0): live capture only, build 0.2.0+bmy1o72lg: a conversation opened in a logged-in tab was sealed and read back from the archive with an equal sha256; not a finished history backfill |
 
 OS availability comes from the browser registration table, not from this row: see the browser grid in [the support tables](../support.md).
 <!-- END GENERATED -->
@@ -26,7 +26,7 @@ All ledgers of a platform in one install, and Dots, share one daily cap and one 
 
 ### Dots
 
-**Experimental:** Dot support ships in the stable build but is not verified: it is tested against synthetic bodies in shapes measured in a logged-in session, and no Dot has been archived from the live site yet.
+**Experimental:** Dot support ships in the stable build. On 2026-12-24 one Dot was archived from the live site and read back from the archive with equal hashes; more than one Dot, the second list page, a reload during a walk and a later new message have not been tried live.
 
 The extension also archives the account's Dots, whose main conversations are messaging rooms outside the conversation list. This is a job of its own on the backfill alarm: it needs the backfill switch, a reachable archive, an open ChatGPT tab and a known account, and does not depend on the history ledgers. It reads three routes, all with GET: `/backend-api/tbo?limit=10&include_room_preview=true` (the Dots), `/backend-api/messaging/rooms/<room>` (who is in the room) and `/backend-api/messaging/rooms/<room>/messages?limit=32[&before=<message>]`. It never posts, marks nothing read and opens no page. It counts against the platform's one daily cap and keeps the same gap between requests as the history ledgers; part of the cap is kept back for a Dot's new messages. It pauses after HTTP 401, 429 or a response it cannot prove is for this account; other failures (403 included) pause only the Dot concerned. It shares a wake with the ChatGPT history fetch, and takes one of its own when history has nothing to run for ChatGPT.
 
@@ -36,7 +36,7 @@ Each room is one session, `chatgpt.dot-<room id>`. A delivery holds only the mes
 
 The live capture leg observes conversations whenever they are loaded in an active browser tab while the extension is enabled. What it observes, it captures completely: the full branching message tree is archived. Conversations that were never visited while the extension was running are not captured by the live leg.
 
-A historical backfill leg is implemented to systematically retrieve conversation history across your account: it enumerates main conversations, archived conversations, and per-project conversations using separate resumable cursors, requesting the conversation text for each. However, a completed historical backfill has not yet been observed in a live browser. Historical conversations can also be imported using official data exports once supported (see [the ChatGPT export page](import-chatgpt.md)). The live capture leg was verified end to end on 2026-09-24 using extension build 0.1.0.18.
+A historical backfill leg is implemented to systematically retrieve conversation history across your account: it enumerates main conversations, archived conversations, and per-project conversations using separate resumable cursors, requesting the conversation text for each. However, a completed historical backfill has not yet been observed in a live browser. Historical conversations can also be imported using official data exports once supported (see [the ChatGPT export page](import-chatgpt.md)). The live capture leg was last verified end to end on 2026-12-24 with extension 0.2.0 (build `bmy1o72lg`): one conversation, read back from the archive with an equal hash. That is live capture only, not a finished backfill.
 
 ## Quirks
 
@@ -60,3 +60,4 @@ Load the extension in a Chromium browser, log into `https://chatgpt.com`, and op
 2026-09-24 — live acceptance: real conversations captured and archived end to end on a real machine by extension build 0.1.0.18 (commit e71eb33).
 2026-10-02 — workspace-scoped backfill ledgers introduced with fingerprinted HMAC account leases and migration support.
 2026-12-24 — Dots archived from their messaging rooms (tested with synthetic bodies in the measured shapes; not yet run against the live site). The list's cursor parameter and the sender rules are not yet confirmed against the live site.
+2026-12-24 — live capture verified end to end (extension 0.2.0, build bmy1o72lg): one conversation and, with build bmy1s07d7, one Dot read back from the archive with equal hashes. Not a finished history backfill.
