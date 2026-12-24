@@ -2,9 +2,8 @@
 //! `apps/extension/lib/backfill/dot.ts`.
 //!
 //! One session holds one room. Each delivery carries only new or changed
-//! messages, pages arrive newest first, and an edit or a deletion is a higher
-//! revision of the same message id, so which text is current is a whole-body
-//! fact. Every revision stays in the archived shards; this is the current view.
+//! messages, pages arrive newest first, and an edit or a deletion is another
+//! copy of the same message id, so which text is current is a whole-body fact. Every revision stays in the archived shards; this is the current view.
 
 use super::{blocks_from_content, message_time, payload, Conversation, Message, MessageTime, Role};
 use serde_json::Value;
@@ -18,9 +17,45 @@ pub(crate) fn is_delivery(payload: &Value) -> bool {
     payload.get("schema").and_then(Value::as_str) == Some(SCHEMA)
 }
 
+/// Which of two copies of a thing is current: the later capture. A `revision`
+/// counts within one install only (it restarts on a reinstall, and each browser
+/// counts for itself), so it settles nothing between lines.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// The line's `captured_at`, in microseconds; `None` when it has none that
+    /// reads.
+    captured: Option<i64>,
+    line: usize,
+}
+
+impl Seen {
+    fn of(value: &Value, line: usize) -> Self {
+        let captured = value
+            .get("captured_at")
+            .and_then(Value::as_str)
+            .and_then(micros);
+        Self { captured, line }
+    }
+
+    /// Whether a copy from a later line replaces `held`. Equal times, and a
+    /// pair in which either time is unknown, keep archive order.
+    fn replaces(self, held: Self) -> bool {
+        match (self.captured, held.captured) {
+            (Some(new), Some(old)) => new >= old,
+            _ => true,
+        }
+    }
+}
+
+fn micros(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.timestamp_micros())
+}
+
 /// One room's archived body, folded to the source's latest state.
 pub(crate) struct DotSession {
-    /// The latest revision of every message that is not deleted, ordered by
+    /// The current copy of every message that is not deleted, ordered by
     /// timestamp and then id. A message without a readable time comes last.
     pub(crate) messages: Vec<DotMessage>,
     /// Deliveries of [`SCHEMA`] that were read.
@@ -50,10 +85,10 @@ pub(crate) fn fold<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<D
         unrendered: 0,
         unrecognized: 0,
     };
-    let mut latest: BTreeMap<String, (u64, Value)> = BTreeMap::new();
-    let mut room = Value::Null;
+    let mut latest: BTreeMap<String, (Seen, u64, Value)> = BTreeMap::new();
+    let mut room: Option<(Seen, Value)> = None;
     let mut saw_dot = false;
-    for line in lines.filter(|line| !line.trim().is_empty()) {
+    for (index, line) in lines.filter(|line| !line.trim().is_empty()).enumerate() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             session.unrecognized += 1;
             continue;
@@ -70,9 +105,11 @@ pub(crate) fn fold<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<D
             continue;
         };
         session.deliveries += 1;
-        // Deliveries are appended, so the last room block is the current one.
+        let seen = Seen::of(&value, index);
         if let Some(block) = body.pointer("/dot/room") {
-            room = block.clone();
+            if !room.as_ref().is_some_and(|(held, _)| !seen.replaces(*held)) {
+                room = Some((seen, block.clone()));
+            }
         }
         for record in records {
             let id = record.get("id").and_then(Value::as_str);
@@ -81,8 +118,14 @@ pub(crate) fn fold<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<D
                 session.unrendered += 1;
                 continue;
             };
-            if !latest.get(id).is_some_and(|(held, _)| *held > revision) {
-                latest.insert(id.to_string(), (revision, record.clone()));
+            let current = match latest.get(id) {
+                // One delivery is one install's, so here the revision counts.
+                Some((held, newest, _)) if held.line == index => revision >= *newest,
+                Some((held, _, _)) => seen.replaces(*held),
+                None => true,
+            };
+            if current {
+                latest.insert(id.to_string(), (seen, revision, record.clone()));
             }
         }
     }
@@ -92,10 +135,10 @@ pub(crate) fn fold<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<D
     // `latest` iterates by id, and the sort below is stable.
     let mut messages: Vec<DotMessage> = latest
         .into_values()
-        .map(|(_, record)| record)
+        .map(|(_, _, record)| record)
         .filter(|record| matches!(record.get("deleted_at"), None | Some(Value::Null)))
         .map(|record| DotMessage {
-            role: sender(&record, &room),
+            role: sender(&record, room.as_ref().map(|(_, block)| block)),
             time: message_time(record.get("timestamp")),
             record,
         })
@@ -110,8 +153,7 @@ fn order_key(record: &Value) -> (bool, Option<i64>) {
     let micros = record
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-        .map(|time| time.timestamp_micros());
+        .and_then(micros);
     (micros.is_none(), micros)
 }
 
@@ -119,8 +161,10 @@ fn order_key(record: &Value) -> (bool, Option<i64>) {
 /// that was not identified when the message was stored; where it does not, the
 /// message's own `role` stands. The site's role is never used: it says `user`
 /// for the Dot too.
-fn sender(record: &Value, room: &Value) -> Role {
-    let members = room.get("members").and_then(Value::as_array);
+fn sender(record: &Value, room: Option<&Value>) -> Role {
+    let members = room
+        .and_then(|room| room.get("members"))
+        .and_then(Value::as_array);
     let by_ref = |wanted: &str| {
         members?
             .iter()

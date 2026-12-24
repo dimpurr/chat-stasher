@@ -98,7 +98,7 @@ fn walked() -> String {
 }
 
 #[test]
-fn a_dot_reads_as_one_conversation_in_time_then_id_order_with_the_latest_revision() {
+fn a_dot_reads_as_one_conversation_in_time_then_id_order_with_each_message_once() {
     let conversation = normalize("chatgpt", &walked());
     assert_eq!(texts(&conversation), ["one", "two", "three", "four new"]);
     assert_eq!(conversation.message_total, 4);
@@ -113,14 +113,88 @@ fn a_dot_reads_as_one_conversation_in_time_then_id_order_with_the_latest_revisio
     ));
 }
 
+/// A sealed delivery with the envelope fields a second copy is judged by:
+/// when it was captured (`minute` after [`T0`]) and by which install.
+fn captured(install: &str, minute: Option<i64>, messages: &[Value]) -> String {
+    let mut line: Value = serde_json::from_str(&delta(messages)).unwrap();
+    line["install_id"] = json!(install);
+    if let Some(minute) = minute {
+        line["captured_at"] = json!(at(minute));
+    }
+    line.to_string()
+}
+
+fn current(lines: &[String]) -> Vec<String> {
+    texts(&normalize("chatgpt", &lines.join("\n")))
+}
+
+fn one(revision: u64, text: &str) -> [Value; 1] {
+    [msg("m1", 1, "me", revision, text)]
+}
+
 #[test]
-fn the_highest_revision_wins_whatever_order_the_lines_are_in() {
-    let body = [
-        delta(&[msg("m1", 1, "me", 2, "new")]),
-        delta(&[msg("m1", 1, "me", 1, "old")]),
-    ]
-    .join("\n");
-    assert_eq!(texts(&normalize("chatgpt", &body)), ["new"]);
+fn after_a_reinstall_the_newer_text_wins_although_revisions_restart() {
+    let lines = [
+        captured("a", Some(10), &one(1, "first")),
+        captured("a", Some(20), &one(3, "third")),
+        captured("b", Some(30), &one(1, "after reinstall")),
+    ];
+    assert_eq!(current(&lines), ["after reinstall"]);
+}
+
+#[test]
+fn two_installs_interleaved_are_ordered_by_capture_time_not_by_revision() {
+    // The second browser's older look reaches the archive last.
+    let lines = [
+        captured("a", Some(10), &one(1, "old")),
+        captured("a", Some(40), &one(2, "newest")),
+        captured("b", Some(20), &one(5, "stale")),
+    ];
+    assert_eq!(current(&lines), ["newest"]);
+}
+
+/// The stated rule, pinned with its cost: capture time decides, so a delivery
+/// stamped by a clock that was moved back does not replace an earlier one.
+#[test]
+fn a_clock_moved_back_leaves_the_version_with_the_later_stamp_current() {
+    let lines = [
+        captured("a", Some(60), &one(1, "stamped later")),
+        captured("a", Some(30), &one(2, "stamped earlier")),
+    ];
+    assert_eq!(current(&lines), ["stamped later"]);
+}
+
+#[test]
+fn equal_missing_or_unreadable_capture_times_fall_back_to_archive_order() {
+    let mut unreadable: Value =
+        serde_json::from_str(&captured("a", None, &one(1, "last"))).unwrap();
+    unreadable["captured_at"] = json!("yesterday");
+    for later in [
+        captured("b", Some(10), &one(1, "last")),
+        captured("b", None, &one(1, "last")),
+        unreadable.to_string(),
+    ] {
+        let lines = [captured("a", Some(10), &one(9, "first")), later];
+        assert_eq!(current(&lines), ["last"]);
+    }
+    let same_line = [msg("m1", 1, "me", 2, "two"), msg("m1", 1, "me", 1, "one")];
+    assert_eq!(current(&[captured("a", Some(10), &same_line)]), ["two"]);
+}
+
+#[test]
+fn the_room_block_of_the_latest_capture_names_the_sender() {
+    let with_room = |minute, room| {
+        let mut line: Value = serde_json::from_str(&delta_in("Dot a", room, &[])).unwrap();
+        line["captured_at"] = json!(at(minute));
+        line.to_string()
+    };
+    let lines = [
+        captured("a", Some(1), &one(1, "hello")),
+        with_room(30, room("member-aeon_id", Some("me"))),
+        with_room(20, room("member-aeon_id", Some("bot"))),
+    ];
+    let conversation = normalize("chatgpt", &lines.join("\n"));
+    assert_eq!(conversation.messages[0].role, Role::Assistant);
 }
 
 #[test]
@@ -181,7 +255,7 @@ fn a_deleted_message_leaves_the_current_view_and_search() {
 }
 
 #[test]
-fn search_holds_the_current_revision_once() {
+fn search_holds_the_current_copy_once() {
     let doc = extract_index_document_for("chatgpt", walked().as_bytes()).unwrap();
     assert!(doc.is_indexable());
     assert_eq!(doc.body, "one\ntwo\nthree\nfour new");
@@ -301,7 +375,8 @@ fn an_ordinary_conversation_that_mentions_the_schema_is_read_as_before() {
 
 /// What `dot.ts` itself delivered (commit 8ee8a3b7) for a synthetic room walked
 /// in pages of two, then walked again after an edit, a deletion and a message
-/// from someone the room does not list. Each `raw.text` is its output verbatim.
+/// from someone the room does not list. Each line's `raw.text` and `captured_at` are its
+/// output; the rest of the envelope is written by the generator.
 #[test]
 fn the_extensions_own_deliveries_read_as_one_conversation() {
     let body = include_str!("fixtures/dot_delta_extension.jsonl");
