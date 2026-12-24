@@ -129,6 +129,22 @@ pub enum AssemblyError {
     SessionIdMismatch { found: String },
 }
 
+impl AssemblyError {
+    /// The failure in fixed words, for a record that outlives this read (an
+    /// activity-index row). [`fmt::Display`] can quote what the line held;
+    /// this never does.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            AssemblyError::NotJson { .. } => "a shard line is not JSON",
+            AssemblyError::ForeignShape { .. } => "a line carries a foreign schema",
+            AssemblyError::CorruptRecord { .. } => "a record line is corrupted",
+            AssemblyError::MissingSession => "the shards hold no session row",
+            AssemblyError::MissingOrder { .. } => "a row is missing its ordering column",
+            AssemblyError::SessionIdMismatch { .. } => "a line names another session",
+        }
+    }
+}
+
 impl fmt::Display for AssemblyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

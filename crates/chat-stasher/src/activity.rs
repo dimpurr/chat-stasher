@@ -3236,6 +3236,28 @@ pub fn build_row(session_id: &str, machine: &str, harness: &str, lines: &[&str])
     }
 }
 
+/// The row of a session whose stored shards could not be assembled into a body.
+///
+/// One such session must not cost every other session its row, and nothing
+/// about it was measured: its times are [`TimeSource::Unknown`] with the
+/// reason, never [`TimeSource::NoConversationContent`]. `measured_body` stays
+/// unset so no later build carries this row forward as a measurement.
+pub fn unassembled_row(
+    session_id: &str,
+    machine: &str,
+    harness: &str,
+    error: &crate::opencode_records::AssemblyError,
+) -> ActivityRow {
+    let mut row = build_row(session_id, machine, harness, &[]);
+    row.time_source = TimeSource::Unknown {
+        why: format!(
+            "the session could not be assembled from its shards: {}",
+            error.reason()
+        ),
+    };
+    row
+}
+
 /// The one `AccountIdSource` whose value hashes a **person's** id, and so the
 /// only stored source `account_keys` turns into an account key.
 ///
@@ -6928,6 +6950,34 @@ mod tests {
             provenance.supplement.as_ref().unwrap()["observedAt"],
             "2026-09-25T12:00:00.000Z"
         );
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_assembled_is_unknown_not_empty() {
+        // The stage shape left when a reclaimed session changes again: the
+        // shard holds a changed part and no session row.
+        let part = serde_json::json!({"id": "p1", "message_id": "m1", "time_created": 1});
+        let body = crate::opencode_records::record_line(
+            "ses_x",
+            crate::opencode_records::RecordKind::Part,
+            "p1",
+            &part,
+        );
+        let error = crate::opencode_records::assemble_session_body(
+            "opencode.m.ses_x",
+            &[body],
+            crate::opencode_records::BodyView::Current,
+        )
+        .expect_err("a part alone has no envelope");
+
+        let row = unassembled_row("opencode.m.ses_x", "m", "opencode", &error);
+
+        let TimeSource::Unknown { why } = &row.time_source else {
+            panic!("expected Unknown, got {:?}", row.time_source);
+        };
+        assert!(why.contains("no session row"), "why: {why}");
+        assert_eq!((row.first_unix, row.last_unix), (None, None));
+        assert_eq!(row.measured_body, None);
     }
 
     // helpers -----------------------------------------------------------------
