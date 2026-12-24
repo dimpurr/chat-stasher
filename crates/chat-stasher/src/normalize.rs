@@ -133,6 +133,11 @@ pub enum Provenance {
 pub struct Conversation {
     pub messages: Vec<Message>,
     pub message_total: usize,
+    /// Voice calls shown, and the transcript entries shown inside them: numbers
+    /// of their own, never part of `message_total`. Only the Dot reader sets
+    /// them.
+    pub calls: usize,
+    pub transcript_entries: usize,
     pub unrendered_lines: usize,
     pub unrecognized_lines: usize,
     pub branch_nodes: usize,
@@ -168,6 +173,8 @@ impl Conversation {
         Self {
             messages: Vec::new(),
             message_total: 0,
+            calls: 0,
+            transcript_entries: 0,
             unrendered_lines: 0,
             unrecognized_lines: 0,
             branch_nodes: 0,

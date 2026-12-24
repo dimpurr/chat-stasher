@@ -924,7 +924,7 @@ pub fn analyze_session(harness: &str, lines: &[&str]) -> TimeAnalysis {
     // are those of the folded messages, not of the archived lines.
     if harness == "chatgpt" {
         if let Some(session) = crate::normalize::dot::fold(lines.iter().copied()) {
-            if session.deliveries > 0 {
+            if session.deliveries + session.call_records > 0 {
                 return dot_analysis(&session, titles.resolve());
             }
         }
@@ -1004,7 +1004,14 @@ pub fn analyze_session(harness: &str, lines: &[&str]) -> TimeAnalysis {
 fn dot_analysis(session: &crate::normalize::dot::DotSession, title: SessionTitle) -> TimeAnalysis {
     let mut stamps = Stamps::default();
     let mut untimed = 0usize;
+    let mut orphans = 0usize;
     for message in &session.messages {
+        if message.orphan_call {
+            orphans += 1;
+            if let Some(ended) = message.record.get("ended_at") {
+                stamps.add(ended, EpochMode::Rfc3339);
+            }
+        }
         match message.record.get("timestamp") {
             Some(raw) if stamp_from_value(raw, EpochMode::Rfc3339).is_some() => {
                 stamps.add(raw, EpochMode::Rfc3339)
@@ -1013,9 +1020,9 @@ fn dot_analysis(session: &crate::normalize::dot::DotSession, title: SessionTitle
         }
     }
     let unread = session.unrendered + session.unrecognized;
-    let line_count = (session.messages.len() + unread) as u64;
+    let line_count = (session.messages.len() - orphans + unread) as u64;
     let time_source = match stamps.first {
-        _ if line_count == 0 => TimeSource::NoConversationContent,
+        _ if line_count == 0 && orphans == 0 => TimeSource::NoConversationContent,
         Some(_) if unread + untimed == 0 => TimeSource::Messages { exact: true },
         Some(_) => TimeSource::PartialRange {
             how: RFC3339_HOW.to_string(),
@@ -1876,9 +1883,19 @@ fn array_at<'a>(payload: &'a serde_json::Value, path: &str) -> Option<&'a Vec<se
 
 /// ChatGPT: detail body `{create_time, update_time, mapping:{<id>:{message:
 /// {create_time}}}}`. `create_time` is a (possibly fractional) epoch second.
-/// A Dot delivery instead carries `messages[].timestamp`, RFC 3339 strings.
+/// A Dot delivery instead carries `messages[].timestamp`, RFC 3339 strings, and
+/// a Dot call record the call's end and duration (its entries have no times).
 fn chatgpt_span(payload: &serde_json::Value) -> WebSpan {
     let mut msg = Stamps::default();
+    if crate::normalize::dot::is_call_record(payload) {
+        let (start, end) = crate::normalize::dot::call_times(payload);
+        for micros in [start, end].into_iter().flatten() {
+            if let Some(time) = chrono::DateTime::from_timestamp_micros(micros) {
+                let text = serde_json::Value::String(time.to_rfc3339());
+                msg.add(&text, EpochMode::Rfc3339);
+            }
+        }
+    }
     if crate::normalize::dot::is_delivery(payload) {
         if let Some(messages) = array_at(payload, "messages") {
             msg.add_field(messages.iter(), "timestamp", EpochMode::Rfc3339);
