@@ -3292,6 +3292,9 @@ struct ActivityIndexOutcome {
     sessions_indexed: usize,
     /// Number of sessions indexed with an unknown harness.
     sessions_without_harness: usize,
+    /// Sessions whose shards could not be assembled: each has a row with an
+    /// unknown time, so the index is complete in rows and not in times.
+    sessions_unassembled: usize,
     /// Number of sessions an incremental build carried forward from the
     /// previous index without re-reading their bodies (SYNC-D). Always zero
     /// in a full rebuild.
@@ -3428,6 +3431,7 @@ struct ActivityIndexContext {
     recorded_bodies: Option<BTreeMap<String, activity::MeasuredBody>>,
     session_provenance: BTreeMap<String, activity::SessionProvenance>,
     sessions_without_harness: usize,
+    sessions_unassembled: usize,
     shard_bytes_read_hashed: u64,
 }
 
@@ -3611,22 +3615,35 @@ impl ActivityIndexContext {
         // while the analyzed lines are the assembled view, so an
         // increment-era session keeps an honest line count and deleted
         // turns stay out of the index (reachable through
-        // `read`/`export --include-deleted` instead). An assembly failure
-        // is a read failure, never a short index row.
+        // `read`/`export --include-deleted` instead). A session that cannot
+        // be assembled gets a row that says so, never a short one, and no
+        // state entry, so the next build tries it again.
         let lines: Vec<String> = if chat_stasher::opencode_records::harness_is_opencode(session_id)
         {
             let owned: Vec<Vec<u8>> = selected_bodies.into_iter().cloned().collect();
-            let assembled = chat_stasher::opencode_records::project_session_body(
+            let assembled = match chat_stasher::opencode_records::project_session_body(
                 session_id,
                 &owned,
                 chat_stasher::opencode_records::BodyView::Current,
-            )
-            .map_err(|error| {
-                ActivityIndexError::Read(format!(
-                    "cannot assemble session {}: {error}",
-                    chat_stasher::id::short_session_id(session_id)
-                ))
-            })?;
+            ) {
+                Ok(assembled) => assembled,
+                Err(error) => {
+                    self.sessions_unassembled += 1;
+                    eprintln!(
+                        "activity-index: session {} cannot be assembled — indexed with unknown \
+                         time: {}",
+                        chat_stasher::id::short_session_id(session_id),
+                        error.reason()
+                    );
+                    let mut row =
+                        activity::unassembled_row(session_id, &self.machine, &harness, &error);
+                    self.stamp_session_provenance(
+                        &mut row,
+                        self.previous.as_ref().and_then(|rows| rows.get(session_id)),
+                    );
+                    return Ok((row, None));
+                }
+            };
             String::from_utf8_lossy(&assembled)
                 .lines()
                 .map(|line| line.to_string())
@@ -3965,6 +3982,7 @@ fn build_activity_index(
         recorded_bodies,
         session_provenance,
         sessions_without_harness: 0,
+        sessions_unassembled: 0,
         shard_bytes_read_hashed: 0,
     };
     // The last build's working record: the increment's only shortcut, and a
@@ -4178,6 +4196,7 @@ fn build_activity_index(
     Ok(ActivityIndexOutcome {
         sessions_indexed: rows_written,
         sessions_without_harness: ctx.sessions_without_harness,
+        sessions_unassembled: ctx.sessions_unassembled,
         sessions_carried,
         out_path,
         elapsed: started.elapsed(),
@@ -4488,6 +4507,13 @@ fn cmd_activity_index(
                          partition's index is written only by the machine that owns it"
                     );
                 }
+                if outcome.sessions_unassembled > 0 {
+                    println!(
+                        "[activity-index] unassembled: {} session(s) could not be assembled from \
+                         their shards — indexed with unknown time",
+                        outcome.sessions_unassembled
+                    );
+                }
                 if outcome.sessions_without_harness > 0 {
                     println!(
                         "[activity-index] no-harness: {} session(s) name no harness this build knows \
@@ -4534,6 +4560,13 @@ fn cmd_activity_index(
                 outcome.shard_bytes_read_hashed
             );
             println!("[activity-index] index    : {}", outcome.out_path.display());
+            if outcome.sessions_unassembled > 0 {
+                println!(
+                    "[activity-index] unassembled: {} session(s) could not be assembled from their \
+                     shards — indexed with unknown time",
+                    outcome.sessions_unassembled
+                );
+            }
             if outcome.sessions_without_harness > 0 {
                 println!(
                     "[activity-index] no-harness: {} session(s) name no harness this build knows \
@@ -4784,6 +4817,8 @@ struct DerivedIndexOutcome {
     sessions_indexed: usize,
     /// Sessions whose id named no harness this build knows (`unknown`).
     sessions_without_harness: usize,
+    /// Sessions whose shards could not be assembled: rows with unknown time.
+    sessions_unassembled: usize,
     /// The machine's snapshots this walk read, newest first.
     snapshots_scanned: usize,
     /// Every snapshot in the repository, so a short scan cannot render as a
@@ -4862,6 +4897,7 @@ fn rebuild_activity_index_from_archive(
     }
     let mut sessions_indexed = 0usize;
     let mut sessions_without_harness = 0usize;
+    let mut sessions_unassembled = 0usize;
     // A write failure must come back as exit 1, not as the exit-3 "the read did
     // not finish" the walk itself reports, so it is recorded here and checked
     // once the walk is over. The walk keeps going so the message names the
@@ -4894,17 +4930,30 @@ fn rebuild_activity_index_from_archive(
             // line count and timeline instead of counting every record
             // several times (and deleted turns stay out of the index —
             // they remain reachable through `read`/`export --include-deleted`).
-            // An assembly failure is a read failure, never a short count.
+            // A session that cannot be assembled gets a row that says so,
+            // never a short count.
             let bytes: Vec<u8> = if chat_stasher::opencode_records::harness_is_opencode(session_id)
             {
-                chat_stasher::opencode_records::project_session_body(
+                match chat_stasher::opencode_records::project_session_body(
                     session_id,
                     &shard_bodies
                         .iter()
                         .map(|(_, body)| body.clone())
                         .collect::<Vec<_>>(),
                     chat_stasher::opencode_records::BodyView::Current,
-                )?
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let row = activity::unassembled_row(session_id, machine, &harness, &error);
+                        if let Err(e) = index_temp.write_all(activity::to_jsonl(&row).as_bytes()) {
+                            write_error = Some(format!("cannot append activity row: {e}"));
+                            return Ok(());
+                        }
+                        sessions_indexed += 1;
+                        sessions_unassembled += 1;
+                        return Ok(());
+                    }
+                }
             } else {
                 shard_bodies
                     .iter()
@@ -4966,6 +5015,7 @@ fn rebuild_activity_index_from_archive(
     Ok(DerivedIndexOutcome {
         sessions_indexed,
         sessions_without_harness,
+        sessions_unassembled,
         snapshots_scanned: read.snapshots_scanned,
         snapshots_in_repo: read.snapshots_in_repo,
         out_path,
@@ -10173,6 +10223,13 @@ fn run_once_pass_with(
                 outcome.out_path.display(),
                 outcome.elapsed.as_millis()
             );
+            if outcome.sessions_unassembled > 0 {
+                eprintln!(
+                    "[run-once] warning: activity-index: {} session(s) could not be assembled — \
+                     indexed with unknown time",
+                    outcome.sessions_unassembled
+                );
+            }
         }
         Err(err) => {
             // The index is observability, not data. Push is the primary duty of
