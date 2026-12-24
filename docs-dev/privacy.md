@@ -166,8 +166,10 @@ the sentence.
    `apps/extension/entrypoints/dw-bridge.content.ts:699-712`). Finding the
    organization that request is addressed to can add one
    `GET /api/organizations`, when neither the page's own requests nor its cookie
-   names it. This way of capturing is tested against synthetic responses and has
-   not been observed working in a live browser.
+   names it. On 2026-12-24 one conversation opened on this interface in a live
+   browser was read this way and sealed into the stage; its push and read-back
+   from an archive have not been shown, and the re-reads after an action and the
+   switch between conversations inside the app have not been tried live.
    **The third is ChatGPT Dots, and only while the history backfill runs.** A
    Dot's main conversation is a messaging room outside the conversation list. The
    extension reads three routes, all with GET and with the same access token and

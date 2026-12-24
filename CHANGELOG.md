@@ -1184,7 +1184,7 @@ under its own heading below.
 
 #### Fixed
 
-- **claude.ai's newer interface is captured (not yet observed live).** That interface loads a conversation over binary RPC with no REST request to observe; the extension now requests the REST detail of the conversation on screen itself.
+- **claude.ai's newer interface is captured.** That interface loads a conversation over binary RPC with no REST request to observe; the extension now requests the REST detail of the conversation on screen itself. One live read reached the stage on 2026-12-24; re-reads after a send are not yet tried live.
 - **The DeepSeek history list no longer stops after its first page.** It is paged by `lte_cursor`, as the site's own page does; a listing an older build stopped starts again from the top.
 - **One failing conversation no longer holds a platform's queue.** After three failures in a row it is set aside until the others are done, and a conversation answering HTTP 404 or 410 stays owed, is asked again later and does not stop the platform unless twenty in a row say the same.
 - **Long Grok conversations are no longer refused before they are asked for.** The content request's body ceiling is 256 KiB instead of 4 KiB.

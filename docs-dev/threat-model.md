@@ -307,7 +307,9 @@ once per opened conversation and at most six times after an action, stopping on
 extension does not decode the RPC. **ChatGPT Dots** (experimental, only while
 backfill runs) add GETs of the Dot list, a room's members and its messages: new
 messages at most hourly, the whole room again weekly
-(`apps/extension/lib/backfill/dot.ts:25-35`). Neither has been observed running
+(`apps/extension/lib/backfill/dot.ts:25-35`). On 2026-12-24 one live read on
+claude.ai was sealed into the stage (push and archive read-back not shown; the
+re-reads after an action not tried). The Dot reads have not been observed running
 against the live site. **Backfill is
 different** — it walks conversation lists and detail endpoints
 (`apps/extension/lib/backfill/engine.ts:2217-2226`, `:3129-3133`), which produces a
