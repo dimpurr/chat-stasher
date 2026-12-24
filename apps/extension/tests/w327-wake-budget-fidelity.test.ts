@@ -25,6 +25,9 @@ vi.mock('../lib/backfill/chatgpt-account-ledgers', async (original) => ({
   ...await original<typeof import('../lib/backfill/chatgpt-account-ledgers')>(),
   noteChatGptAccount: async () => {},
 }));
+// Likewise Dots: they ask the same platform after the history fetch and, sharing
+// its pace, extend the wake; that shared gap is covered by w1224-shared-daily-cap.
+vi.mock('../lib/backfill/dot-run', () => ({ runDotJob: async () => 'ran' }));
 
 const ORIGIN = 'https://chatgpt.com';
 const START = new Date(2026, 9, 1, 12, 0, 0, 0).getTime();
@@ -157,9 +160,6 @@ function transport() {
   return withChatGptLeaseIdentity(async (url: string) => {
     const start = now;
     const path = new URL(url).pathname;
-    // The same wake also reads the Dot list; this account has none. It is neither
-    // a history list nor a conversation body, and is left out of both counts.
-    if (path === '/backend-api/tbo') return { status: 200, text: JSON.stringify({ items: [], cursor: null }) };
     // Each platform response takes seven virtual seconds, independently of the
     // pacing delay before it. That duration must be included before rearming.
     now += 7_000;

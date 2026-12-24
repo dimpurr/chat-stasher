@@ -171,6 +171,7 @@ function paintBar(card: CoverageCardView): HTMLElement | null {
 
 function paintQuota(card: CoverageCardView): HTMLElement {
   const box = el('div', 'quota');
+  if (card.quota === null) return box;
   const meter = el('div', 'meter');
   const fill = el('i');
   const cap = card.quota.dayCap;

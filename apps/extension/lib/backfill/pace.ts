@@ -45,6 +45,7 @@
  *    pinned exact intervals keep asserting the same numbers.
  */
 
+import type { SharedPace } from './daily-budget';
 import { systemRandom, uniformBetween, type RandomFn } from './random';
 
 /** An injectable clock: tests count sleeps on a fake clock instead of really waiting. */
@@ -260,6 +261,8 @@ export class Pacer {
     readonly label: string,
     seedLastAt: number | null = null,
     private readonly random: RandomFn = systemRandom,
+    /** The platform-wide pace, when other ledgers or jobs ask the same platform. */
+    private readonly shared?: SharedPace,
   ) {
     this.last = seedLastAt;
   }
@@ -275,6 +278,19 @@ export class Pacer {
 
   /** Call before every real request. Returns the milliseconds actually waited. */
   async gate(): Promise<number> {
+    if (!this.shared) return this.gateNow();
+    const shared = this.shared;
+    // One at a time: two askers cannot both measure from the same last request.
+    return shared.serial(async () => {
+      const other = await shared.otherAt();
+      if (other !== null && (this.last === null || other > this.last)) this.last = other;
+      const waited = await this.gateNow();
+      await shared.stamp(this.last!);
+      return waited;
+    });
+  }
+
+  private async gateNow(): Promise<number> {
     const now = this.clock.now();
     if (this.last === null) {
       this.last = now;

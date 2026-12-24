@@ -44,6 +44,7 @@ import type { AccountIdSource } from './contract';
 import { t } from './i18n';
 import { planScopeIsOrganization } from './backfill/enumerate';
 import { describeFailureReason, droppedOf, failuresOf, type FailureEntry } from './backfill/failures';
+import type { DailyBudget } from './backfill/daily-budget';
 import { unavailableCount } from './backfill/debts';
 import { computeProgress, retryMinutesLeft, type ProgressInput } from './backfill/progress';
 import { SPEED_PLANS, presetFrom, type SpeedPreset } from './backfill/speed';
@@ -108,6 +109,8 @@ export interface CoverageInput {
   /** Identity of the browser profile that produced this snapshot. */
   install?: { install_id: string; browser: string; profile_label: string };
   scopes: readonly CoverageScopeInput[];
+  /** Each platform's one daily counter; a platform without one falls back to the ledger's share. */
+  daily?: Readonly<Record<string, DailyBudget>>;
   /** The explicit switch (`cs_backfill_enabled_v1`). Off by default and off means nothing runs. */
   enabled: boolean;
   /** Whether the archive's local host is currently unreachable (the delivery exit). */
@@ -310,20 +313,23 @@ function hoursIntoUtcDay(now: number): number {
 export const MEASURED_RATE_MIN_HOURS = 6;
 export const MEASURED_RATE_MIN_BODIES = 5;
 
-function speedOf(header: BackfillHeader, presetRaw: unknown, pending: number, now: number): CoverageSpeed {
+function speedOf(
+  header: BackfillHeader, presetRaw: unknown, pending: number, now: number, shared?: DailyBudget,
+): CoverageSpeed {
   const preset = presetFrom(presetRaw);
   const plan = SPEED_PLANS[preset];
   const planCap = plan.pace.detail.maxPerDay;
   const today = dayKeyOf(now);
-  const counterStale = header.detailToday.day !== today;
+  const used = shared ?? header.detailToday;
+  const counterStale = used.day !== today;
 
   // The ceiling actually in force today: the drawn cap, clamped by the plan — the same `min` the engine
   // applies (engine.ts), so the page cannot quote a number the engine would not enforce.
   const dayCap = planCap === null
     ? null
-    : Math.min(header.detailToday.cap ?? planCap, planCap);
+    : Math.min(used.cap ?? planCap, planCap);
 
-  const bodiesToday = counterStale ? 0 : header.detailToday.count;
+  const bodiesToday = counterStale ? 0 : used.count;
   const hoursToday = hoursIntoUtcDay(now);
   const measuredPerDay = !counterStale && hoursToday >= MEASURED_RATE_MIN_HOURS && bodiesToday >= MEASURED_RATE_MIN_BODIES
     ? (bodiesToday / hoursToday) * 24
@@ -436,7 +442,7 @@ function stateOf(input: CoverageScopeInput, enabled: boolean, hostPaused: boolea
   if (debt.pending.length === 0) return 'done';
   const today = dayKeyOf(now);
   const cap = speed.dayCap;
-  if (cap !== null && header.detailToday.day === today && header.detailToday.count >= cap) return 'capped';
+  if (cap !== null && !speed.counterStale && speed.bodiesToday >= cap) return 'capped';
   if (input.skippedReason !== null) return 'waiting';
   return 'in-progress';
 }
@@ -446,6 +452,7 @@ function rowOf(input: CoverageScopeInput, opts: {
   hostPaused: boolean;
   presetRaw: unknown;
   now: number;
+  daily?: CoverageInput['daily'];
   monthKey: (at: number) => string;
 }): CoverageRow {
   const { header, debt, platform, scope } = input;
@@ -480,7 +487,7 @@ function rowOf(input: CoverageScopeInput, opts: {
   const progress = computeProgress(progressInput);
 
   const failures = groupFailures(failuresOf(header));
-  const speed = speedOf(header, opts.presetRaw, pending, opts.now);
+  const speed = speedOf(header, opts.presetRaw, pending, opts.now, opts.daily?.[platform]);
 
   return {
     platform,
@@ -541,6 +548,7 @@ export function buildCoverage(input: CoverageInput): CoverageReport {
     presetRaw: input.presetRaw,
     now: input.now,
     monthKey,
+    daily: input.daily,
   };
   const rows = input.scopes
     .map((scope) => rowOf(scope, opts))

@@ -14,6 +14,7 @@ import {
   type DotReply,
 } from './dot';
 import type { HttpPort, HttpResponse, SinkOutcome } from './engine';
+import { dailyReserve, sharedPace, updateDaily } from './daily-budget';
 import { drawDailyCap, Pacer, type Clock, type PacePlan } from './pace';
 import { systemRandom, type RandomFn } from './random';
 import type { BackfillStore } from './store';
@@ -55,7 +56,8 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
   if (state === null) return 'paused';
   if (state.blocked && clock.now() < state.blocked.retryAt) return 'paused';
 
-  const pacer = new Pacer(job.pace, clock, 'detail', state.lastAt ?? null, job.random ?? systemRandom);
+  const pacer = new Pacer(job.pace, clock, 'detail', state.lastAt ?? null, job.random ?? systemRandom,
+    sharedPace(store, 'chatgpt', 'dot', () => dayKeyOf(clock.now())));
   let result: DotJobResult = 'ran';
   const block = async (why: string, pauseMs: number): Promise<DotReply> => {
     state.blocked = { at: clock.now(), count: (state.blocked?.count ?? 0) + 1, why, retryAt: clock.now() + pauseMs };
@@ -65,18 +67,24 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     return { kind: 'end' };
   };
 
-  const get = async (url: string): Promise<DotReply> => {
+  const get = async (url: string, _sessionId: string, fresh: boolean): Promise<DotReply> => {
+    // Dot requests are counted on the platform's one daily counter.
     const day = dayKeyOf(clock.now());
-    if (state.today?.day !== day) {
-      const cap = drawDailyCap(job.pace.maxPerDay, job.random ?? systemRandom, job.pace.dailyCapBand) ?? undefined;
-      state.today = { day, count: 0, ...(cap === undefined ? {} : { cap }) };
-    }
-    if (job.pace.maxPerDay !== null && state.today.count >= Math.min(state.today.cap ?? job.pace.maxPerDay, job.pace.maxPerDay)) {
-      return { kind: 'end' };
+    const hasDots = Object.keys(state.rooms).length > 0;
+    const today = await updateDaily(store, 'chatgpt', day, (budget) => {
+      budget.cap ??= drawDailyCap(job.pace.maxPerDay, job.random ?? systemRandom, job.pace.dailyCapBand) ?? undefined;
+      if (hasDots) budget.hasDots = true;
+    });
+    if (job.pace.maxPerDay !== null) {
+      const cap = Math.min(today.cap ?? job.pace.maxPerDay, job.pace.maxPerDay);
+      if (today.count >= cap - (fresh ? 0 : dailyReserve(today, cap))) return { kind: 'end' };
     }
     await pacer.gate();
     state.lastAt = pacer.lastAt ?? undefined;
-    state.today.count += 1;
+    await updateDaily(store, 'chatgpt', day, (budget) => {
+      budget.count += 1;
+      if (fresh) budget.dots += 1;
+    });
     await store.save(key, state);
     let res: HttpResponse;
     try {

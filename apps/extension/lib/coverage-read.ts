@@ -32,6 +32,8 @@
 
 import { BACKFILL_TARGETS_KEY, loadLastTick, type BackfillTarget, type BackfillTickRecord, type TickSkipReason } from './backfill/alarm';
 import { readDebtSet } from './backfill/debt-store';
+import { dayKeyOf } from './backfill/types';
+import { readDaily, type DailyBudget } from './backfill/daily-budget';
 import { ledgerStanding, readChatGptAccounts } from './backfill/chatgpt-account-ledgers';
 import { migrateChatGptWorkspaceScopes } from './backfill/chatgpt-scope-migration';
 import { isBackfillEnabled } from './backfill/schedule';
@@ -231,8 +233,16 @@ export async function readCoverageInputs(
     });
   }
 
+  const daily: Record<string, DailyBudget> = {};
+  if (store) {
+    for (const platform of new Set(scopes.map((row) => row.platform))) {
+      daily[platform] = await readDaily(store, platform, dayKeyOf(now));
+    }
+  }
+
   return {
     scopes,
+    daily,
     enabled: await isBackfillEnabled(store),
     hostPaused: store ? (await loadHostPause(store)) !== null : false,
     presetRaw: await readSpeedPreset(store),

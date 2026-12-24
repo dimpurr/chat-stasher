@@ -104,7 +104,7 @@ function pageTexts(view: CoveragePageView): string[] {
   ];
   for (const alert of view.alerts) texts.push(alert.text);
   for (const card of view.cards) {
-    texts.push(card.platform, card.scope, card.monogram, card.chip.word, card.listed, card.eta, card.quota.line);
+    texts.push(card.platform, card.scope, card.monogram, card.chip.word, card.listed, card.eta, card.quota?.line ?? '');
     if (card.percentNote) texts.push(card.percentNote);
     if (card.percentTitle) texts.push(card.percentTitle);
     for (const alert of card.alerts) texts.push(alert.text);
@@ -369,8 +369,8 @@ describe('W113 · item 5 — speed and ETA', () => {
     const card = cardOf(input({
       scopes: [scope({ header: header({ detailToday: { day: '2026-09-20', count: 300, cap: 400 } }) })],
     }));
-    expect(card.quota.counterStale).toBe(true);
-    expect(card.quota.line).toContain('another day');
+    expect(card.quota!.counterStale).toBe(true);
+    expect(card.quota!.line).toContain('another day');
   });
 
   it('🔴 a measured rate is withheld until there is enough of a day behind it', () => {
@@ -1110,7 +1110,7 @@ describe('W149 · every card keeps the tick\'s and the quota\'s characters intac
       presetRaw: 'standard',
       scopes: [scope({ header: header({ detailToday: { day: '2026-09-24', count: 10, cap: 350 } }) })],
     }));
-    expect(card.quota.line).toContain('10');
-    expect(card.quota.line).toContain('350');
+    expect(card.quota!.line).toContain('10');
+    expect(card.quota!.line).toContain('350');
   });
 });

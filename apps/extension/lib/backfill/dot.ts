@@ -154,6 +154,7 @@ export interface DotState {
   listFailed?: DotFailure;
   /** Dot requests keep their own pace anchor, daily count and pause (lib/backfill/dot-run.ts). */
   lastAt?: number;
+  /** Written by earlier builds; read once into the platform's daily counter. */
   today?: { day: string; count: number; cap?: number };
   blocked?: DotFailure & { retryAt: number };
   rooms: Record<string, DotRoomState>;
@@ -246,7 +247,8 @@ export interface DotSyncEnv {
   workspace: string;
   store: BackfillStore;
   now(): number;
-  get(url: string, sessionId: string): Promise<DotReply>;
+  /** `fresh` = a request for new messages, which the daily cap serves first. */
+  get(url: string, sessionId: string, fresh: boolean): Promise<DotReply>;
   /** Anything but 'stored' moves nothing. */
   deliver(captured: CapturedFetch): Promise<Delivery>;
 }
@@ -377,7 +379,7 @@ export async function runDotSync(env: DotSyncEnv, state: DotState): Promise<void
       room.servedAt = env.now();
       const position = walk === 'back' ? room.back : room[walk]!.before;
       const url = dotMessagesUrl(env.origin, roomId, position);
-      const reply = await env.get(url, `dot-${roomId}`);
+      const reply = await env.get(url, `dot-${roomId}`, walk === 'catchUp');
       if (reply.kind === 'end') return;
       if (reply.kind === 'failed') {
         room.failed = failure(room.failed, reply.why, env.now());
@@ -537,7 +539,7 @@ async function commit(
 }
 
 async function readMembers(env: DotSyncEnv, roomId: string, room: DotRoomState): Promise<'ok' | 'failed' | 'end'> {
-  const reply = await env.get(dotRoomUrl(env.origin, roomId), `dot-${roomId}`);
+  const reply = await env.get(dotRoomUrl(env.origin, roomId), `dot-${roomId}`, true);
   if (reply.kind === 'end') return 'end';
   if (reply.kind === 'failed') {
     room.failed = failure(room.failed, reply.why, env.now());
@@ -572,7 +574,7 @@ async function listDots(env: DotSyncEnv, state: DotState, save: () => Promise<vo
     return 'ok';
   };
   for (let page = 0; page < DOT_MAX_LIST_PAGES; page += 1) {
-    const reply = await env.get(dotListUrl(env.origin, cursor), 'dot-list');
+    const reply = await env.get(dotListUrl(env.origin, cursor), 'dot-list', true);
     if (reply.kind === 'end') return 'end';
     if (reply.kind === 'failed') return fail(reply.why);
     const body = parse(reply.text);

@@ -134,6 +134,24 @@ const pageFetch = async (url: string) => {
   return { status: answer.status, text: async () => answer.text };
 };
 
+/**
+ * A second platform for "the platform behind". Ledgers of one platform share one
+ * daily cap, so a row behind a capped ChatGPT row has to be another platform's.
+ */
+const DEEPSEEK_ORIGIN = 'https://chat.deepseek.com';
+const deepseek: TargetRow = { platform: 'deepseek', origin: DEEPSEEK_ORIGIN, scope: 'default' };
+function deepseekRoutes(): Record<string, Route> {
+  return {
+    '/api/v0/chat_session/fetch_page': jsonRoute(() => JSON.stringify({ code: 0, data: { biz_code: 0, biz_data: {
+      has_more: false, chat_sessions: IDS.map((id, i) => ({ id, pinned: false, updated_at: 1_755_000_000 - i })),
+    } } })),
+    '/api/v0/chat/history_messages': (u) => jsonRoute(() => JSON.stringify({ code: 0, data: { biz_code: 0, biz_data: {
+      chat_session: { id: u.searchParams.get('chat_session_id'), current_message_id: 1 },
+      chat_messages: [{ message_id: 1, parent_id: null, role: 'USER', content: 'synthetic' }],
+    } } }))(u),
+  };
+}
+
 /** The content script's listener, in its own order: the organization question, then the fetch channel. */
 function contentScriptListener(tab: FakeTab, message: unknown): Promise<unknown> | null {
   const orgPending = tab.scope?.handleMessage(message);
@@ -587,10 +605,12 @@ describe('W76b-3 · the tick-global gates are recorded even when every tabbed ta
 
 describe('W76b-4 · a scope whose next run would fetch nothing does not spend the wake', () => {
   it('🔴 a scope at its daily body quota is skipped, and the platform behind it is served', async () => {
-    const rows = [chatgpt(A), chatgpt(B)];
+    const rows = [chatgpt(A), deepseek];
+    routes = deepseekRoutes();
     seedTargets(rows);
     await enableBackfill();
     await openTab(11, ORIGIN);
+    await openTab(12, DEEPSEEK_ORIGIN);
     /**
      * The capped scope, built out of the records a real run would have written:
      * the list is read to its end, three bodies are still owed, and today's drawn
@@ -636,7 +656,7 @@ describe('W76b-4 · a scope whose next run would fetch nothing does not spend th
     const mod = await bootBackground();
     const served = await servedByOneTick(mod, rows);
     console.log('[W76b-4a] served:', served, '· calls:', JSON.stringify(pageCalls));
-    expect(served).toBe(B);
+    expect(served).toBe(deepseek.scope);
     // The capped scope fetched nothing, as its fixture says…
     expect(await archived(rows[0]!)).toBe(0);
     // …and the served one really did the work — an archive that grew is evidence
@@ -755,10 +775,12 @@ describe('W76c · an idle skip after a scope question still ends the wake', () =
   });
 
   it('guard · an idle skip with no scope question behind it still lets the platform behind run', async () => {
-    const rows = [chatgpt(A), chatgpt(B)];
+    const rows = [chatgpt(A), deepseek];
+    routes = deepseekRoutes();
     seedTargets(rows);
     await enableBackfill();
     await openTab(11, ORIGIN);
+    await openTab(12, DEEPSEEK_ORIGIN);
     // 🔴 The other side of the same rule, and the reason this is not "an idle skip
     //    ends the wake": no plan of chatgpt's asks the platform anything before its
     //    run, so nothing was issued and the tick is the platform behind's to take.
@@ -767,7 +789,7 @@ describe('W76c · an idle skip after a scope question still ends the wake', () =
     const mod = await bootBackground();
     const served = await servedByOneTick(mod, rows);
     console.log('[W76c-1b] served:', served, '· calls:', JSON.stringify(pageCalls));
-    expect(served).toBe(B);
+    expect(served).toBe(deepseek.scope);
     expect(await archived(rows[1]!)).toBe(2);   // one serve × DEFAULT_TICK_DETAILS (ADR-033: 2)
 
     const rec = await trace();

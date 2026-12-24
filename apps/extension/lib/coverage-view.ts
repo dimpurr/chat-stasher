@@ -215,7 +215,8 @@ export interface CoverageCardView {
   listed: string;
   /** The short, still-explicitly-labelled estimate line. The full speed sentence is in `details`. */
   eta: string;
-  quota: QuotaView;
+  /** The platform's one daily cap, on its first card only; `null` on the others. */
+  quota: QuotaView | null;
   /** Dismissible bad callouts: a held stop (with its action sentence), and conversations not stored. */
   alerts: CoverageAlert[];
   detailsSummary: string;
@@ -662,7 +663,11 @@ export function coverageView(report: CoverageReport, now: number): CoveragePageV
     health: healthOf(report),
     alerts,
     tickNote,
-    cards: report.rows.map((row) => cardOf(row, now)),
+    cards: report.rows.map((row, index) => {
+      const card = cardOf(row, now);
+      return report.rows.findIndex((other) => other.platform === row.platform) === index
+        ? card : { ...card, quota: null };
+    }),
     empty: hasRows ? null : t('coverage.empty'),
     speed: speedView(report),
   };

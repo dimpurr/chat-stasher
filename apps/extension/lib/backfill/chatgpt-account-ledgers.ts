@@ -103,18 +103,29 @@ export async function legacyStillListing(store: BackfillStore, scope: string): P
 }
 
 /**
- * The conversations the unscoped ledger already holds, which a ledger for `scope`
- * must not fetch again. If that ledger is leased to a different account it will
- * not fetch them for this one, so only what it has archived counts.
- * `null` = it exists and its debts cannot be read.
+ * The conversations another ledger already holds, which a ledger for `scope` must
+ * not fetch again. `null` = that ledger exists and its debts cannot be read.
+ *  · for an account's ledger: what the unscoped ledger holds. If that one is
+ *    leased to a different account it will not fetch them for this one, so only
+ *    what it has archived counts;
+ *  · for the unscoped ledger: what the ledger of its leased account holds, in
+ *    case it ever lists again.
  */
-export async function idsHeldByLegacyLedger(store: BackfillStore, scope: string): Promise<Set<string> | null> {
-  if (!isFingerprintedChatGptScope(scope)) return new Set();
-  const header = await store.load(stateKey('chatgpt', LEGACY_CHATGPT_SCOPE));
-  if (!isHeader(header)) return new Set();
-  const debts = await readDebtSet('chatgpt', LEGACY_CHATGPT_SCOPE);
+export async function idsHeldElsewhere(store: BackfillStore, scope: string): Promise<Set<string> | null> {
+  const legacy = await store.load(stateKey('chatgpt', LEGACY_CHATGPT_SCOPE));
+  let other: string;
+  if (isFingerprintedChatGptScope(scope)) {
+    other = LEGACY_CHATGPT_SCOPE;
+    if (!isHeader(legacy)) return new Set();
+  } else if (scope === LEGACY_CHATGPT_SCOPE && isHeader(legacy) && legacy.accountLease) {
+    other = fingerprintedChatGptScope(legacy.accountLease.value);
+    if (!isHeader(await store.load(stateKey('chatgpt', other)))) return new Set();
+  } else {
+    return new Set();
+  }
+  const debts = await readDebtSet('chatgpt', other);
   if (debts === null) return null;
-  const lease = header.accountLease;
-  const elsewhere = lease !== undefined && fingerprintedChatGptScope(lease.value) !== scope;
+  const lease = isHeader(legacy) ? legacy.accountLease : undefined;
+  const elsewhere = other === LEGACY_CHATGPT_SCOPE && lease !== undefined && fingerprintedChatGptScope(lease.value) !== scope;
   return new Set(elsewhere ? debts.archived : [...debts.pending, ...debts.archived]);
 }

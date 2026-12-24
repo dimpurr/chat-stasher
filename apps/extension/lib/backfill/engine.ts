@@ -43,7 +43,8 @@ import type { AccountIdentity } from './types';
 import { withClaudeAccountReading, type ClaudeAccountReading } from '../claude-account';
 import { isClaudeOrgId } from './claude-org';
 import { recordDebtListings, recordDebtTimes } from './debt-store';
-import { idsHeldByLegacyLedger, legacyStillListing } from './chatgpt-account-ledgers';
+import { dailyReserve, readDaily, sharedPace, updateDaily } from './daily-budget';
+import { idsHeldElsewhere, legacyStillListing } from './chatgpt-account-ledgers';
 import { REFUSED_URL_REASON } from './tab-port';
 import { dropDebt, enqueueDebts, settleDebt, unavailableBlocked,
 } from './debts';
@@ -1141,8 +1142,10 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     'enumerate',
     anchors.enumerate,
     random,
+    sharedPace(store, opts.platform, opts.scope, () => dayKeyOf(clock.now())),
   );
-  const detailPacer = new Pacer(pace.detail, clock, 'detail', anchors.detail, random);
+  const detailPacer = new Pacer(pace.detail, clock, 'detail', anchors.detail, random,
+    sharedPace(store, opts.platform, opts.scope, () => dayKeyOf(clock.now())));
   /** Write the moment a segment was just let through back into state (persisting is each caller's own job). */
   const anchor = (segment: 'enumerate' | 'detail', at: number | null): void => {
     state.lastFetchAt = { ...(state.lastFetchAt ?? { enumerate: null, detail: null }), [segment]: at };
@@ -2107,12 +2110,12 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   //   · listCursorUrl declared     ⇒ cursor paging (DeepSeek: count + lte_cursor.*);
   //   · listCursorUrl not declared ⇒ offset paging (ChatGPT, byte-identical to C22).
   const cursorMode = plan.listCursorUrl !== undefined;
-  // Debts the unscoped ledger of an older build holds are not owed again here.
+  // What another ledger of this account holds is not owed again here.
   const heldElsewhere = opts.platform === 'chatgpt'
-    ? await idsHeldByLegacyLedger(store, opts.scope)
+    ? await idsHeldElsewhere(store, opts.scope)
     : new Set<string>();
   if (heldElsewhere === null) {
-    return halt('state-unreadable', 'the older unscoped ledger\'s debts cannot be read, so nothing is listed that might be fetched twice');
+    return halt('state-unreadable', 'another ledger\'s debts cannot be read, so nothing is listed that might be fetched twice');
   }
   if (opts.platform === 'chatgpt' && isFingerprintedChatGptScope(opts.scope) && await legacyStillListing(store, opts.scope)) {
     return finish('queue-empty');
@@ -2974,9 +2977,22 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     await persist(state);
   }
   const planCap = pace.detail.maxPerDay;
+  // The cap and the count are the platform's, shared with its other ledgers and Dots.
+  const shared = await updateDaily(store, opts.platform, today, (day) => {
+    day.cap ??= state.detailToday.cap;
+  });
   const dailyCap = planCap === null
     ? null
-    : Math.min(state.detailToday.cap ?? planCap, planCap);
+    : Math.min(shared.cap ?? planCap, planCap);
+  const spend = async (): Promise<void> => {
+    state.detailToday.count += 1;
+    await updateDaily(store, opts.platform, today, (day) => { day.count += 1; });
+  };
+  const capSpent = async (): Promise<boolean> => {
+    if (dailyCap === null) return false;
+    const day = await readDaily(store, opts.platform, today);
+    return day.count >= dailyCap - dailyReserve(day, dailyCap);
+  };
   const budget = bodyBudget;
 
   /**
@@ -3017,7 +3033,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         ...(known && (known.confirmed || known.firstDay !== today) ? { confirmed: true as const } : {}),
       },
     };
-    state.detailToday.count += 1;
+    await spend();
     if (!known) state.unavailableStreak = (state.unavailableStreak ?? 0) + 1;
     if ((state.unavailableStreak ?? 0) >= UNAVAILABLE_STREAK_HALT) {
       delete state.unavailableStreak;
@@ -3032,7 +3048,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   while (state.pending.length > 0) {
     if (opts.shouldAbort?.()) return finish('aborted');
     if (archivedThisRun.length >= budget) return finish('budget-exhausted');
-    if (dailyCap !== null && state.detailToday.count >= dailyCap) return finish('daily-cap');
+    if (await capSpent()) return finish('daily-cap');
 
     const deferred = new Set(state.deferredDetail ?? []);
     const blocked = unavailableBlocked(state, today, clock.now());
@@ -3294,7 +3310,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         failedThisRun.push(
           recordFailure(state, { id, reason: 'detail-too-long', at: clock.now() }),
         );
-        state.detailToday.count += 1;
+        await spend();
         await persist(state);
         console.warn(
           '[chat-stasher] backfill: this conversation needs more pages than this leg fetches'
@@ -3410,7 +3426,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       const streak = bumpEmptyStreak();
       // The request really did go out, whether it leads to the halt or to a park, so
       // it counts against the day's quota before either branch persists.
-      state.detailToday.count += 1;
+      await spend();
       if (streak >= DETAIL_EMPTY_HALT_STREAK) {
         // 🔴 The K-th id is deliberately **not** parked: it stays at the head of
         //    pending so a later build's re-decision re-fetches it, sees the same
@@ -3467,7 +3483,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       failedThisRun.push(
         recordFailure(state, { id, reason: 'detail-paged-unsupported', at: clock.now() }),
       );
-      state.detailToday.count += 1;
+      await spend();
       await persist(state);
       console.warn(
         '[chat-stasher] backfill: this conversation\'s body says it is incomplete'
@@ -3498,7 +3514,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       failedThisRun.push(
         recordFailure(state, { id, reason: 'detail-unverified', at: clock.now() }),
       );
-      state.detailToday.count += 1;
+      await spend();
       await persist(state);
       console.warn(
         '[chat-stasher] backfill: this conversation\'s body does not prove it is whole'
@@ -3531,7 +3547,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       failedThisRun.push(
         recordFailure(state, { id, reason: 'detail-tree-incomplete', at: clock.now() }),
       );
-      state.detailToday.count += 1;
+      await spend();
       await persist(state);
       console.warn(
         '[chat-stasher] backfill: this conversation\'s branch could not be walked'
@@ -3547,7 +3563,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       // trace must be separate from the unverified empty above.
       settleDebt(state, id);
       archivedThisRun.push(id);
-      state.detailToday.count += 1;
+      await spend();
       await persist(state);
       continue;
     }
@@ -3620,7 +3636,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       //    The request that really did go out still counts against today's quota
       //    (the count += 1 below), and then this leg stops at once — the next
       //    heartbeat asks the host whether it is there first.
-      state.detailToday.count += 1;
+      await spend();
       await persist(state);
       console.warn(`[chat-stasher] backfill paused: ${verdict.reason} — ${verdict.detail}`);
       return finish('host-unavailable');
@@ -3653,7 +3669,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     // Success or failure, it counts as one "body fetched today": the request really
     // did go out, and not counting it would open a back door around the daily quota
     // for failures.
-    state.detailToday.count += 1;
+    await spend();
     // Persist immediately after clearing a debt (or recording a failure) — the whole secret of stop-and-resume is this one line.
     await persist(state);
   }

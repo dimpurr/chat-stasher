@@ -116,6 +116,7 @@ import { isFingerprintedChatGptScope, chatGptUnresolvedScope, chatGptWorkspaceSc
 import { dotStatusRows } from '../lib/backfill/dot';
 import { systemClock } from '../lib/backfill/pace';
 import { runDotJob } from '../lib/backfill/dot-run';
+import { dailyReserve, readDaily } from '../lib/backfill/daily-budget';
 import { ledgerStanding, noteChatGptAccount, readChatGptAccounts } from '../lib/backfill/chatgpt-account-ledgers';
 import { migrateChatGptWorkspaceScopes } from '../lib/backfill/chatgpt-scope-migration';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
@@ -2005,9 +2006,9 @@ async function tickIdleReason(
       || (raw.pendingCount > 0 && parkedCount >= raw.pendingCount);
     if (hasAuxiliaryPage && noRunnableDebt) return null;
   }
-  if (raw.detailToday.day !== dayKeyOf(now)) return null;
-  const cap = Math.min(raw.detailToday.cap ?? maxPerDay, maxPerDay);
-  return raw.detailToday.count >= cap ? 'daily-cap' : null;
+  const today = await readDaily(store, platform, dayKeyOf(now));
+  const cap = Math.min(today.cap ?? maxPerDay, maxPerDay);
+  return today.count >= cap - dailyReserve(today, cap) ? 'daily-cap' : null;
 }
 
 /**
