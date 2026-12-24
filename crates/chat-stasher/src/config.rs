@@ -279,6 +279,23 @@ pub struct Config {
     /// answer to `reclaim` (see [`crate::stagepolicy::effective`]).
     pub stage: Option<StageSectionConfig>,
 
+    /// Why `[stage]` could not be used, when it could not; runtime metadata
+    /// like [`cache_error`](Self::cache_error). The rest of the file is in
+    /// force and [`stage`](Self::stage) is `None`: a retention typo stops
+    /// reclaim, never the backup.
+    #[serde(skip)]
+    pub stage_error: Option<String>,
+
+    /// The `path` of a `[stage]` table that has a [`stage_error`](Self::stage_error)
+    /// elsewhere, so the backup still knows its stage.
+    #[serde(skip)]
+    pub stage_error_path: Option<String>,
+
+    /// `[stage] path` is written and unusable. There is then no configured
+    /// stage at all: no fallback to another directory than the one meant.
+    #[serde(skip)]
+    pub stage_path_bad: bool,
+
     /// The `[pull]` section: API-pull producers the scheduled pass pulls
     /// before its collect step (LETTA-P3). Absent means no producer is
     /// declared and the pass's behaviour is unchanged.
@@ -381,8 +398,9 @@ pub struct ReclaimSectionConfig {
 
 /// The `[stage]` section (ADR-067 D1).
 ///
-/// Unknown keys and unknown values make the whole file unusable, as `[sources]`
-/// does: a typo is never read as either answer.
+/// An unknown key or value is never read as either answer: the whole table is
+/// dropped and [`Config::stage_error`] says why, while the rest of the file
+/// stays in force (the `[cache]` precedent).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StageSectionConfig {
@@ -748,7 +766,26 @@ impl Config {
                 return Ok(cfg);
             }
         }
-        // 2. A `[cache]` section that is present and unreadable. The rest of the
+        // 2. A `[stage]` table with an unknown key or a bad value. It is
+        //    dropped and named; a retention typo must not stop an archive.
+        if let Some(mut cfg) = salvage_bad_stage(repaired.as_deref().unwrap_or(raw)) {
+            if repaired.is_some() {
+                warn_windows_paths();
+                cfg.source = ConfigSource::FileAfterWindowsPathRepair;
+            } else {
+                cfg.source = ConfigSource::File;
+            }
+            expand_config_paths(&mut cfg)?;
+            eprintln!(
+                "warning: {}, so the stage is not reclaimed and the rest of {} was applied",
+                cfg.stage_error
+                    .as_deref()
+                    .unwrap_or("`[stage]` could not be read"),
+                config_path().display()
+            );
+            return Ok(cfg);
+        }
+        // 3. A `[cache]` section that is present and unreadable. The rest of the
         //    file is provably fine — removing that one key is what makes it
         //    parse — so the rest of the file stays in force.
         if let Some(mut cfg) = salvage_unreadable_cache(repaired.as_deref().unwrap_or(raw)) {
@@ -1185,6 +1222,35 @@ impl Config {
         Ok(outcome)
     }
 
+    /// Expand `[stage] path`. Unlike every other path, a bad one is recorded
+    /// on the stage and does not make the file unusable.
+    ///
+    /// A relative stage is bad: it would name a different directory for every
+    /// working directory, and this one is deleted from.
+    fn expand_stage_path(&mut self) {
+        let slot = match self.stage.as_mut() {
+            Some(stage) => &mut stage.path,
+            None => &mut self.stage_error_path,
+        };
+        let Some(raw) = slot.as_deref() else { return };
+        let why = match expand_and_verify(raw) {
+            Ok(path) if path.is_absolute() => {
+                *slot = Some(path.to_string_lossy().into_owned());
+                return;
+            }
+            Ok(_) => "must be an absolute path (or start with `~/`)".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let why = format!("`stage.path`: {why}");
+        self.stage = None;
+        self.stage_error_path = None;
+        self.stage_path_bad = true;
+        self.stage_error = Some(match self.stage_error.take() {
+            Some(earlier) => format!("{earlier}; {why}"),
+            None => why,
+        });
+    }
+
     /// Record `[stage] path` and `[stage] reclaim` (ADR-067 D1, D6), keeping
     /// every other byte of the file, then read the file back.
     ///
@@ -1217,7 +1283,11 @@ impl Config {
             return Ok(StagePolicyWrite::Unchanged);
         };
         let reads_back = |text: &str| -> anyhow::Result<bool> {
-            Ok(Config::from_text(text)?.stage.is_some_and(|stage| {
+            let loaded = Config::from_text(text)?;
+            if let Some(why) = loaded.stage_error {
+                anyhow::bail!("{why}");
+            }
+            Ok(loaded.stage.is_some_and(|stage| {
                 stage.reclaim == Some(choice)
                     && stage.path.as_deref().map(Path::new) == Some(wanted.as_path())
             }))
@@ -1273,19 +1343,7 @@ impl Config {
             expand_opt_field("native_host.stage", &mut native_host.stage, problems);
         }
 
-        if let Some(stage) = self.stage.as_mut() {
-            expand_opt_field("stage.path", &mut stage.path, problems);
-            // A relative stage would name a different directory for every
-            // working directory, and this one is deleted from.
-            if let Some(path) = stage.path.as_deref() {
-                if !Path::new(path).is_absolute() {
-                    problems.push(
-                        "stage.path: must be an absolute path (or start with `~/`)".to_string(),
-                    );
-                    stage.path = None;
-                }
-            }
-        }
+        self.expand_stage_path();
 
         if let Some(cache) = self.cache.as_mut() {
             // `[cache] dir` is a path like any other, so it goes through the
@@ -1666,6 +1724,51 @@ fn salvage_unreadable_cache(text: &str) -> Option<Config> {
     let mut table: toml::Table = text.parse().ok()?;
     table.remove("cache")?;
     Config::deserialize(toml::Value::Table(table)).ok()
+}
+
+/// The config a file means when `[stage]` holds an unknown key or a bad value,
+/// with the reason in [`Config::stage_error`]. `None` when `[stage]` is not at
+/// fault or the file is broken elsewhere (a broken `[cache]` beside it is
+/// recovered too).
+fn salvage_bad_stage(text: &str) -> Option<Config> {
+    let mut table: toml::Table = text.parse().ok()?;
+    let stage = table.remove("stage")?;
+    let problems = stage_problems(&stage);
+    if problems.is_empty() {
+        return None;
+    }
+    let mut cfg = match Config::deserialize(toml::Value::Table(table.clone())) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            table.remove("cache")?;
+            let mut cfg = Config::deserialize(toml::Value::Table(table)).ok()?;
+            cfg.cache_error = Some(format!("`[cache]` could not be read: {e}"));
+            cfg
+        }
+    };
+    cfg.stage_error = Some(problems.join("; "));
+    match stage.get("path") {
+        Some(toml::Value::String(path)) => cfg.stage_error_path = Some(path.clone()),
+        Some(_) => cfg.stage_path_bad = true,
+        None => {}
+    }
+    Some(cfg)
+}
+
+/// One sentence per key of `[stage]` that cannot be read, each naming it.
+fn stage_problems(stage: &toml::Value) -> Vec<String> {
+    let Some(table) = stage.as_table() else {
+        return vec!["`stage` must be a [stage] table".to_string()];
+    };
+    table
+        .iter()
+        .filter_map(|(key, value)| {
+            let one = toml::Table::from_iter([(key.clone(), value.clone())]);
+            StageSectionConfig::deserialize(toml::Value::Table(one))
+                .err()
+                .map(|e| format!("`stage.{key}`: {}", e.to_string().trim()))
+        })
+        .collect()
 }
 
 /// Characters that may legally follow a backslash inside a TOML basic string,
@@ -2349,8 +2452,8 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# chat-stasher configuration
 
 # ------------------------------------------------------------------- stage
 # The stage: the plain local copy a run collects into before it pushes, and how
-# long it is kept (ADR-067). An unknown key or value here stops every command
-# that reads this file.
+# long it is kept (ADR-067). An unknown key or value here stops reclaiming and
+# is reported as an error; the backup still runs.
 #
 # [stage]
 # Where the stage is. `--stage` on a command wins over this, and this wins over
@@ -4804,10 +4907,13 @@ mod sources_edit_tests {
 mod stage_section_tests {
     use super::*;
 
-    fn parse_err(raw: &str) -> String {
-        Config::from_text(raw)
-            .expect_err("the file must be unusable")
-            .to_string()
+    /// The file loads, the stage table is dropped, and this is why.
+    fn refused(raw: &str) -> String {
+        let cfg = Config::from_text(&format!("machine = \"m\"\n{raw}"))
+            .expect("a bad [stage] must not make the file unusable");
+        assert!(cfg.stage.is_none(), "{raw:?}");
+        assert_eq!(cfg.machine.as_deref(), Some("m"), "the rest is in force");
+        cfg.stage_error.expect("the reason is recorded")
     }
 
     fn splice(raw: &str, path: &str, choice: StageReclaimChoice) -> String {
@@ -4838,17 +4944,42 @@ mod stage_section_tests {
     }
 
     #[test]
-    fn a_typo_or_unknown_value_makes_the_file_unusable() {
-        assert!(parse_err("[stage]\nreclam = \"off\"\n").contains("reclam"));
-        assert!(parse_err("[stage]\nreclaim = \"Auto\"\n").contains("Auto"));
-        assert!(parse_err("[stage]\nreclaim = true\n").contains("reclaim"));
-        assert!(parse_err("[stage]\npath = \"relative/stage\"\n").contains("stage.path"));
+    fn a_typo_or_unknown_value_drops_the_table_and_names_the_key() {
+        assert!(refused("[stage]\nreclam = \"off\"\n").contains("stage.reclam"));
+        assert!(refused("[stage]\nreclaim = \"Auto\"\n").contains("stage.reclaim"));
+        assert!(refused("[stage]\nreclaim = true\n").contains("stage.reclaim"));
+        assert!(refused("[stage]\nwarn_over = \"lots\"\n").contains("stage.warn_over"));
+        assert!(refused("stage = 5\n").contains("[stage]"));
+    }
+
+    #[test]
+    fn a_bad_stage_keeps_a_usable_path_and_never_keeps_a_bad_one() {
+        let cfg = Config::from_text("[stage]\npath = \"/tmp/s\"\noops = 1\n").unwrap();
+        assert_eq!(cfg.stage_error_path.as_deref(), Some("/tmp/s"));
+        assert!(!cfg.stage_path_bad);
+        for raw in [
+            "[stage]\npath = \"relative/stage\"\n",
+            "[stage]\npath = 3\n",
+            "[stage]\npath = \"rel\"\nreclaim = \"no\"\n",
+        ] {
+            let cfg = Config::from_text(raw).unwrap();
+            assert!(cfg.stage_path_bad, "{raw:?}");
+            assert!(cfg.stage.is_none() && cfg.stage_error_path.is_none());
+            assert!(cfg.stage_error.unwrap().contains("stage.path"));
+        }
+    }
+
+    #[test]
+    fn a_bad_cache_beside_a_bad_stage_is_recovered_too_but_syntax_is_not() {
+        let cfg = Config::from_text("[stage]\nx = 1\n[cache]\nmax_bytes = \"lots\"\n").unwrap();
+        assert!(cfg.stage_error.is_some() && cfg.cache_error.is_some());
+        assert!(Config::from_text("[stage]\nreclaim = \n").is_err());
     }
 
     #[test]
     fn reclaim_every_days_outside_the_band_names_the_key() {
         for bad in ["0", "91", "-1"] {
-            let why = parse_err(&format!("[stage]\nreclaim_every_days = {bad}\n"));
+            let why = refused(&format!("[stage]\nreclaim_every_days = {bad}\n"));
             assert!(why.contains("stage.reclaim_every_days"), "{why}");
         }
         for good in ["1", "90"] {
