@@ -4,44 +4,327 @@
 //! (`-o ControlPersist=yes` is passed explicitly, so `~/.ssh/config` cannot
 //! override it) and never reaps it. Left alone, leaked masters pile up until
 //! the box refuses new connections, so every run ends by shutting down the
-//! masters it created — and only those.
+//! masters it opened — and only those.
 //!
-//! Ownership rule (W1080): [`record_startup_snapshot`] captures the `-S`
-//! sockets of all live masters once at process startup, before the first
-//! remote operation. The end-of-run reap shuts down only sockets that appeared
-//! afterwards (set difference). A sibling chat-stasher's long-lived masters
-//! predate the snapshot and are naturally preserved: reaping them mid-listing
-//! was observed to truncate the sibling's SFTP listing into false "not
-//! present" errors (W1079). So a master is only ever touched when (a) it
-//! carries a ControlMaster marker `-M`, (b) it has a `-S` socket, (c) it names
-//! the target host, and (d) its socket is new since this process started.
+//! Ownership rule: **the control socket's directory names its owner.** opendal
+//! leaves the choice to the `openssh` crate, whose default is the XDG state
+//! directory, read once per process and then cached. [`claim_ssh_ownership`]
+//! points that one reading at a directory of this process's own,
+//! `<state dir>/cs-<pid>/`, and puts the environment back, so nothing else
+//! moves. A master under that directory is ours; one under a sibling's is the
+//! sibling's, however late it was opened.
 //!
-//! Residuals, stated plainly: a master created *after* this process's snapshot
-//! by a *sibling* process is still reaped (newness is per-socket, not
-//! per-owner — that race needs a sibling starting mid-run), and masters
-//! leaked by an already-dead process are no longer collected. Both are
-//! accepted over the old behaviour: killing a live sibling fails its run
-//! loudly, while leftovers accumulate slowly and are visible in `ps`.
+//! The same directory holds a file locked (`flock`) for the life of its owner.
+//! The kernel drops the lock when the process ends in any way, so a master
+//! whose directory can be locked belongs to a process that is gone, and is
+//! shut down too: a leftover keeps occupying one of the destination's limited
+//! connections. A master whose owner cannot be established this way (an older
+//! build's, or another program's) is left alone and counted.
+//!
+//! This rests on `openssh` reading `XDG_STATE_HOME` as it does in the version
+//! in `Cargo.lock`; `tests/reap_ownership_test.rs` opens its masters through
+//! the real backend so that a change there fails the test.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 /// The fake target passed to `-O exit`. openssh treats it as an opaque tag
 /// and never actually connects (a real host must not be used here).
 const EXIT_TAG: &str = "none";
 
-/// `-S` sockets of every live ssh ControlMaster on this machine at process
-/// startup (`None` when the snapshot itself failed). Read at reap time; the
-/// first recorded snapshot wins so the ownership window never slides forward.
-static STARTUP_SOCKETS: OnceLock<Option<Vec<String>>> = OnceLock::new();
+/// Name prefix of a process's control directory.
+const DIR_PREFIX: &str = "cs-";
 
-/// Capture the startup snapshot for the ownership rule above. Call once at
-/// process startup, before the first remote operation. Silent: a failed
-/// snapshot is reported at reap time, where the decision not to reap is made.
-pub fn record_startup_snapshot() {
-    // `set` fails only when a snapshot is already recorded; the first one
-    // wins, so a second call can never narrow what this run owns.
-    let _first_snapshot_wins = STARTUP_SOCKETS.set(all_master_sockets().ok());
+/// The file its owner keeps locked.
+const LOCK_FILE: &str = "chat-stasher-owner.lock";
+
+/// Written by `--keep-ssh-masters`: a later run must not collect these.
+const KEEP_FILE: &str = "keep";
+
+/// The name prefix `openssh` gives each connection's temporary directory.
+const CONNECTION_PREFIX: &str = ".ssh-connection";
+
+/// Longest control directory whose sockets still fit in `sun_path` (104 bytes
+/// on macOS): `/.ssh-connectionXXXXXX/master` and ssh's own 17-byte temporary
+/// suffix come after it.
+const MAX_DIR_LEN: usize = 57;
+
+/// How old a dead process's directory must be before it is swept away. A
+/// process can die while its `ssh` is still signing in, with no socket yet;
+/// removing the directory under it would leave a master nobody can address.
+const SWEEP_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Held by `run` for as long as this process may hold connections; dropping it
+/// removes the control directory if no master is left in it.
+#[must_use]
+pub struct SshOwnership(());
+
+impl Drop for SshOwnership {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(own) = own::get() {
+            own::remove_if_empty(&own.dir);
+        }
+    }
+}
+
+/// Take a control directory of this process's own. Call once at process
+/// startup, **before any thread is started** (it changes an environment
+/// variable for a moment) and before the first remote operation. Silent: a
+/// failed claim is reported at reap time.
+pub fn claim_ssh_ownership() -> SshOwnership {
+    #[cfg(unix)]
+    own::claim();
+    SshOwnership(())
+}
+
+/// `--keep-ssh-masters`: mark this process's masters as left open on purpose.
+pub fn keep_masters() -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(own) = own::get() {
+        std::fs::write(own.dir.join(KEEP_FILE), b"")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod own {
+    use super::{has_socket, DIR_PREFIX, KEEP_FILE, LOCK_FILE, MAX_DIR_LEN, SWEEP_AFTER};
+    use std::fs::{DirBuilder, File, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    pub(super) struct Own {
+        pub(super) dir: PathBuf,
+        /// Held, never read: closing it would declare this process dead.
+        _lock: File,
+    }
+
+    static OWN: OnceLock<Option<Own>> = OnceLock::new();
+
+    pub(super) fn get() -> Option<&'static Own> {
+        OWN.get().and_then(Option::as_ref)
+    }
+
+    pub(super) fn claim() {
+        OWN.get_or_init(|| {
+            let own = create()?;
+            sweep(&own.dir);
+            prime(&own.dir).then_some(own)
+        });
+    }
+
+    /// Remove what ended processes left beside `own`: processes that were
+    /// killed or left through `process::exit` never remove their directory.
+    fn sweep(own: &Path) {
+        let Some(entries) = own.parent().and_then(|base| std::fs::read_dir(base).ok()) else {
+            return;
+        };
+        // An entry that cannot be read is left for a later run.
+        for dir in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            let ours = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(DIR_PREFIX));
+            let old = std::fs::metadata(dir.join(LOCK_FILE))
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= SWEEP_AFTER));
+            if ours && old && dir != own {
+                if let Some(_dead) = lock(&dir, false) {
+                    remove_if_empty(&dir);
+                }
+            }
+        }
+    }
+
+    /// Lock the owner file of `dir` without waiting. `None` when another
+    /// process holds it, or there is none (`create` false).
+    pub(super) fn lock(dir: &Path, create: bool) -> Option<File> {
+        let path = dir.join(LOCK_FILE);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        // SAFETY: `flock` on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return None;
+        }
+        // Another run may have removed the directory between open and lock.
+        let same = file.metadata().ok()?.ino() == std::fs::metadata(&path).ok()?.ino();
+        same.then_some(file)
+    }
+
+    /// Remove a control directory nobody has a master in.
+    pub(super) fn remove_if_empty(dir: &Path) {
+        if !has_socket(dir) {
+            // A directory that stays behind is empty and is retried later.
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("reap: could not remove an empty control directory: {e}");
+                }
+            }
+        }
+    }
+
+    /// Where `openssh` would put its sockets if left alone.
+    fn state_dir() -> Option<PathBuf> {
+        let absolute = |value: std::ffi::OsString| {
+            let path = PathBuf::from(value);
+            path.is_absolute().then_some(path)
+        };
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+            absolute(xdg)
+        } else {
+            Some(absolute(std::env::var_os("HOME")?)?.join(".local/state"))
+        }
+    }
+
+    /// For a state directory too deep for a socket path: a private directory
+    /// under `/tmp`, refused unless it really is this user's alone.
+    fn short_dir() -> Option<PathBuf> {
+        // SAFETY: `getuid` has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let path = PathBuf::from(format!("/tmp/cs-ssh-{uid}"));
+        if let Err(e) = DirBuilder::new().mode(0o700).create(&path) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return None;
+            }
+        }
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(path)
+    }
+
+    fn create() -> Option<Own> {
+        let pid = std::process::id();
+        let fits = |base: &PathBuf| {
+            base.join(format!("{DIR_PREFIX}{pid}-9")).as_os_str().len() <= MAX_DIR_LEN
+        };
+        let base = state_dir().filter(fits).or_else(short_dir)?;
+        // A reused pid can find its name taken by a kept or contested
+        // directory; a few alternatives are plenty.
+        for attempt in 0..10 {
+            let dir = base.join(match attempt {
+                0 => format!("{DIR_PREFIX}{pid}"),
+                n => format!("{DIR_PREFIX}{pid}-{n}"),
+            });
+            if dir.join(KEEP_FILE).exists() {
+                continue;
+            }
+            if DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&dir)
+                .is_err()
+            {
+                return None;
+            }
+            if let Some(lock) = lock(&dir, true) {
+                return Some(Own { dir, _lock: lock });
+            }
+        }
+        None
+    }
+
+    /// Make `openssh` read its control directory now, while `XDG_STATE_HOME`
+    /// says `dir`. The endpoint `--` makes `ssh` exit on its usage check, so
+    /// nothing is resolved or dialled; the failure is expected. `false` when
+    /// the attempt could not be made.
+    fn prime(dir: &Path) -> bool {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        let previous = std::env::var_os("XDG_STATE_HOME");
+        std::env::set_var("XDG_STATE_HOME", dir);
+        let attempted = runtime.block_on(async {
+            match opendal::Operator::via_iter("sftp", [("endpoint".to_string(), "--".to_string())])
+            {
+                Ok(operator) => operator.stat("x").await.is_err(),
+                Err(_) => false,
+            }
+        });
+        match previous {
+            Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        attempted
+    }
+}
+
+/// Whether any connection under this control directory still has its socket.
+fn has_socket(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // Unreadable is not evidence of empty.
+        return dir.exists();
+    };
+    entries
+        .into_iter()
+        .any(|entry| entry.map_or(true, |e| e.path().join("master").exists()))
+}
+
+/// Who a master belongs to, judged from where its socket is.
+enum Owner {
+    /// This process.
+    Own,
+    /// A process that has ended; the file is its lock, held while closing.
+    Dead(#[allow(dead_code, reason = "held for its lock, never read")] std::fs::File),
+    /// A process still running, or one that asked to keep its masters.
+    Other,
+    /// Cannot be established.
+    Unknown,
+}
+
+fn owner_of(socket: &Path) -> Owner {
+    #[cfg(unix)]
+    {
+        // `<owner dir>/.ssh-connection*/master`
+        let Some(connection) = socket.parent() else {
+            return Owner::Unknown;
+        };
+        let Some(dir) = connection.parent() else {
+            return Owner::Unknown;
+        };
+        if own::get().is_some_and(|own| own.dir == dir) {
+            return Owner::Own;
+        }
+        let claimed = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(DIR_PREFIX))
+            && dir.join(LOCK_FILE).is_file();
+        if !claimed {
+            return Owner::Unknown;
+        }
+        if dir.join(KEEP_FILE).exists() {
+            return Owner::Other;
+        }
+        match own::lock(dir, false) {
+            Some(lock) => Owner::Dead(lock),
+            None => Owner::Other,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _unused = socket;
+        Owner::Unknown
+    }
+}
+
+/// Whether the socket has the shape the `openssh` crate gives its connections.
+/// Anything else (a user's own `ControlMaster`) is not ours to count.
+fn is_backend_socket(socket: &Path) -> bool {
+    socket
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(CONNECTION_PREFIX))
 }
 
 /// Parse the destination host out of an opendal `endpoint` value, e.g.
@@ -71,37 +354,43 @@ fn is_missing_control_socket(stderr: &str) -> bool {
     stderr.contains("control socket connect") && stderr.contains("no such file or directory")
 }
 
-/// Shut down the ssh ControlPersist masters for `host` that this process
-/// created: the live set now minus the startup snapshot. An unavailable
-/// process listing is an unknown count, not zero; per-master failures are
-/// logged, never fatal. With no usable snapshot, reap nothing rather than
-/// risk a sibling's masters — that leaks slowly and says so on stderr.
-pub fn reap_masters_for_host(host: &str) -> Result<usize, String> {
-    let current = masters_for_host(host)?;
-    let Some(before) = STARTUP_SOCKETS.get().and_then(Option::as_ref) else {
-        eprintln!(
-            "[reap] host {host} · ssh masters shut down: 0 \
-             (no startup snapshot, leaving them alone)"
-        );
-        return Ok(0);
-    };
-    Ok(reap_sockets(
-        &added_sockets(before, &current),
-        &mut real_exit,
-    ))
+/// What one reap did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reaped {
+    /// Masters shut down: this process's own and those of ended processes.
+    pub closed: usize,
+    /// Backend-shaped masters left open because no owner can be established.
+    pub unowned: usize,
+    /// This process has no control directory of its own, so it could not tell
+    /// its own masters from others and closed none as its own.
+    pub unclaimed: bool,
 }
 
-/// Sockets in `after` that were absent from `before`, in `after` order,
-/// de-duplicated. The whole ownership rule in one pure function: everything
-/// the tests assert about "mine versus a sibling's" goes through here.
-pub fn added_sockets(before: &[String], after: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for sock in after {
-        if !before.contains(sock) && !out.contains(sock) {
-            out.push(sock.clone());
+/// Shut down the ssh ControlPersist masters for `host` that this process
+/// opened, and those whose owner has ended. An unavailable process listing is
+/// an unknown count, not zero; per-master failures are logged, never fatal.
+pub fn reap_masters_for_host(host: &str) -> Result<Reaped, String> {
+    let mut reaped = Reaped::default();
+    #[cfg(unix)]
+    {
+        reaped.unclaimed = own::get().is_none();
+    }
+    for socket in masters_for_host(host)? {
+        let path = PathBuf::from(&socket);
+        match owner_of(&path) {
+            Owner::Own => reaped.closed += reap_sockets(&[socket], &mut real_exit),
+            Owner::Dead(_lock) => {
+                reaped.closed += reap_sockets(&[socket], &mut real_exit);
+                #[cfg(unix)]
+                if let Some(dir) = path.parent().and_then(Path::parent) {
+                    own::remove_if_empty(dir);
+                }
+            }
+            Owner::Other => {}
+            Owner::Unknown => reaped.unowned += usize::from(is_backend_socket(&path)),
         }
     }
-    out
+    Ok(reaped)
 }
 
 /// What one `ssh -O exit` attempt did. `SpawnFailed` keeps the long-standing
@@ -139,9 +428,11 @@ fn reap_sockets(socks: &[String], exit: &mut dyn FnMut(&str) -> ExitResult) -> u
                     // nothing needs reaping and no user cares.
                     continue;
                 }
-                eprintln!("reap: `ssh -O exit` failed for {sock}: {}", stderr.trim());
+                // Neither the socket path nor ssh's words are printed: both
+                // can name the account or the destination.
+                eprintln!("reap: `ssh -O exit` failed for one master; it stays open");
             }
-            ExitResult::SpawnFailed(e) => eprintln!("reap: could not run ssh for {sock}: {e}"),
+            ExitResult::SpawnFailed(e) => eprintln!("reap: could not run ssh: {e}"),
         }
     }
     exited
@@ -152,20 +443,13 @@ fn reap_sockets(socks: &[String], exit: &mut dyn FnMut(&str) -> ExitResult) -> u
 /// Returns an error when `ps` itself is unavailable or unreadable; otherwise a
 /// (possibly empty) de-duplicated list of sockets.
 fn masters_for_host(host: &str) -> Result<Vec<String>, String> {
-    Ok(sockets_in_ps_output(&ps_dump()?, Some(host)))
+    Ok(sockets_in_ps_output(&ps_dump()?, host))
 }
 
-/// Every live ssh master socket on this machine, whatever host it names: the
-/// startup snapshot. Same error contract as [`masters_for_host`].
-fn all_master_sockets() -> Result<Vec<String>, String> {
-    Ok(sockets_in_ps_output(&ps_dump()?, None))
-}
-
-/// One `ps -eo pid,command` dump. Split out so both enumerations share the
-/// same unavailable-process-listing behaviour.
+/// One `ps -eo pid,command` dump, never cut to a terminal width.
 fn ps_dump() -> Result<String, String> {
     let out = Command::new("ps")
-        .args(["-eo", "pid,command"])
+        .args(["-ww", "-eo", "pid,command"])
         .output()
         .map_err(|e| format!("could not run ps: {e}"))?;
     if !out.status.success() {
@@ -174,13 +458,13 @@ fn ps_dump() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Parse one `ps` dump into de-duplicated `-S` sockets of `ssh -M` masters,
-/// for `host`, or for every host when `host` is `None`. Pure: the unit tests
-/// drive this on canned dumps and never touch a live `ps`.
-fn sockets_in_ps_output(text: &str, host: Option<&str>) -> Vec<String> {
+/// Parse one `ps` dump into de-duplicated `-S` sockets of `ssh -M` masters for
+/// `host`. Pure: the unit tests drive this on canned dumps and never touch a
+/// live `ps`.
+fn sockets_in_ps_output(text: &str, host: &str) -> Vec<String> {
     let mut socks = Vec::new();
     for line in text.lines() {
-        for sock in sockets_in_line_opt(line, host) {
+        if let Some(sock) = socket_in_line(line, host) {
             if !socks.contains(&sock) {
                 socks.push(sock);
             }
@@ -189,45 +473,32 @@ fn sockets_in_ps_output(text: &str, host: Option<&str>) -> Vec<String> {
     socks
 }
 
-/// Extract `-S` socket paths from one `ps` line if it is the ssh master for
-/// `host`. Only processes that (a) spawn the `ssh` binary itself, (b) carry
-/// the ControlMaster marker `-M`, and (c) name `host` as an argument are
+/// The `-S` socket path of one `ps` line if it is an ssh master for `host`.
+/// Only processes that (a) spawn the `ssh` binary itself, (b) carry the
+/// ControlMaster marker `-M`, and (c) name `host` as an argument are
 /// considered. Verified against the live master shape:
 /// `ssh -E <log> -S <dir>/master -M -f -N -o ControlPersist=yes ... -p 23 -l u -l <host>`.
-fn sockets_in_line(line: &str, host: &str) -> Vec<String> {
-    sockets_in_line_opt(line, Some(host))
-}
-
-/// [`sockets_in_line`] with the host check optional. `host = None` takes every
-/// ssh master line regardless of host: the startup snapshot must not yet know
-/// which host this run will dial.
-fn sockets_in_line_opt(line: &str, host: Option<&str>) -> Vec<String> {
+fn socket_in_line(line: &str, host: &str) -> Option<String> {
     let toks: Vec<&str> = line.split_whitespace().collect();
     // `ps -o command` output: `<pid> ssh ...` (pid column is right-aligned, so
     // bespoke prefixes (e.g. `sftp-server`) compare fine here).
-    if toks.len() < 2 || toks[1] != "ssh" {
-        return Vec::new();
+    if toks.len() < 2 || toks[1] != "ssh" || !toks.contains(&"-M") {
+        return None;
     }
-    if !toks.iter().any(|t| *t == "-M") {
-        return Vec::new();
+    if !toks
+        .iter()
+        .any(|t| *t == host || t.strip_suffix(':') == Some(host))
+    {
+        return None;
     }
-    if let Some(host) = host {
-        let names_host = toks
-            .iter()
-            .any(|t| *t == host || t.strip_suffix(':') == Some(host));
-        if !names_host {
-            return Vec::new();
-        }
-    }
-    let mut socks = Vec::new();
-    let mut i = 0;
-    while i + 1 < toks.len() {
-        if toks[i] == "-S" {
-            socks.push(toks[i + 1].to_string());
-        }
-        i += 1;
-    }
-    socks
+    // The path runs to the `-M` that `openssh` puts after it, so a home
+    // directory with a space in it stays whole.
+    let rest = line.split_once(" -S ")?.1;
+    let sock = match rest.split_once(" -M") {
+        Some((sock, _)) => sock,
+        None => rest.split_whitespace().next()?,
+    };
+    Some(sock.to_string())
 }
 
 #[cfg(test)]
@@ -284,14 +555,14 @@ mod tests {
             "  1234 ssh -E /tmp/x.log -S {sock} -M -f -N -o ControlPersist=yes -p 23 -l u000000 u000000.your-storagebox.example"
         );
         assert_eq![
-            sockets_in_line(&line, "u000000.your-storagebox.example"),
-            vec![sock.to_string()]
+            socket_in_line(&line, "u000000.your-storagebox.example"),
+            Some(sock.to_string())
         ];
         // A client (no -M) of the same host is not a master.
-        let client = format!(" 5555 ssh -S /tmp/x/client -o ControlPersist=yes -p 23 -l u000000 u000000.your-storagebox.example");
+        let client = " 5555 ssh -S /tmp/x/client -o ControlPersist=yes -p 23 -l u000000 u000000.your-storagebox.example";
         assert_eq![
-            sockets_in_line(&client, "u000000.your-storagebox.example"),
-            Vec::<String>::new()
+            socket_in_line(client, "u000000.your-storagebox.example"),
+            None
         ];
     }
 
@@ -304,77 +575,25 @@ mod tests {
         let not_ssh = " 7777 /usr/bin/ssh-copy-id u000000.your-storagebox.example";
         // user@host in the endpoint is not the bare host token
         let user_form = " 8888 ssh -S /tmp/z/master -M -f -N -o ControlPersist=yes u000000@u000000.your-storagebox.example";
-        assert_eq![sockets_in_line(foreign, host), Vec::<String>::new()];
-        assert_eq![sockets_in_line(not_ssh, host), Vec::<String>::new()];
-        assert_eq![sockets_in_line(user_form, host), Vec::<String>::new()];
+        assert_eq![socket_in_line(foreign, host), None];
+        assert_eq![socket_in_line(not_ssh, host), None];
+        assert_eq![socket_in_line(user_form, host), None];
     }
 
     #[test]
-    fn added_sockets_is_after_minus_before_deduped() {
-        let before = vec!["/tmp/a/master".to_string(), "/tmp/b/master".to_string()];
-        let after = vec![
-            "/tmp/b/master".to_string(),
-            "/tmp/c/master".to_string(),
-            "/tmp/c/master".to_string(),
-        ];
+    fn a_socket_path_with_a_space_stays_whole() {
+        let line = " 12 ssh -E /h o/log -S /h o/cs-1/.ssh-connectionA/master -M -f -N h.example";
         assert_eq!(
-            added_sockets(&before, &after),
-            vec!["/tmp/c/master".to_string()]
+            socket_in_line(line, "h.example").as_deref(),
+            Some("/h o/cs-1/.ssh-connectionA/master")
         );
-        assert_eq!(added_sockets(&before, &before), Vec::<String>::new());
-        assert_eq!(added_sockets(&[], &before), before);
     }
 
-    /// W1080 core, hermetic: process A owns a master before this run starts;
-    /// the end-of-run reap must preserve A's master and still shut down this
-    /// run's own master. Both `ps` dumps are canned text and `ssh -O exit` is
-    /// a recording fake — no real ssh ever runs.
     #[test]
-    fn reap_preserves_sibling_master_and_reaps_own() {
-        let host = "u000000.your-storagebox.example";
-        let sock_a = "/tmp/w1080-fakeA/master";
-        let sock_b = "/tmp/w1080-fakeB/master";
-        let before_ps = format!(
-            "  111 ssh -S {sock_a} -M -f -N -o ControlPersist=yes -p 23 -l u000000 {host}\n"
-        );
-        let mut after_ps = before_ps.clone();
-        after_ps.push_str(&format!(
-            "  222 ssh -S {sock_b} -M -f -N -o ControlPersist=yes -p 23 -l u000000 {host}\n"
-        ));
-        let before = sockets_in_ps_output(&before_ps, None);
-        assert_eq!(before, vec![sock_a.to_string()]);
-        let current = sockets_in_ps_output(&after_ps, Some(host));
-        assert_eq!(current.len(), 2);
-        let mut exited: Vec<String> = Vec::new();
-        let n = reap_sockets(&added_sockets(&before, &current), &mut |sock| {
-            exited.push(sock.to_string());
-            ExitResult::Exited
-        });
-        assert_eq!(n, 1);
-        assert_eq!(exited, vec![sock_b.to_string()]);
-        assert!(!exited.iter().any(|s| s == sock_a));
-    }
-
-    /// The guard against a fix that reaps nothing: with an empty startup (the
-    /// common case — no masters alive when the process starts), this run's own
-    /// masters are still shut down.
-    #[test]
-    fn reap_with_empty_startup_still_reaps_own_masters() {
-        let host = "u000000.your-storagebox.example";
-        let sock_b = "/tmp/w1080-fakeB/master";
-        let before_ps = "  999 /sbin/launchd\n";
-        let after_ps = format!(
-            "  999 /sbin/launchd\n  222 ssh -S {sock_b} -M -f -N -o ControlPersist=yes -p 23 -l u000000 {host}\n"
-        );
-        let before = sockets_in_ps_output(before_ps, None);
-        assert!(before.is_empty());
-        let current = sockets_in_ps_output(&after_ps, Some(host));
-        let mut exited: Vec<String> = Vec::new();
-        let n = reap_sockets(&added_sockets(&before, &current), &mut |sock| {
-            exited.push(sock.to_string());
-            ExitResult::Exited
-        });
-        assert_eq!(n, 1);
-        assert_eq!(exited, vec![sock_b.to_string()]);
+    fn only_backend_shaped_sockets_are_counted_as_unowned() {
+        assert!(is_backend_socket(Path::new(
+            "/s/.ssh-connectionAbC123/master"
+        )));
+        assert!(!is_backend_socket(Path::new("/home/u/.ssh/cm/u@h:22")));
     }
 }

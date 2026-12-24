@@ -3380,7 +3380,7 @@ fn the_pass_reaps_the_ssh_masters_its_mirror_step_opened() {
         "the pass completed and the mirror step warned:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("[reap] host 127.0.0.1 · ssh masters shut down:"),
+        stderr.contains("[reap] ssh masters shut down:"),
         "the mirror step must reap the ssh masters its remote reads opened, in \
          the same pass that opened them:\nstderr:\n{stderr}"
     );
