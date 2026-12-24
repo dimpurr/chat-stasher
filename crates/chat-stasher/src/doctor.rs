@@ -3830,13 +3830,14 @@ pub fn inspect_reclaim(config: &Config) -> ReclaimCheck {
     let cfg = StoreConfig {
         repo_root: repo_root.to_string_lossy().into_owned(),
         key_file: key_file.clone(),
-        connections: 1,
+        connections: 0,
         options: BTreeMap::new(),
         cache_dir: config.rustic_cache_dir.as_deref().map(expand_tilde),
         // reason: rustic_no_cache unset = rustic's default (cache on); a config
         // default, not an unknown read result collapsed to false.
         no_cache: config.rustic_no_cache.unwrap_or(false),
-    };
+    }
+    .with_capped_connections(config.rustic_connections);
 
     // The masterkey is required to decrypt the index and plan.
     let mk = match store::load_key_file(&cfg) {
@@ -3850,15 +3851,9 @@ pub fn inspect_reclaim(config: &Config) -> ReclaimCheck {
     };
 
     // Open + index the repository (same read-only path `push`/`read` use).
-    // Backend options are built exactly like `BackupStore::backends` (the
-    // method is private to `store`; reproduced here to keep doctor self-contained).
-    let mut opts = rustic_backend::BackendOptions::default().repository(cfg.repo_root.as_str());
-    if cfg.repo_root.starts_with("opendal:") || cfg.repo_root.starts_with("rest:") {
-        let mut options = BTreeMap::new();
-        options.insert("connections".to_string(), cfg.connections.to_string());
-        opts = opts.options(options);
-    }
-    let backends = match opts.to_backends() {
+    // The backends come from `BackupStore` and nowhere else: rustic's cache is
+    // on here and deletes whatever a listing leaves out.
+    let backends = match store::BackupStore::for_metadata_query(cfg.clone()).backends() {
         Ok(b) => b,
         Err(e) => {
             return ReclaimCheck::OpenFailed {
@@ -4029,26 +4024,21 @@ pub fn inspect_short_files(config: &Config) -> ShortFilesCheck {
     let cfg = crate::store::StoreConfig {
         repo_root: repo_root.to_string_lossy().into_owned(),
         key_file: key_file.clone(),
-        connections: 1,
+        connections: 0,
         options: BTreeMap::new(),
         cache_dir: config.rustic_cache_dir.as_deref().map(expand_tilde),
         // reason: rustic_no_cache unset = rustic's default (cache on); a config
         // default, not an unknown read result collapsed to false.
         no_cache: config.rustic_no_cache.unwrap_or(false),
-    };
+    }
+    .with_capped_connections(config.rustic_connections);
     if let Err(error) = crate::store::load_key_file(&cfg) {
         return ShortFilesCheck::NoKey {
             key_file,
             error: format!("{error:#}"),
         };
     }
-    let mut opts = rustic_backend::BackendOptions::default().repository(cfg.repo_root.as_str());
-    if cfg.repo_root.starts_with("opendal:") || cfg.repo_root.starts_with("rest:") {
-        let mut options = BTreeMap::new();
-        options.insert("connections".to_string(), cfg.connections.to_string());
-        opts = opts.options(options);
-    }
-    let backends = match opts.to_backends() {
+    let backends = match crate::store::BackupStore::for_metadata_query(cfg).backends() {
         Ok(backends) => backends,
         Err(error) => {
             return ShortFilesCheck::OpenFailed {
@@ -7765,6 +7755,63 @@ mod json_tests {
             serde_json::json!("aa".repeat(32)),
             "a found short file is carried: {v}"
         );
+    }
+
+    /// Every backend `doctor` opens must be built by `BackupStore`, which
+    /// holds the listing and publication wrappers. A source check because no
+    /// local repository can tell the two constructions apart: the wrappers
+    /// differ only for remote listings.
+    #[test]
+    fn doctor_builds_no_repository_backend_of_its_own() {
+        let direct = [".to_", "backends()"].concat();
+        assert!(
+            !include_str!("doctor.rs").contains(&direct),
+            "doctor.rs builds a backend without BackupStore's wrappers"
+        );
+    }
+
+    /// Both home-repository inspections still answer on a real repository, and
+    /// leave every file of it as it was.
+    #[test]
+    fn home_repository_inspections_answer_and_change_nothing() {
+        fn files(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let config = crate::config::Config {
+            rustic_repo: Some(repo.display().to_string()),
+            rustic_key_file: Some(dir.path().join("key.json").display().to_string()),
+            rustic_cache_dir: Some(dir.path().join("cache").display().to_string()),
+            ..Default::default()
+        };
+        let cfg = home_repository_store_config(&config);
+        let key = rustic_core::repofile::MasterKey::new();
+        store::persist_key_file(&cfg, &key).unwrap();
+        store::BackupStore::new(cfg, "m-alpha".to_string())
+            .open_or_init(&key)
+            .unwrap();
+        let mut before = std::collections::BTreeMap::new();
+        files(&repo, &mut before);
+
+        let reclaim = inspect_reclaim(&config);
+        assert!(matches!(reclaim, ReclaimCheck::Ok { .. }), "{reclaim:?}");
+        assert_eq!(
+            inspect_short_files(&config),
+            ShortFilesCheck::Checked { files: Vec::new() }
+        );
+
+        let mut after = std::collections::BTreeMap::new();
+        files(&repo, &mut after);
+        assert_eq!(before, after, "doctor changed the repository");
     }
 
     /// W1071 review H1, the leg a spawned CLI cannot reach: a repository
