@@ -30,6 +30,7 @@ import {
   type UndeliveredReason,
 } from './native-host';
 import { formatProgress, progressOfHeader } from './backfill/progress';
+import { DOT_STATE_PREFIX, dotSummary, mergeDotSummaries, type DotSummary } from './backfill/dot';
 import { haltNote } from './halt-note';
 import {
   describeFailureReason,
@@ -200,6 +201,8 @@ export interface PopupModel {
   block: TickBlockReason | null;
   /** The debt set. null means storage has no such set yet (it has never run). */
   state: BackfillHeader | null;
+  /** The account's Dots; absent or null when there is nothing to say. */
+  dot?: DotSummary | null;
   /** Which platform / which account this progress belongs to. null when it cannot be told. */
   target: { platform: string; scope: string } | null;
   /**
@@ -835,7 +838,7 @@ export function renderPopup(model: PopupModel): PopupView {
   const channel = channelLine(model);
   const running = runningLine(model);
   const missing = missingLine(model) || null;
-  const progress = progressLine(model);
+  const progress = progressLine(model) + dotLine(model);
   const hasFailures = model.failures.entries.length > 0 || model.failures.dropped > 0;
   const box = model.outbox ?? null;
   const hasUndelivered = box !== null && (box.pending > 0 || box.rejected > 0);
@@ -1208,6 +1211,13 @@ export function describeTickReason(reason: string): string {
       // 🔴 An unrecognised outcome is reported verbatim; never swallow one we have not seen.
       return t('tick.reason.unknown', { reason });
   }
+}
+
+function dotLine(model: PopupModel): string {
+  if (!model.dot) return '';
+  const { captured, pending, paused } = model.dot;
+  return t('progress.dot', { captured, pending })
+    + (paused === null ? '' : t('progress.dotPaused', { reason: paused }));
 }
 
 function progressLine(model: PopupModel): string {
@@ -2084,6 +2094,13 @@ export function backfillStateEntries(
   return out;
 }
 
+
+/** Every account's Dots in the snapshot, summed. */
+export function collectDots(snapshot: Record<string, unknown> | null): DotSummary | null {
+  return mergeDotSummaries(Object.entries(snapshot ?? {})
+    .filter(([key]) => key.startsWith(DOT_STATE_PREFIX))
+    .map(([, value]) => dotSummary(value)));
+}
 
 /**
  * 🔴 C20 · Aggregate the failure lists of **every** platform/account into one.

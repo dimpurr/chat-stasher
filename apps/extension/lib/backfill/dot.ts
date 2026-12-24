@@ -6,9 +6,9 @@
  *  · `GET /backend-api/tbo?limit=10&include_room_preview=true` lists the Dots
  *    (`items`, `cursor`). The name of the cursor's query key is NOT measured (the
  *    account had one Dot); a cursor that repeats stops the listing.
- *  · `GET /backend-api/messaging/rooms/<room>` carries `members`; the Dot is the
- *    member with an `aeon_id` (the field name comes from a reference
- *    implementation).
+ *  · `GET /backend-api/messaging/rooms/<room>` carries `members` and, on the room
+ *    itself, `aeon_id`. A measured member has no `aeon_id`; a reference
+ *    implementation reads one there. `identifyDot` holds the rule.
  *  · `GET …/messages?limit=32[&before=<id>]`: newest page first, oldest first
  *    inside a page, `before` exclusive, `prev_cursor` null even when more exist,
  *    so only an empty page ends the walk.
@@ -93,8 +93,17 @@ interface Walk { before: string | null }
 export interface DotRoomState {
   dotId: string;
   title: string;
-  /** Hashes of member account ids; the ids themselves are not stored. */
-  members?: { dot: string[]; human: string[] };
+  /**
+   * The room's members as received, minus URLs, with each account id replaced by
+   * its hash (`ref`); the raw id is not stored.
+   */
+  members?: DotMember[];
+  /** The room's own `aeon_id`. */
+  roomAeonId?: string;
+  /** Hash of the Dot list row's `owner_account_user_id`. */
+  owner?: string;
+  /** The room block last delivered, hashed. */
+  sentRoom?: string;
   /** Newest message id below which nothing is missing. */
   newest?: string;
   /** Backward position of the first walk. */
@@ -118,6 +127,23 @@ export interface DotRoomState {
   failed?: DotFailure;
 }
 
+export type DotMember = Json & { ref: string };
+export type DotSenderRule = 'member-aeon_id' | 'not-the-owner' | 'unidentified';
+
+/**
+ * Which member is the Dot, only when there is one answer. Names are never
+ * compared, and the member `role` field is not used: its values are unmeasured.
+ *  1. exactly one member carries an `aeon_id`;
+ *  2. a room of two, exactly one of which is the Dot's owner: the other one.
+ */
+export function identifyDot(members: DotMember[], owner: string | undefined): { ref?: string; rule: DotSenderRule } {
+  const marked = members.filter((m) => m.aeon_id);
+  if (marked.length === 1) return { ref: marked[0]!.ref, rule: 'member-aeon_id' };
+  const others = members.filter((m) => m.ref !== owner);
+  if (members.length === 2 && others.length === 1) return { ref: others[0]!.ref, rule: 'not-the-owner' };
+  return { rule: 'unidentified' };
+}
+
 export interface DotFailure { at: number; count: number; why: string }
 
 export interface DotState {
@@ -125,6 +151,71 @@ export interface DotState {
   listedAt?: number;
   listFailed?: DotFailure;
   rooms: Record<string, DotRoomState>;
+}
+
+export interface DotSummary {
+  /** Rooms walked to their start at least once. */
+  captured: number;
+  /** Rooms not walked to the start yet. */
+  pending: number;
+  paused: string | null;
+}
+
+/**
+ * What the status report and the popup say about one account's Dots. `null` only
+ * when there is nothing to say: never run, or a list that answered with no Dot. A
+ * list that failed is a paused reason, not "no Dot".
+ */
+export function dotSummary(raw: unknown): DotSummary | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isState(raw)) return { captured: 0, pending: 0, paused: 'the stored Dot positions are unreadable' };
+  const rooms = Object.values(raw.rooms);
+  const paused = raw.listFailed?.why ?? rooms.find((room) => room.failed)?.failed?.why ?? null;
+  if (rooms.length === 0 && paused === null) return null;
+  const captured = rooms.filter((room) => room.walkedAt !== undefined).length;
+  return { captured, pending: rooms.length - captured, paused: paused?.slice(0, 120) ?? null };
+}
+
+export function mergeDotSummaries(all: ReadonlyArray<DotSummary | null>): DotSummary | null {
+  return all.reduce<DotSummary | null>((sum, next) => (next === null ? sum : sum === null ? { ...next } : {
+    captured: sum.captured + next.captured,
+    pending: sum.pending + next.pending,
+    paused: sum.paused ?? next.paused,
+  }), null);
+}
+
+export interface DotStatusRow {
+  platform: 'chatgpt-dot';
+  captured_by_this_browser: number;
+  pending: number;
+  paused_reason: string | null;
+  account_fingerprint?: string;
+}
+
+/**
+ * The `chatgpt-dot` rows of `chat-stasher/ext-status@1`: a platform row of their
+ * own, with only the keys every host already accepts.
+ */
+export async function dotStatusRows(
+  scopes: ReadonlyArray<{ platform: string; scope: string; fingerprint?: string }>,
+  load: (key: string) => Promise<unknown>,
+): Promise<DotStatusRow[]> {
+  const grouped = new Map<string, Array<DotSummary | null>>();
+  for (const { platform, scope, fingerprint } of scopes) {
+    if (platform !== 'chatgpt') continue;
+    const summary = dotSummary(await load(`${DOT_STATE_PREFIX}${scope}`));
+    if (summary) grouped.set(fingerprint ?? '', [...grouped.get(fingerprint ?? '') ?? [], summary]);
+  }
+  return [...grouped].map(([fingerprint, all]) => {
+    const sum = mergeDotSummaries(all)!;
+    return {
+      platform: 'chatgpt-dot',
+      captured_by_this_browser: sum.captured,
+      pending: sum.pending,
+      paused_reason: sum.paused,
+      ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
+    };
+  });
 }
 
 export type DotReply =
@@ -158,6 +249,8 @@ function parse(body: string): Json | null {
     return null;
   }
 }
+
+const isState = (raw: unknown): raw is DotState => isObject(raw) && raw.v === 1 && isObject(raw.rooms);
 
 const hashOf = async (value: string): Promise<string> => (await sha256Hex(value))?.slice(0, 16) ?? value;
 
@@ -205,8 +298,8 @@ function attachmentPart(raw: unknown): Json {
   return { type: 'text', text: `[gap: an attachment of type ${type.replace(/[^a-z0-9_-]/gi, '').slice(0, 32)} is not archived]` };
 }
 
-/** `sender` comes from the room members: the site says `user` for the Dot too. */
-function normalize(message: Json, sender: 'user' | 'assistant' | 'unknown'): Json {
+/** Who sent it is added at delivery: the site's `role` says `user` for the Dot too. */
+function normalize(message: Json, senderRef: string): Json {
   const content = isObject(message.content) ? message.content : {};
   const attachments = Array.isArray(content.attachments) ? content.attachments : [];
   const body = text(content.text) ?? (attachments.length === 0 ? text(message.preview) : undefined);
@@ -220,7 +313,7 @@ function normalize(message: Json, sender: 'user' | 'assistant' | 'unknown'): Jso
   const reply = isObject(message.reply_to) ? text(message.reply_to.id) : text(message.reply_to);
   return {
     id: message.id,
-    role: sender,
+    sender_ref: senderRef,
     ...(text(message.role) ? { site_role: message.role } : {}),
     timestamp: message.created_at,
     ...(message.deleted_at ? { deleted_at: message.deleted_at } : {}),
@@ -232,11 +325,11 @@ function normalize(message: Json, sender: 'user' | 'assistant' | 'unknown'): Jso
 export async function runDotSync(env: DotSyncEnv): Promise<void> {
   const key = `${DOT_STATE_PREFIX}${env.scope}`;
   const raw = await env.store.load(key);
-  if (raw !== undefined && raw !== null && !(isObject(raw) && raw.v === 1 && isObject(raw.rooms))) {
+  if (raw !== undefined && raw !== null && !isState(raw)) {
     console.warn('[chat-stasher] the stored Dot positions are unreadable; Dots are left alone and nothing is overwritten');
     return;
   }
-  const state: DotState = (raw as unknown as DotState | null | undefined) ?? { v: 1, rooms: {} };
+  const state: DotState = (raw as DotState | null | undefined) ?? { v: 1, rooms: {} };
   const save = (): Promise<void> => env.store.save(key, state);
 
   if (state.listedAt === undefined || env.now() - state.listedAt >= DOT_CHECK_INTERVAL_MS) {
@@ -280,17 +373,13 @@ export async function runDotSync(env: DotSyncEnv): Promise<void> {
         await save();
         break;
       }
-      const senders = await Promise.all(items.map(async (m) => {
-        const hash = await hashOf(String(m.account_user_id ?? ''));
-        return room.members!.dot.includes(hash) || m.role === 'assistant' ? 'assistant' as const
-          : room.members!.human.includes(hash) ? 'user' as const : 'unknown' as const;
-      }));
+      const refs = await Promise.all(items.map((m) => hashOf(String(m.account_user_id ?? ''))));
       // Someone the stored member list does not name: read the members once more.
-      if (senders.includes('unknown') && !fetchedMembers) {
+      if (!fetchedMembers && refs.some((ref) => !room.members!.some((m) => m.ref === ref))) {
         delete room.members;
         continue;
       }
-      const outcome = await commit(env, roomId, room, url, items.map((m, i) => normalize(m, senders[i]!)));
+      const outcome = await commit(env, roomId, room, url, items.map((m, k) => normalize(m, refs[k]!)));
       if (outcome === 'unreachable') return;
       if (outcome === 'refused') {
         room.failed = failure(room.failed, 'the page was refused by the archive', env.now());
@@ -322,6 +411,7 @@ function nextWalk(room: DotRoomState, now: number): 'catchUp' | 'back' | 'rewalk
   if (!room.reachedStart) return 'back';
   if (!room.rewalk && !room.unlisted && room.walkedAt !== undefined && now - room.walkedAt >= DOT_REWALK_INTERVAL_MS) {
     room.rewalk = { before: null };
+    delete room.members;
   }
   return room.rewalk ? 'rewalk' : null;
 }
@@ -370,6 +460,17 @@ function advance(room: DotRoomState, walk: 'catchUp' | 'back' | 'rewalk', items:
 async function commit(
   env: DotSyncEnv, roomId: string, room: DotRoomState, url: string, messages: Json[],
 ): Promise<Delivery> {
+  const members = room.members ?? [];
+  const dot = identifyDot(members, room.owner);
+  const roleOf = (ref: unknown): 'user' | 'assistant' | 'unknown' => (
+    dot.ref === undefined || !members.some((m) => m.ref === ref) ? 'unknown'
+      : ref === dot.ref ? 'assistant' : 'user');
+  const roomBlock = {
+    ...(room.roomAeonId ? { aeon_id: room.roomAeonId } : {}),
+    sender_rule: dot.rule,
+    members: members.map((m) => (m.ref === dot.ref ? { ...m, is_dot: true } : m)),
+  };
+  const roomHash = await hashOf(JSON.stringify(roomBlock));
   const changed: Json[] = [];
   const hashes: Record<string, [string, number]> = {};
   for (const message of messages) {
@@ -379,10 +480,12 @@ async function commit(
     if (before?.[0] === hash) continue;
     const revision = (before?.[1] ?? 0) + 1;
     hashes[id] = [hash, revision];
-    changed.push({ ...message, revision });
+    // `role` is not part of the hash: identifying the sender later stores nothing twice.
+    changed.push({ ...message, role: roleOf(message.sender_ref), revision });
   }
   const renamed = room.sentTitle !== undefined && room.sentTitle !== room.title;
-  if (changed.length === 0 && !renamed) return 'stored';
+  const roomChanged = room.sentRoom !== undefined && room.sentRoom !== roomHash;
+  if (changed.length === 0 && !renamed && !roomChanged) return 'stored';
 
   const times = changed.map((m) => Date.parse(String(m.timestamp)) / 1000).filter(Number.isFinite);
   const first = Math.min(...times, room.first ?? Infinity);
@@ -393,7 +496,7 @@ async function commit(
     title: room.title,
     ...(Number.isFinite(first) ? { create_time: first } : {}),
     ...(Number.isFinite(last) ? { update_time: last } : {}),
-    dot: { id: room.dotId, title: room.title, room_id: roomId },
+    dot: { id: room.dotId, title: room.title, room_id: roomId, room: roomBlock },
     messages: changed,
   });
   const saved = await env.deliver({
@@ -409,6 +512,7 @@ async function commit(
   if (saved !== 'stored') return saved;
   Object.assign(room.seen, hashes);
   room.sentTitle = room.title;
+  room.sentRoom = roomHash;
   if (Number.isFinite(first)) room.first = first;
   if (Number.isFinite(last)) room.last = last;
   return 'stored';
@@ -421,19 +525,22 @@ async function readMembers(env: DotSyncEnv, roomId: string, room: DotRoomState):
     room.failed = failure(room.failed, reply.why, env.now());
     return 'failed';
   }
-  const members = parse(reply.text)?.members;
-  const dot: string[] = [];
-  const human: string[] = [];
-  for (const member of Array.isArray(members) ? members : []) {
-    if (!isObject(member) || !text(member.account_user_id)) continue;
-    (member.aeon_id ? dot : human).push(await hashOf(member.account_user_id as string));
-  }
-  if (dot.length === 0) {
-    // Without this, who said what would be a guess.
-    room.failed = failure(room.failed, 'the room members do not name the Dot', env.now());
+  const body = parse(reply.text);
+  if (!body || !Array.isArray(body.members)) {
+    room.failed = failure(room.failed, 'the room has an unknown shape', env.now());
     return 'failed';
   }
-  room.members = { dot, human };
+  const members: DotMember[] = [];
+  for (const member of body.members) {
+    if (!isObject(member) || !text(member.account_user_id)) continue;
+    const kept = Object.entries(member).filter(([key, value]) => key !== 'account_user_id'
+      && !/url/i.test(key) && !(typeof value === 'string' && value.includes('://'))
+      && (value === null || typeof value !== 'object'));
+    members.push({ ref: await hashOf(member.account_user_id as string), ...Object.fromEntries(kept) });
+  }
+  room.members = members;
+  const aeon = text(body.aeon_id);
+  if (aeon) room.roomAeonId = aeon;
   return 'ok';
 }
 
@@ -462,6 +569,8 @@ async function listDots(env: DotSyncEnv, state: DotState, save: () => Promise<vo
         dotId: item.id as string, title: '', back: null, reachedStart: false, seen: {},
       };
       room.title = text(item.display_name) ?? room.title;
+      const owner = text(item.owner_account_user_id);
+      if (owner) room.owner = await hashOf(owner);
       delete room.unlisted;
     }
     const next: string | undefined = text(body.cursor);

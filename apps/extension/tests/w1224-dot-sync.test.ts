@@ -47,7 +47,28 @@ function message(room: string, n: number, over: Partial<Msg> = {}): Msg {
   };
 }
 
-interface Room { id: string; dotId: string; title: string; messages: Msg[] }
+interface Room {
+  id: string; dotId: string; title: string; messages: Msg[];
+  /** Default: the member keys measured in the live room (no `aeon_id` on a member). */
+  shape?: 'measured' | 'exporter' | 'three';
+  /** The Dot list row's `owner_account_user_id`; null = the row does not carry it. */
+  owner?: string | null;
+}
+
+/** Measured 2026-12-24: exactly these keys on a member. */
+const member = (id: string, name: string) => ({
+  role: 'member', account_user_id: id, name, username: null, avatar_url: 'https://signed.invalid/avatar?sig=1',
+  color: null, avatar_file_id: null, is_blocked: false, can_message: true, is_following: false,
+});
+
+function roomBody(found: Room) {
+  const me = member(ME, 'Me Synthetic');
+  const bot = member(BOT, found.title);
+  if (found.shape === 'exporter') return { id: found.id, members: [me, { ...bot, aeon_id: found.dotId }] };
+  const third = found.shape === 'three' ? [member('user-synthetic-guest', 'Guest')] : [];
+  // Measured: `aeon_id` is a key of the room.
+  return { id: found.id, aeon_id: found.dotId, members: [me, bot, ...third] };
+}
 
 const room = (key: string, count: number): Room => ({
   id: `room-${key}`, dotId: `dot~${key}`, title: `Dot ${key}`,
@@ -80,6 +101,7 @@ function world(rooms: Room[]) {
       const from = Number(u.searchParams.get('cursor') ?? 0);
       const items = rooms.slice(from, from + control.listPage).map((r) => ({
         id: r.dotId, display_name: r.title, messaging_room_id: r.id,
+        ...(r.owner === null ? {} : { owner_account_user_id: r.owner ?? ME }),
       }));
       const next = from + control.listPage;
       return reply(200, { items, cursor: next < rooms.length ? String(next) : null });
@@ -87,15 +109,7 @@ function world(rooms: Room[]) {
     const match = /^\/backend-api\/messaging\/rooms\/([^/]+)(\/messages)?$/.exec(u.pathname)!;
     const found = rooms.find((r) => r.id === match[1]);
     if (!found) return reply(404, { detail: 'not found' });
-    if (!match[2]) {
-      return reply(200, {
-        id: found.id,
-        members: [
-          { role: 'member', account_user_id: ME, name: 'Me' },
-          { role: 'member', account_user_id: BOT, name: found.title, aeon_id: found.dotId },
-        ],
-      });
-    }
+    if (!match[2]) return reply(200, roomBody(found));
     const before = u.searchParams.get('before');
     const end = before === null ? found.messages.length : found.messages.findIndex((m) => m.id === before);
     if (u.searchParams.get('limit') !== '32') return reply(422, { detail: 'limit' });
@@ -280,6 +294,54 @@ describe('what a stored message says', () => {
     expect(all).not.toContain(ME);
     expect(w.delivered[0]!.provenance?.workspace).toContain(FP);
     expect(w.asked.some((u) => u.includes('aeon') || u.includes('read'))).toBe(false);
+  });
+});
+
+describe('who sent a message', () => {
+  const roles = (w: ReturnType<typeof world>) => [...w.latest().values()].map((m) => m.role);
+  const roomInfo = (w: ReturnType<typeof world>) => JSON.parse(w.delivered.at(-1)!.text).dot.room;
+
+  it('measured shape: two members, and the one that does not own the Dot is the Dot', async () => {
+    const w = world([room('a', 2)]);
+    await w.run(3);
+    expect(roles(w)).toEqual(['user', 'assistant']);
+    expect(roomInfo(w)).toMatchObject({ aeon_id: 'dot~a', sender_rule: 'not-the-owner' });
+    expect(roomInfo(w).members.map((m: any) => [m.name, m.is_dot ?? false])).toEqual([['Me Synthetic', false], ['Dot a', true]]);
+    expect(roomInfo(w).members[0]).toHaveProperty('can_message', true);
+    expect(roomInfo(w).members[0]).not.toHaveProperty('avatar_url');
+  });
+
+  it('exporter shape: the member with aeon_id is the Dot', async () => {
+    const w = world([{ ...room('a', 2), shape: 'exporter', owner: null }]);
+    await w.run(3);
+    expect(roles(w)).toEqual(['user', 'assistant']);
+    expect(roomInfo(w).sender_rule).toBe('member-aeon_id');
+  });
+
+  it.each([
+    ['three members', { shape: 'three' as const }],
+    ['no owner on the list row', { owner: null }],
+    ['an owner that is not a member', { owner: 'user-synthetic-other' }],
+  ])('%s: everything is stored, the sender is unknown, no name is matched', async (_name, over) => {
+    const w = world([{ ...room('a', 40), ...over }]);
+    await w.run(3);
+    expect(w.latest().size).toBe(40);
+    expect(new Set(roles(w))).toEqual(new Set(['unknown']));
+    expect(roomInfo(w).sender_rule).toBe('unidentified');
+    const refs = new Set(roomInfo(w).members.map((m: any) => m.ref));
+    expect([...w.latest().values()].every((m) => refs.has(m.sender_ref))).toBe(true);
+  });
+
+  it('a sender identified later rewrites and duplicates nothing', async () => {
+    const dot: Room = { ...room('a', 40), owner: null };
+    const w = world([dot]);
+    await w.run(3);
+    const before = w.delivered.length;
+    delete dot.owner;
+    await w.run(3, 2 * HOUR);
+    expect(w.versions()).toHaveLength(40);
+    expect(w.delivered.slice(before)).toHaveLength(1);
+    expect(roomInfo(w).sender_rule).toBe('not-the-owner');
   });
 });
 

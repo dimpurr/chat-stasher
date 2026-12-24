@@ -917,6 +917,8 @@ tick:
 # ---------------------------------------------------------------------------
 progress:
   haltedPrefix: "[stopped: {reason}] "
+  dot: " · Dots: {captured} captured, {pending} not finished"
+  dotPaused: " (paused: {reason})"
   unavailable: " · of those still owed, {count} not available on the site"
   # 🔴 W13 · The other half of that sentence. A transient stop has NOT stopped the
   # leg, so it must not borrow `haltedPrefix`: this one says it is waiting, how many

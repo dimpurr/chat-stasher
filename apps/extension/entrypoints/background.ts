@@ -112,6 +112,7 @@ import { daySlowPlan, daySlowTriggeredBy, isPlatformDaySlowed, recordPlatformRat
 import { bakedBuildStamp, runningBuildId } from '../lib/extension-build';
 import { isClaudeOrgId, orgFromRequestUrl, type OrgResolution } from '../lib/backfill/claude-org';
 import { chatGptUnresolvedScope, chatGptWorkspaceScope, fingerprintedChatGptScope, isChatGptFingerprint, isChatGptScope, isDefaultChatGptScope, isUnresolvedChatGptScope } from '../lib/backfill/chatgpt-workspace';
+import { dotStatusRows } from '../lib/backfill/dot';
 import { migrateChatGptWorkspaceScopes } from '../lib/backfill/chatgpt-scope-migration';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
 import { accountSuspensionHolds, dayKeyOf, haltClassOf, haltStillApplies, isHaltRetry, isHeader, parseRetryAfterMs, readAccountLease, readAccountSuspension, stateKey, type AccountIdentity, type AccountSuspension, type HaltReason } from '../lib/backfill/types';
@@ -3131,11 +3132,16 @@ async function recordAlarmTick(
       existing.paused_reason ??= row.halt?.reason ?? row.suspended?.reason ?? (row.state === 'halted' ? 'halted' : null);
       grouped.set(key, existing);
     }
+    // Dots are rows of their own, so a stopped Dot is visible beside a healthy ChatGPT.
+    const dots = store ? await dotStatusRows(
+      report.rows.map((row) => ({ platform: row.platform, scope: row.scope, fingerprint: row.accountLease?.value })),
+      (key) => store.load(key),
+    ) : [];
     const version = (globalThis as { chrome?: { runtime?: { getManifest?: () => { version?: string } } } }).chrome?.runtime?.getManifest?.().version ?? runningBuildId();
     if (typeof version !== 'string' || version.length === 0) throw new Error('extension version unavailable');
     await reportInstallStatus({
       install_id: identity.install_id, browser: identity.browser, profile_label: identity.profile_label,
-      extension_version: version, reported_at: new Date().toISOString(), platforms: [...grouped.values()],
+      extension_version: version, reported_at: new Date().toISOString(), platforms: [...grouped.values(), ...dots],
       // W913 (c4) · The tick outcome, written from the same derivations the
       // durable local trace above uses, so the archived record and
       // `cs_last_backfill_tick` are two copies of one fact rather than two
