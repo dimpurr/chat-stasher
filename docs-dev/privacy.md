@@ -44,7 +44,7 @@ that document is the honest one.
   from the page and held in memory only (step 1 of section 1). **Gemini's were
   measured too**, and its requests carry three values out of the page's own
   bootstrap blob — read at request time through the page-world hook, held in memory
-  only, and attached to its two RPCs and nothing else (`apps/extension/lib/platform-auth.ts:607-645, 635-645, 769-772`; `apps/extension/entrypoints/dw-bridge.content.ts:555-573, 593-603`; `apps/extension/lib/page-hook.ts:1126-1169`).
+  only, and attached to its two RPCs and nothing else (`apps/extension/lib/platform-auth.ts:607-645, 635-645, 769-772`; `apps/extension/entrypoints/dw-bridge.content.ts:561-579, 593-603`; `apps/extension/lib/page-hook.ts:1126-1169`).
   Claude is the one platform whose requests are addressed by an account-scoped
   identifier the page URL does not carry; the extension resolves it from the
   page's own requests, the browser's cookie, or one extra request, and stops
@@ -130,7 +130,7 @@ the sentence.
    Keeping that part would store an incomplete conversation, so it is never
    kept; the extension instead requests the full conversation itself, from your
    page, on the same origin (`apps/extension/lib/page-hook.ts:858-863`;
-   `apps/extension/entrypoints/dw-bridge.content.ts:701-729`). That request —
+   `apps/extension/entrypoints/dw-bridge.content.ts:707-735`). That request —
    and every backfill request to ChatGPT's conversation list or a conversation
    body — carries your session's access token, which the extension reads from
    ChatGPT's own `/api/auth/session` on the same origin
@@ -151,7 +151,7 @@ the sentence.
    there is no token the request goes out **without** one so that the platform's
    own refusal is what the leg sees — a refusal is never recorded as “you have no
    conversations” (`apps/extension/lib/platform-auth.ts:234`, `:344-378`;
-   `apps/extension/entrypoints/dw-bridge.content.ts:493-511`).
+   `apps/extension/entrypoints/dw-bridge.content.ts:499-517`).
    **The second is claude.ai's newer interface.** It reads a conversation over
    binary RPC and makes no REST request the hook could keep a copy of. The hook
    notes only that such a call was made, and whether it was an action on the
@@ -162,7 +162,7 @@ the sentence.
    per opened conversation, and after an action it re-reads with doubling delays,
    at most six times. HTTP 401, 403 or 429 stops it until the page is reloaded
    (`apps/extension/lib/claude-live.ts:9-19`;
-   `apps/extension/entrypoints/dw-bridge.content.ts:683-696`). Finding the
+   `apps/extension/entrypoints/dw-bridge.content.ts:689-702`). Finding the
    organization that request is addressed to can add one
    `GET /api/organizations`, when neither the page's own requests nor its cookie
    names it. On 2026-12-24 one conversation opened on this interface in a live
@@ -296,7 +296,7 @@ taking our word for it:
   the full conversation when you move between conversations in the page, plus
   one to `/api/auth/session` for the token (see step 1 of section 1)
   (`apps/extension/lib/page-hook.ts:884`, `:678-726`; the extra request and the
-  token it carries: `apps/extension/entrypoints/dw-bridge.content.ts:701-729`,
+  token it carries: `apps/extension/entrypoints/dw-bridge.content.ts:707-735`,
   `apps/extension/lib/platform-auth.ts:48`, `:109-124`). The one feature that does
   add requests, backfill, is off unless you turn it on — see
   [section 4](#4-who-your-data-is-shared-with).
@@ -840,8 +840,7 @@ Three things in that table deserve to be called out rather than buried:
   `apps/extension/lib/backfill/enumerate.ts:333-403`;
   `apps/extension/lib/backfill/engine.ts:2717-2745`).
   🔴 W303 · The content bridge keeps only the current raw account header in one
-  in-memory slot. A tab that has not yet sent an account header gets the slot's
-  value from the signed-in session instead (`account.id` of the same
+  in-memory slot. While history backfill is switched on, a tab that has not yet sent an account header gets the slot's value from the signed-in session instead (`account.id` of the same
   `/api/auth/session`), and the page's own header replaces it
   (`apps/extension/lib/chatgpt-account.ts:29-98`;
   `apps/extension/lib/platform-auth.ts:93-106`). A new observation replaces it, and `pagehide` or `unload` clears
@@ -868,7 +867,7 @@ Three things in that table deserve to be called out rather than buried:
   `refused-unknown`; HTTP 401/403 also suspends the scope. Both
   preserve pending debt. The workspace scope remains a
   separate field from the request-header account lease
-  (`apps/extension/entrypoints/dw-bridge.content.ts:263-266`, `:611-657`;
+  (`apps/extension/entrypoints/dw-bridge.content.ts:269-272`, `:617-663`;
   `apps/extension/entrypoints/background.ts:3364-3378`;
   `apps/extension/lib/backfill/tab-port.ts:229-248`;
   `apps/extension/lib/backfill/tab-port.ts:838-841`;

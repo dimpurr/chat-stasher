@@ -272,14 +272,14 @@ in the page, ChatGPT loads only a recent slice, and the extension requests the
 full conversation itself, with the access token it reads from the same origin's
 `/api/auth/session` (`apps/extension/lib/page-hook.ts:861-870` — the paged
 window the hook notices and refuses to archive;
-`apps/extension/entrypoints/dw-bridge.content.ts:323-327,701-729` — the seen
+`apps/extension/entrypoints/dw-bridge.content.ts:329-333,707-735` — the seen
 conversation triggers the extra request;
 `apps/extension/lib/platform-auth.ts:48,108-124` — the session-token read;
 `:136-148` — the in-memory cache and bearer header). The full-conversation
 request is made at most once per 15 seconds per conversation
 (`apps/extension/lib/platform-auth.ts:875-884`); the first request also reads
 the session token once, which the content script then keeps in memory
-(`apps/extension/lib/platform-auth.ts:108-124,136-148`; `apps/extension/entrypoints/dw-bridge.content.ts:576-581`). A script on the page itself could
+(`apps/extension/lib/platform-auth.ts:108-124,136-148`; `apps/extension/entrypoints/dw-bridge.content.ts:582-587`). A script on the page itself could
 already read the same token, so this adds no new party who can see it. **Two
 other
 platforms are places where the extension sends a credential rather than only
@@ -287,7 +287,7 @@ cookies** (backfill requests, and on Gemini the live leg too): Kimi reads the pa
 origin's own `localStorage.access_token` at request time, sends it to Kimi's two
 backfill paths and nothing else, and holds no copy
 (`apps/extension/lib/platform-auth.ts:234`, `:344-378`;
-`apps/extension/entrypoints/dw-bridge.content.ts:493-511`);
+`apps/extension/entrypoints/dw-bridge.content.ts:499-517`);
 Gemini reads three values out of the page's own `WIZ_global_data` — the XSRF token
 that goes in the request body, and two identifiers that go in the query — through
 a page-world pull, per request, holding no copy, and attaches them to its two RPCs
@@ -499,7 +499,7 @@ compares it with the lease. A session-token read can await before a request, so 
 slot is sampled after that read; each retry samples it again. If the header changes
 while a 401/403 retry is waiting for fresh authorization, the retry is not sent and
 the first refusal, with its own header identity, is returned so the scope suspends.
-A tab that has not yet sent an account header fills the slot with `account.id`
+While history backfill is switched on, a tab that has not yet sent an account header fills the slot with `account.id`
 from the signed-in session (`apps/extension/lib/chatgpt-account.ts:29-98`). If
 the slot is still empty, the request is not sent and the leg waits and asks
 again, without suspending the scope
@@ -519,7 +519,7 @@ fingerprinted ChatGPT scope helper. An absent or ambiguous header is an explicit
 leave pending work in place. A different salt is incomparable, never an accusation.
 The header is still page-visible, untrusted
 provenance, and distinguishes header values rather than verified people
-(`apps/extension/entrypoints/dw-bridge.content.ts:263-266`, `:611-657`;
+(`apps/extension/entrypoints/dw-bridge.content.ts:269-272`, `:617-663`;
 `apps/extension/entrypoints/background.ts:3364-3378`;
 `apps/extension/lib/backfill/tab-port.ts:229-248`;
 `apps/extension/lib/backfill/tab-port.ts:838-841`;

@@ -1187,7 +1187,7 @@ under its own heading below.
 - **claude.ai's newer interface is captured.** That interface loads a conversation over binary RPC with no REST request to observe; the extension now requests the REST detail of the conversation on screen itself. One live read reached the stage on 2026-12-24; re-reads after a send are not yet tried live.
 - **The DeepSeek history list no longer stops after its first page.** It is paged by `lte_cursor`, as the site's own page does; a listing an older build stopped starts again from the top.
 - **One failing conversation no longer holds a platform's queue.** After three failures in a row it is set aside until the others are done, and a conversation answering HTTP 404 or 410 stays owed, is asked again later and does not stop the platform unless twenty in a row say the same.
-- **A ChatGPT tab that had sent nothing no longer stops the history leg for good.** The account id is read from the signed-in session, and when it is still unknown the leg waits and tries again instead of suspending.
+- **A ChatGPT tab that had sent nothing no longer stops the history leg for good.** With history backfill switched on, the account id is read from the signed-in session, and when it is still unknown the leg waits and tries again instead of suspending.
 - **A slow native host is waited for.** Backfill coordination waits 30 seconds instead of 10, asks once more after a timeout, and no longer counts that failure against the conversation that was next.
 - **A DeepSeek list position saved by an older build restarts the listing.**
 - **A platform that never ran is reported.** The status report says "history backfill has not run yet" instead of leaving the platform out.

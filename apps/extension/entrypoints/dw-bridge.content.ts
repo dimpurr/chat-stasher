@@ -27,6 +27,8 @@ import {
   type FetchLike,
 } from '../lib/backfill/tab-port';
 import { installTabHello } from '../lib/backfill/tab-hello';
+import { isBackfillEnabled } from '../lib/backfill/schedule';
+import { browserLocalStore } from '../lib/backfill/store';
 import { applyScope, backfillPlanFor } from '../lib/backfill/enumerate';
 import { createClaudeLiveCapture, isClaudeRpcSeenMessage } from '../lib/claude-live';
 import type { FingerprintedChatGptIdentity } from '../lib/backfill/chatgpt-workspace';
@@ -107,9 +109,13 @@ export default defineContentScript({
           source: 'request-header-chatgpt-account-id',
         } as FingerprintedChatGptIdentity;
       },
-      readSessionAccountId: () => (findPlatformForUrl(pageOrigin)?.id === 'chatgpt'
+      // Only with the history backfill switched on: the worker also asks which
+      // account a tab speaks for after a passive capture, and that must not make
+      // the tab request anything.
+      readSessionAccountId: async () => (findPlatformForUrl(pageOrigin)?.id === 'chatgpt'
+        && await isBackfillEnabled(browserLocalStore())
         ? readChatGptSessionAccountId(pageOrigin, (url, init) => fetch(url, init))
-        : Promise.resolve(null)),
+        : null),
     });
     let fallbackInjectionAttempted = false;
     let fallbackScriptAppended = false;

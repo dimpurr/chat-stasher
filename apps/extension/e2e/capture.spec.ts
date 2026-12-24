@@ -167,6 +167,10 @@ test('1 · a conversation response is captured, and stays queued with no native 
   expect(entry.lastAttemptAt).not.toBeNull();
   expect(entry.lastError).toBe('send-failed');
 
+  // Background may still ask the tab about this capture after it is queued; with
+  // the history backfill switch off that must not make the tab request anything.
+  await new Promise((resolve) => { setTimeout(resolve, 3_000); });
+
   // The whole point of intercepting the origins: nothing left the machine.
   expect(log.escaped).toEqual([]);
   expect(log.unexpected).toEqual([]);
