@@ -32,6 +32,8 @@ The designed path for the un-opened history is the backfill leg: enable backfill
 
 The capture row is source-backed: the route, the response shape and the id grammar were read out of public reference implementations and corroborated by a closed-source store build, and were only then live-verified (2026-09-24, extension 0.1.0.18). A body whose shape drifts is refused and warned about, never guessed into an empty-looking capture: a response without the `responses` array is the platform changing, not a conversation with no messages, and the page hook reports the mismatch instead of filing it.
 
+The backfill leg's content request lists every response id it wants, so its body grows with the conversation. The extension allows that one body up to 256 KiB; the earlier 4 KiB ceiling was passed at roughly a hundred responses, and such a conversation was refused on every attempt.
+
 ## Known issues
 
 Whether a very long conversation arrives complete from the body endpoint is unverified: the endpoint is not known to page, and no source documents a truncation guarantee, so the row records that gap openly ([the threat model](../../docs-dev/threat-model.md) keeps it). An account switch is also not yet guarded on this platform: after switching accounts, the new account's list ids can land in the old run's scope (see issue #4).
@@ -46,3 +48,4 @@ Load the extension, open grok.com, and open one conversation you want archived: 
 2026-09-24 — live acceptance: real conversations archived end to end on a real machine by extension build 0.1.0.18.
 2026-10-07 — a recall oracle measured the live leg's historical gap against the official export; recorded in the capture-gap note.
 2026-10-12 — the delivered capture bundle now carries the conversation's list metadata alongside the responses.
+2026-12-24 — the backfill content request's body ceiling raised from 4 KiB to 256 KiB, so long conversations are no longer refused before they are asked for.

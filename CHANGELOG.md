@@ -13,7 +13,16 @@ under its own heading below.
 
 ### CLI
 
+#### Upgrade notes
+
+- **Stage clean-up policy (`[stage]`, ADR-067).** What an upgraded machine does depends on the weekly reclaim job. Installed, loaded and running `--apply` for the stage: treated as `auto`; a backup run cleans up a day before the job would, and after the first clean-up it completes itself it writes `[stage]` and removes the job. A job with its own `--repo`, `--key-file`, `--connections` or `--option` is left in place. No weekly job: the setting is undecided, nothing is deleted, and `status` asks for `chat-stasher stage reclaim auto` or `off`.
+- `reclaim-stage --apply` now deletes nothing and exits `1` when `[stage]` says `off` for that stage or has an error, a weekly job included; `--even-if-off` overrides it once. Sessions sealed since the last push began are left for next time. A push record written by an older version has no start time and counts as started 24 hours before it finished, so the first clean-up after an upgrade can leave recent sessions until a new push.
+- Older binaries ignore `[stage]`; after a downgrade the worst case is a stage that only grows.
+
 #### Added
+
+- **ChatGPT Dots read as one conversation.** An archived Dot room is shown, searched and counted as one conversation: the current copy of each message in timestamp order, deleted messages left out (every copy stays in the archive), and "Speaker unknown" where the sender could not be told. Experimental: not verified against the live site.
+- **`chat-stasher stage reclaim auto|off`**, and `--stage` may be left out of `run-once`, `reclaim-stage` and `schedule` when the config names the stage.
 
 - **Backup runs clean up the stage (ADR-067).** One `[stage]` table says where the stage is and whether it may be reclaimed, and `run-once` does it; there is no second timer to install. A fresh `setup` writes `reclaim = "auto"`; the first deletion comes seven days later, then weekly. Nothing is deleted without the proof that the archive holds the same bytes, and never when no healthy destination is off the stage's disk. **If you upgraded:** a loaded weekly reclaim job for the stage keeps it `auto` and is replaced by the setting after the first clean-up a backup run completes; without that job the setting is undecided, nothing is deleted, and `status` asks for `chat-stasher stage reclaim auto` or `off`. `status`, `doctor`, the menu bar app and `status --json` show the setting, last and next clean-up, stage size, and a destination a clean-up skipped that is owed a `dest-init`.
 - **Every pass runs against a time budget (ISSUE-008 ②, W1084).** `run-once` measures
@@ -727,6 +736,8 @@ under its own heading below.
 
 #### Fixed
 
+- **A session resumed after a reclaim keeps its whole range in the activity index.** The stage then held only the new tail, whose row replaced the whole session's with a later start and too few lines. The two are now added where the earlier row covers exactly the reclaimed shards; otherwise the earlier start is kept and the row is marked partial.
+
 - **OpenDAL filesystem destinations publish objects atomically.** Concurrent
   readers no longer see a snapshot before its write finishes. `opendal:fs`
   defaults `atomic_write_dir` to `.chat-stasher-tmp` under the repository root.
@@ -1051,6 +1062,8 @@ under its own heading below.
 
 #### Added
 
+- **ChatGPT Dots are archived (experimental).** While the history backfill runs, the account's Dot rooms are read with GET requests: new messages at most hourly, the whole room again weekly, only new or changed messages delivered. The popup and the status report say how far it got. Tested on synthetic bodies; not yet run against the live site.
+
 - **The extension without any CLI is a supported state, not a breakage.** The
   popup now shows a first-run card: what this is, why the half that writes
   files has to be a separate program on this machine, a one-line installer
@@ -1171,6 +1184,11 @@ under its own heading below.
 
 #### Fixed
 
+- **claude.ai's newer interface is captured (not yet observed live).** That interface loads a conversation over binary RPC with no REST request to observe; the extension now requests the REST detail of the conversation on screen itself.
+- **The DeepSeek history list no longer stops after its first page.** It is paged by `lte_cursor`, as the site's own page does; a listing an older build stopped starts again from the top.
+- **One failing conversation no longer holds a platform's queue.** After three failures in a row it is set aside until the others are done, and a conversation answering HTTP 404 or 410 stays owed, is asked again later and does not stop the platform unless twenty in a row say the same.
+- **Long Grok conversations are no longer refused before they are asked for.** The content request's body ceiling is 256 KiB instead of 4 KiB.
+
 - **A hook failure a page stopped reporting is retracted.** A top document that
   half-installed, wrote that its hook had been replaced and then closed left the
   popup asserting a page-state that had stopped being asserted, and nothing
@@ -1260,6 +1278,8 @@ surfaces described under CLI above, never the archive itself. It needs the CLI
 on `PATH`, and macOS 13 or newer.
 
 #### Added
+
+- **The stage clean-up setting.** The app shows the policy, the last and next clean-up and its alarms, in the same words as `status`.
 
 - **Archive status in the menu bar.** The app shows overall archive health,
   one conversation count, and it counts conversations, never a sum of
