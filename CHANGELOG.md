@@ -21,6 +21,8 @@ under its own heading below.
 
 #### Added
 
+- **Kilo is a source.** Its database is read by the opencode reader under the id `kilo`; Kilo's own extra tables are not collected.
+- **A second Codex home can be declared** in `[harness_extra_roots]`, and its sessions are collected beside the default home's.
 - **ChatGPT Dots read as one conversation.** An archived Dot room is shown, searched and counted as one conversation: the current copy of each message in timestamp order, deleted messages left out (every copy stays in the archive), and "Speaker unknown" where the sender could not be told. Experimental.
 - **`chat-stasher stage reclaim auto|off`**, and `--stage` may be left out of `run-once`, `reclaim-stage` and `schedule` when the config names the stage.
 
@@ -738,6 +740,10 @@ under its own heading below.
 
 #### Fixed
 
+- **Antigravity transcripts are archived in full** where `transcript_full.jsonl` exists; the short file is used only when the full one is absent.
+- **Antigravity tool calls show their arguments** instead of "no input recorded".
+- **The end of a run closes only its own ssh connections**, and those of runs that have ended; a run working beside it keeps its own.
+- **A Dot's voice call reads with its transcript** at the place of the call card, and search finds the spoken text. A call without a readable transcript says which case it is.
 - **A session resumed after a reclaim keeps its whole range in the activity index.** The stage then held only the new tail, whose row replaced the whole session's with a later start and too few lines. The two are now added where the earlier row covers exactly the reclaimed shards; otherwise the earlier start is kept and the row is marked partial.
 
 - **OpenDAL filesystem destinations publish objects atomically.** Concurrent
@@ -1064,6 +1070,7 @@ under its own heading below.
 
 #### Added
 
+- **Transcripts of a Dot's voice calls are archived (experimental).** What was said enters the archive as text; audio does not. A transcript the site never gives is counted as not available. Not yet fetched from the live site in a recorded check.
 - **ChatGPT Dots are archived (experimental).** While history backfill is switched on, a job of its own reads the account's Dot rooms with GET requests, whatever state the history ledgers are in: new messages at most hourly, the whole room again weekly, only new or changed messages delivered. The popup and the status report say how far it got. One Dot was archived from the live site on 2026-12-24 and matched in the archive.
 
 - **The extension without any CLI is a supported state, not a breakage.** The
@@ -1186,6 +1193,7 @@ under its own heading below.
 
 #### Fixed
 
+- **A limit, a human check or repeated failures stop a platform as a whole.** Every history ledger, list, Dot job and extra page read shares one stop with a growing wait, shown with its reason and next try. It lowers the risk of limits and cannot exclude them.
 - **claude.ai's newer interface is captured.** That interface loads a conversation over binary RPC with no REST request to observe; the extension now requests the REST detail of the conversation on screen itself. One live read was archived on 2026-12-24; re-reads after a send are not yet tried live.
 - **The DeepSeek history list no longer stops after its first page.** It is paged by `lte_cursor`, as the site's own page does; a listing an older build stopped starts again from the top.
 - **One failing conversation no longer holds a platform's queue.** After three failures in a row it is set aside until the others are done, and a conversation answering HTTP 404 or 410 stays owed, is asked again later and does not stop the platform unless twenty in a row say the same.

@@ -64,7 +64,19 @@ You ran `schedule` (the render form) with destinations declared and named none. 
 
 A timer records the binary's path, and a build folder is emptied by `cargo clean`. Copy the binary somewhere permanent (`install -m 755 target/release/chat-stasher ~/.local/bin/`) and run `schedule install` from there, or pass `--binary <installed path>`.
 
+### The timer stopped working right after you replaced the binary (macOS)
+
+Seen once, on one Mac, with an ad-hoc signed build: after the binary was replaced, running it by hand worked, but launchd ended every start at once with `OS_REASON_CODESIGNING | Launch Constraint Violation` (`job state = spawn failed` in `launchctl print`). Registering the same job again fixed it:
+
+```sh
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.chat-stasher.run-once.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.chat-stasher.run-once.plist
+```
+
+A job installed for a named destination has its own file name; use the one in `~/Library/LaunchAgents`. After replacing the binary, check that a scheduled pass actually runs, not only that `--version` does.
+
 ## Destinations
+
 
 ### A command exits `3`
 
