@@ -123,6 +123,9 @@ pub enum AssemblyError {
     /// The fold ended without any session row, so there is no envelope to
     /// compose.
     MissingSession,
+    /// The shard set starts partway through the session, so what is left of
+    /// it would compose into a shorter session (see [`starts_mid_session`]).
+    EarlierShardsMissing,
     /// A row is missing a column the source's own ordering rule needs.
     MissingOrder { what: &'static str },
     /// A line belongs to a different session than the one being assembled.
@@ -139,6 +142,7 @@ impl AssemblyError {
             AssemblyError::ForeignShape { .. } => "a line carries a foreign schema",
             AssemblyError::CorruptRecord { .. } => "a record line is corrupted",
             AssemblyError::MissingSession => "the shards hold no session row",
+            AssemblyError::EarlierShardsMissing => "its earlier shards are not in this stage",
             AssemblyError::MissingOrder { .. } => "a row is missing its ordering column",
             AssemblyError::SessionIdMismatch { .. } => "a line names another session",
         }
@@ -162,6 +166,9 @@ impl fmt::Display for AssemblyError {
                     f,
                     "the fold holds no session row, so no envelope can be composed"
                 )
+            }
+            AssemblyError::EarlierShardsMissing => {
+                write!(f, "the shard set starts partway through the session")
             }
             AssemblyError::MissingOrder { what } => {
                 write!(f, "a row is missing the ordering column `{what}`")
@@ -808,6 +815,25 @@ pub fn classify_session_body(bodies: &[Vec<u8>]) -> BodyFamily {
         }
     }
     BodyFamily::Other
+}
+
+/// Is this stage body only the tail of its session? `first_seq` is the lowest
+/// sealed sequence present and `bodies` are the shards in sequence order.
+///
+/// Sequences start at 1 and are never reused, so a higher first one means
+/// earlier shards were reclaimed (or an allocation failed). Increment records
+/// alone then say nothing about what those shards held. A whole-session v1
+/// observation among the shards does: it is complete on its own.
+pub fn starts_mid_session(first_seq: u64, bodies: &[Vec<u8>]) -> bool {
+    first_seq > 1
+        && classify_session_body(bodies) == BodyFamily::SnapshotRecords
+        && !bodies.iter().any(|body| {
+            String::from_utf8_lossy(body).lines().any(|line| {
+                serde_json::from_str::<Value>(line.trim()).is_ok_and(|value| {
+                    value.get("schema").and_then(Value::as_str) == Some(SESSION_V1_SCHEMA)
+                })
+            })
+        })
 }
 
 /// Project one stored body according to D3: a snapshot-source record set

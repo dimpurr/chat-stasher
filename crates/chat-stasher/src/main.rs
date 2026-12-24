@@ -3412,8 +3412,10 @@ struct ActivityIndexState {
 /// rework raised it to 3: a fold now needs re-seal evidence, so rows derived
 /// under the content-only folds no longer describe what a build keeps —
 /// a genuine consecutive repeat that the 2-format build collapsed out of its
-/// counts must re-derive to be counted at all.
-const ACTIVITY_INDEX_STATE_FORMAT: u32 = 3;
+/// counts must re-derive to be counted at all. 4: a snapshot-source body that
+/// starts partway through its session is no longer measured, so a row an
+/// earlier build read off such a tail must not be carried.
+const ACTIVITY_INDEX_STATE_FORMAT: u32 = 4;
 
 /// Name of the incremental state file inside `meta/<machine>/`.
 const ACTIVITY_INDEX_STATE_FILE: &str = ".activity-index-state-v1.json";
@@ -3621,11 +3623,19 @@ impl ActivityIndexContext {
         let lines: Vec<String> = if chat_stasher::opencode_records::harness_is_opencode(session_id)
         {
             let owned: Vec<Vec<u8>> = selected_bodies.into_iter().cloned().collect();
-            let assembled = match chat_stasher::opencode_records::project_session_body(
-                session_id,
-                &owned,
-                chat_stasher::opencode_records::BodyView::Current,
-            ) {
+            // Only a stage can hold a tail: reclaim removes shards from it.
+            let first_seq = shards.first().map_or(1, |(seq, _)| *seq);
+            let projected = if chat_stasher::opencode_records::starts_mid_session(first_seq, &owned)
+            {
+                Err(chat_stasher::opencode_records::AssemblyError::EarlierShardsMissing)
+            } else {
+                chat_stasher::opencode_records::project_session_body(
+                    session_id,
+                    &owned,
+                    chat_stasher::opencode_records::BodyView::Current,
+                )
+            };
+            let assembled = match projected {
                 Ok(assembled) => assembled,
                 Err(error) => {
                     self.sessions_unassembled += 1;
@@ -4347,6 +4357,16 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The exit code of an `activity-index` run that published its index: 3 when a
+/// session could not be assembled, because it was not read in full.
+fn activity_index_exit(sessions_unassembled: usize) -> ExitCode {
+    if sessions_unassembled > 0 {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// `activity-index` — build the activity sidecar for one machine partition
 /// (ADR-017).
 ///
@@ -4355,7 +4375,8 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// stage is not here). Exit codes follow the house family
 /// (`collect`/`search`): `0` = the whole partition was read and the index
 /// written; `3` = the source could not be read (or reading was interrupted), so
-/// no complete index exists; `1` = every session was read but the output file
+/// no complete index exists, or the index was written but a session in it could
+/// not be assembled; `1` = every session was read but the output file
 /// could not be written; `2` = usage error (enforced by clap).
 #[allow(clippy::too_many_arguments)]
 fn cmd_activity_index(
@@ -4433,13 +4454,19 @@ fn cmd_activity_index(
         if own_partition {
             if let Some(workspace) = workspace {
                 return match rebuild_destination_partition(workspace, &cfg, &machine, &mk) {
-                    Ok((sessions, summary)) => {
+                    Ok((sessions, summary, unassembled)) => {
                         println!("[activity-index] machine  : {machine}");
                         println!("[activity-index] sessions : {sessions}");
                         println!("[activity-index] snapshots: {}", summary.snapshots_in_repo);
                         println!("[activity-index] repaired snapshot appended");
+                        if unassembled > 0 {
+                            println!(
+                                "[activity-index] unassembled: {unassembled} session(s) could not \
+                                 be assembled from their shards — indexed with unknown time"
+                            );
+                        }
                         reap_remote(&cfg, keep_ssh_masters);
-                        ExitCode::SUCCESS
+                        activity_index_exit(unassembled)
                     }
                     Err(e) => {
                         eprintln!(
@@ -4522,7 +4549,7 @@ fn cmd_activity_index(
                     );
                 }
                 reap_remote(&cfg, keep_ssh_masters);
-                ExitCode::SUCCESS
+                activity_index_exit(outcome.sessions_unassembled)
             }
             Err(e) => {
                 eprintln!(
@@ -4574,7 +4601,7 @@ fn cmd_activity_index(
                     outcome.sessions_without_harness
                 );
             }
-            ExitCode::SUCCESS
+            activity_index_exit(outcome.sessions_unassembled)
         }
         Err(ActivityIndexError::Read(message)) => {
             eprintln!(
@@ -4602,7 +4629,7 @@ fn rebuild_destination_partition(
     cfg: &StoreConfig,
     machine: &str,
     mk: &MasterKey,
-) -> Result<(usize, store::PushSummary), ActivityIndexError> {
+) -> Result<(usize, store::PushSummary, usize), ActivityIndexError> {
     rebuild_destination_partition_with_hook(workspace, cfg, machine, mk, || {})
 }
 
@@ -4612,7 +4639,7 @@ fn rebuild_destination_partition_with_hook<F>(
     machine: &str,
     mk: &MasterKey,
     mut after_snapshot_list: F,
-) -> Result<(usize, store::PushSummary), ActivityIndexError>
+) -> Result<(usize, store::PushSummary, usize), ActivityIndexError>
 where
     F: FnMut(),
 {
@@ -4759,7 +4786,7 @@ where
                 })?;
             }
         }
-        rebuild_activity_index(temporary.path(), machine, false)?;
+        let rebuilt = rebuild_activity_index(temporary.path(), machine, false)?;
         record_writer_version(temporary.path(), machine)
             .map_err(|e| ActivityIndexError::Write(format!("record writer version: {e:#}")))?;
 
@@ -4777,7 +4804,7 @@ where
         let push = BackupStore::new(cfg.clone(), machine.to_string())
             .push(temporary.path(), mk)
             .map_err(|e| ActivityIndexError::Write(format!("push repaired snapshot: {e:#}")))?;
-        return Ok((sessions, push));
+        return Ok((sessions, push, rebuilt.sessions_unassembled));
     }
 }
 
@@ -9683,7 +9710,13 @@ fn repair_stale_archive_index(
             );
             let started = std::time::Instant::now();
             match rebuild_destination_partition_with_hook(workspace, &cfg, machine, &mk, || {}) {
-                Ok((sessions, summary)) => {
+                Ok((sessions, summary, unassembled)) => {
+                    if unassembled > 0 {
+                        eprintln!(
+                            "[run-once] warning: activity-index: {unassembled} session(s) could \
+                             not be assembled — indexed with unknown time"
+                        );
+                    }
                     println!(
                         "[run-once] activity-index: repaired snapshot appended sessions={} \
                          snapshots={} elapsed={}ms",
@@ -16984,7 +17017,7 @@ mod decision_surface_tests {
             .push(&latest_stage, &mk)
             .unwrap();
 
-        let (sessions, first) =
+        let (sessions, first, _) =
             rebuild_destination_partition(&workspace, &cfg, machine, &mk).unwrap();
         assert_eq!(sessions, 2);
         assert_eq!(
@@ -17033,7 +17066,7 @@ mod decision_surface_tests {
             &[cc_line("2025-01-15T14:56:18Z")],
         );
         let mut landed = false;
-        let (sessions, _) =
+        let (sessions, _, _) =
             rebuild_destination_partition_with_hook(&workspace, &cfg, machine, &mk, || {
                 if !landed {
                     landed = true;
