@@ -3414,8 +3414,9 @@ struct ActivityIndexState {
 /// a genuine consecutive repeat that the 2-format build collapsed out of its
 /// counts must re-derive to be counted at all. 4: a snapshot-source body that
 /// starts partway through its session is no longer measured, so a row an
-/// earlier build read off such a tail must not be carried.
-const ACTIVITY_INDEX_STATE_FORMAT: u32 = 4;
+/// earlier build read off such a tail must not be carried. 5: the same for
+/// every other harness, whose tail rows must be joined to the reclaimed part.
+const ACTIVITY_INDEX_STATE_FORMAT: u32 = 5;
 
 /// Name of the incremental state file inside `meta/<machine>/`.
 const ACTIVITY_INDEX_STATE_FILE: &str = ".activity-index-state-v1.json";
@@ -3432,6 +3433,10 @@ struct ActivityIndexContext {
     provenance_by_session: BTreeMap<String, Vec<chat_stasher::provenance::ProvenanceObservation>>,
     recorded_bodies: Option<BTreeMap<String, activity::MeasuredBody>>,
     session_provenance: BTreeMap<String, activity::SessionProvenance>,
+    /// The retained manifest rows; `None` when the manifest cannot be read.
+    retained: Option<BTreeMap<String, chat_stasher::manifest::SessionManifest>>,
+    /// What is kept about reclaimed shards, by session id.
+    earlier: BTreeMap<String, activity::EarlierShards>,
     sessions_without_harness: usize,
     sessions_unassembled: usize,
     shard_bytes_read_hashed: u64,
@@ -3524,6 +3529,11 @@ impl ActivityIndexContext {
         if entry.shards.len() != shards.len() || shards.is_empty() {
             return None;
         }
+        // A tail's row also depends on what is recorded about the reclaimed
+        // part, which can move while the tail does not.
+        if shards.first().is_some_and(|(seq, _)| *seq > 1) {
+            return None;
+        }
         // Every shard must be covered by a writer-recorded digest that still
         // reads today exactly as it read at the last build. Size is checked
         // — it needs no hashing — but never *believed*: a same-size rewrite
@@ -3547,6 +3557,69 @@ impl ActivityIndexContext {
             return None;
         }
         Some(entry.clone())
+    }
+
+    /// What is known about shards reclaimed from in front of this body, kept
+    /// for the next build. `None` when the body is the whole session.
+    fn earlier_for(
+        &mut self,
+        session_id: &str,
+        shards: &[(u64, PathBuf)],
+        bodies: &[Vec<u8>],
+    ) -> Result<Option<activity::EarlierShards>, ActivityIndexError> {
+        // Shards sit in the session directory or one bucket below it.
+        let Some(dir) = shards.first().and_then(|(_, path)| {
+            path.ancestors()
+                .skip(1)
+                .find(|dir| dir.file_name().is_some_and(|name| name == session_id))
+        }) else {
+            return Ok(None);
+        };
+        let present: Vec<(u64, &[u8])> = shards
+            .iter()
+            .zip(bodies)
+            .map(|((seq, _), body)| (*seq, body.as_slice()))
+            .collect();
+        let earlier = activity::earlier_shards(
+            dir,
+            &present,
+            match &self.retained {
+                Some(rows) => Ok(rows.get(session_id)),
+                None => Err(()),
+            },
+            self.previous.as_ref().and_then(|rows| rows.get(session_id)),
+            self.earlier.get(session_id),
+        )
+        .map_err(|error| {
+            ActivityIndexError::Read(format!(
+                "cannot read what was reclaimed from session `{session_id}`: {error:#}"
+            ))
+        })?;
+        if let Some(earlier) = &earlier {
+            self.earlier.insert(session_id.to_string(), earlier.clone());
+        }
+        Ok(earlier)
+    }
+
+    /// Add what the reclaimed part said to a row measured from the tail.
+    fn join_earlier(&self, row: &mut activity::ActivityRow, earlier: &activity::EarlierShards) {
+        activity::join_earlier(row, earlier);
+        let Some(previous) = self
+            .previous
+            .as_ref()
+            .and_then(|rows| rows.get(&row.session_id))
+        else {
+            return;
+        };
+        chat_stasher::provenance::merge(&mut row.dimensions, &previous.dimensions);
+        row.account_keys
+            .extend(previous.account_keys.iter().cloned());
+        row.account_keys.sort();
+        row.account_keys.dedup();
+        row.provenance = row
+            .provenance
+            .take()
+            .or_else(|| previous.provenance.clone());
     }
 
     /// Derive one body-carrying session's row from its bytes — the code both
@@ -3585,6 +3658,11 @@ impl ActivityIndexContext {
             self.shard_bytes_read_hashed += bytes.len() as u64;
             shard_bodies.push(bytes);
         }
+        let mut earlier = self.earlier_for(session_id, shards, &shard_bodies)?;
+        let measured = activity::MeasuredBody {
+            shard_count: shards.len(),
+            concat_sha256: hex_digest(&hasher.finalize()),
+        };
         // One stage directory holds one file per sequence number, so the
         // re-seal evidence rule can never fire here: two entries at one
         // number would be one file. A validated consecutive repeat (`A,B,B`
@@ -3625,8 +3703,16 @@ impl ActivityIndexContext {
             let owned: Vec<Vec<u8>> = selected_bodies.into_iter().cloned().collect();
             // Only a stage can hold a tail: reclaim removes shards from it.
             let first_seq = shards.first().map_or(1, |(seq, _)| *seq);
-            let projected = if chat_stasher::opencode_records::starts_mid_session(first_seq, &owned)
+            let mid_session = chat_stasher::opencode_records::starts_mid_session(first_seq, &owned);
+            // A snapshot body that does not start mid-session is complete on
+            // its own (a whole-session observation).
+            if !mid_session
+                && chat_stasher::opencode_records::classify_session_body(&owned)
+                    == chat_stasher::opencode_records::BodyFamily::SnapshotRecords
             {
+                earlier = None;
+            }
+            let projected = if mid_session {
                 Err(chat_stasher::opencode_records::AssemblyError::EarlierShardsMissing)
             } else {
                 chat_stasher::opencode_records::project_session_body(
@@ -3647,6 +3733,15 @@ impl ActivityIndexContext {
                     );
                     let mut row =
                         activity::unassembled_row(session_id, &self.machine, &harness, &error);
+                    // Nothing of this body is measured, so the earlier totals
+                    // stay lower bounds.
+                    if let Some(earlier) = earlier.as_mut() {
+                        earlier.complete = false;
+                        if earlier.first_unix.is_some() || earlier.line_count > 0 {
+                            self.join_earlier(&mut row, earlier);
+                            row.measured_body = Some(measured.clone());
+                        }
+                    }
                     self.stamp_session_provenance(
                         &mut row,
                         self.previous.as_ref().and_then(|rows| rows.get(session_id)),
@@ -3692,10 +3787,12 @@ impl ActivityIndexContext {
                 &sequence_bodies,
             );
         }
-        let measured = activity::MeasuredBody {
-            shard_count: shards.len(),
-            concat_sha256: hex_digest(&hasher.finalize()),
-        };
+        if let Some(mut earlier) = earlier {
+            // Antigravity folds a step's two readings into one, which adding
+            // counts across the two parts cannot do.
+            earlier.complete &= harness != "google-antigravity";
+            self.join_earlier(&mut row, &earlier);
+        }
         row.measured_body = Some(measured.clone());
         self.stamp_session_provenance(
             &mut row,
@@ -3983,6 +4080,29 @@ fn build_activity_index(
         activity::load_session_provenance(stage, machine).map_err(|error| {
             ActivityIndexError::Read(format!("cannot read session provenance: {error}"))
         })?;
+    let retained = match chat_stasher::manifest::read_manifest(stage, machine) {
+        Ok(chat_stasher::manifest::ManifestFileState::Loaded(rows)) => Some(
+            rows.into_iter()
+                .map(|row| (row.session_id.clone(), row))
+                .collect(),
+        ),
+        Ok(_) => Some(BTreeMap::new()),
+        Err(_) => None,
+    };
+    let earlier_path = meta_dir.join(activity::EARLIER_SHARDS_FILE);
+    let earlier: BTreeMap<String, activity::EarlierShards> = match fs::read(&earlier_path) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
+            ActivityIndexError::Read(format!("cannot parse {}: {e}", earlier_path.display()))
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => {
+            return Err(ActivityIndexError::Read(format!(
+                "cannot read {}: {e}",
+                earlier_path.display()
+            )))
+        }
+    };
+    let earlier_before = earlier.clone();
     let mut ctx = ActivityIndexContext {
         machine: machine.to_string(),
         print_skips,
@@ -3991,6 +4111,8 @@ fn build_activity_index(
         provenance_by_session,
         recorded_bodies,
         session_provenance,
+        retained,
+        earlier,
         sessions_without_harness: 0,
         sessions_unassembled: 0,
         shard_bytes_read_hashed: 0,
@@ -4189,6 +4311,16 @@ fn build_activity_index(
         .as_file()
         .sync_all()
         .map_err(|e| ActivityIndexError::Write(format!("cannot sync activity index: {e}")))?;
+    // Before the index: the next build must not take a row that includes a
+    // tail for the totals of what was reclaimed.
+    if ctx.earlier != earlier_before {
+        serde_json::to_vec(&ctx.earlier)
+            .map_err(std::io::Error::from)
+            .and_then(|body| atomic_replace(&earlier_path, &body))
+            .map_err(|e| {
+                ActivityIndexError::Write(format!("cannot record the reclaimed totals: {e}"))
+            })?;
+    }
     index_temp.persist(&out_path).map_err(|e| {
         ActivityIndexError::Write(format!("cannot publish activity index: {}", e.error))
     })?;

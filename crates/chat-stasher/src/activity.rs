@@ -37,6 +37,7 @@
 //!     [`TimeSource::Unknown`].
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// One activity-index row for a single archived session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3256,6 +3257,327 @@ pub fn unassembled_row(
         ),
     };
     row
+}
+
+/// What a stage knows about the shards a reclaim removed from a session: the
+/// totals an index row had for them, kept so the row of the resumed session is
+/// never measured from the tail alone, and so no shard is counted twice.
+///
+/// Kept beside the index in [`EARLIER_SHARDS_FILE`], because the next build
+/// reads a row that already includes the tail it had then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlierShards {
+    /// The highest reclaimed sequence number these totals cover.
+    pub through_seq: u64,
+    pub first_unix: Option<i64>,
+    pub last_unix: Option<i64>,
+    pub line_count: u64,
+    pub time_source: TimeSource,
+    pub source_zone: Option<String>,
+    pub title: Option<SessionTitle>,
+    /// The totals are exactly those of the reclaimed shards, so the tail's can
+    /// be added. `false`: they are only lower bounds, and may overlap the tail.
+    pub complete: bool,
+    /// Length and sha256 of each reclaimed shard seen so far. The stage keeps
+    /// them only for the latest reclaim (all of them only for codex).
+    #[serde(default)]
+    pub shards: std::collections::BTreeMap<u64, (u64, String)>,
+}
+
+/// The file in `meta/<machine>/` holding one [`EarlierShards`] per session. A
+/// dot-file, like the incremental state; absent until something is reclaimed.
+pub const EARLIER_SHARDS_FILE: &str = ".activity-index-earlier-v1.json";
+
+const EARLIER_UNKNOWN_WHY: &str = "earlier shards of this session were reclaimed from this stage \
+                                   and no earlier index row recorded them, so only its later part \
+                                   can be read here";
+const EARLIER_PARTIAL_WHY: &str = "earlier shards of this session were reclaimed from this stage \
+                                   and the earlier index row cannot be shown to cover exactly \
+                                   them, so the span and the line count are lower bounds";
+
+impl EarlierShards {
+    fn of_row(row: &ActivityRow, through_seq: u64, complete: bool) -> Self {
+        Self {
+            through_seq,
+            first_unix: row.first_unix,
+            last_unix: row.last_unix,
+            line_count: row.line_count,
+            time_source: row.time_source.clone(),
+            source_zone: row.source_zone.clone(),
+            title: row.title.clone(),
+            complete,
+            shards: Default::default(),
+        }
+    }
+
+    /// Nothing beyond what the tail itself holds.
+    fn nothing(through_seq: u64) -> Self {
+        Self {
+            through_seq,
+            first_unix: None,
+            last_unix: None,
+            line_count: 0,
+            time_source: TimeSource::NoConversationContent,
+            source_zone: None,
+            title: None,
+            complete: true,
+            shards: Default::default(),
+        }
+    }
+
+    fn knows_anything(&self) -> bool {
+        self.first_unix.is_some() || self.last_unix.is_some() || self.line_count > 0
+    }
+}
+
+/// Decide whether the shards present are only the tail of their session, and if
+/// so what is known about the rest. `None` means the body is whole.
+///
+/// `present` is the session's shards in sequence order with their bytes.
+/// `manifest` is the retained row of the session (`Err` when the manifest could
+/// not be read), `previous` the row of the last build and `recorded` what an
+/// earlier build kept here.
+pub fn earlier_shards(
+    session_dir: &std::path::Path,
+    present: &[(u64, &[u8])],
+    manifest: Result<Option<&crate::manifest::SessionManifest>, ()>,
+    previous: Option<&ActivityRow>,
+    recorded: Option<&EarlierShards>,
+) -> anyhow::Result<Option<EarlierShards>> {
+    let Some(&(first_seq, _)) = present.first() else {
+        return Ok(None);
+    };
+    let listed = crate::stagereclaim::read_reclaimed_shards(session_dir)?;
+    let here: std::collections::BTreeSet<u64> = present.iter().map(|(seq, _)| *seq).collect();
+    let identities: std::collections::BTreeSet<u64> = manifest
+        .ok()
+        .flatten()
+        .map(|row| row.shard_identities.iter().map(|s| s.sequence).collect())
+        // reason: no retained row, or one that lists no shard, names none.
+        .unwrap_or_default();
+    let mut facts = recorded.map(|r| r.shards.clone()).unwrap_or_default();
+    if let Ok(Some(row)) = manifest {
+        for shard in &row.shard_identities {
+            facts.insert(shard.sequence, (shard.bytes, shard.sha256.clone()));
+        }
+    }
+    for fact in listed.values() {
+        facts.insert(fact.seq, (fact.bytes, fact.sha256.clone()));
+    }
+    facts.retain(|seq, _| !here.contains(seq));
+    let mut gone: std::collections::BTreeSet<u64> = facts
+        .keys()
+        .chain(identities.iter())
+        .copied()
+        .filter(|seq| !here.contains(seq))
+        .collect();
+    let mut concat = Sha256::new();
+    for (_, body) in present {
+        concat.update(body);
+    }
+    let concat = hex(&concat.finalize());
+    // A first sequence above 1 is a tail when a reclaim has left a retained
+    // row for the session, even one since rewritten to describe this tail; an
+    // unreadable manifest cannot rule one out.
+    let evidence = !gone.is_empty()
+        || (first_seq > 1 && (recorded.is_some() || !matches!(manifest, Ok(None))));
+    if !evidence {
+        return Ok(None);
+    }
+    // Sequences start at 1 and are never reused.
+    gone.extend((1..first_seq).filter(|seq| !here.contains(seq)));
+    let Some(&through) = gone.iter().next_back() else {
+        return Ok(None);
+    };
+
+    // Sealed again from the start: the present bytes begin with every
+    // reclaimed shard, so the tail is the whole session.
+    let body: Vec<u8> = present
+        .iter()
+        .flat_map(|(_, body)| body.iter().copied())
+        .collect();
+    let mut at = 0usize;
+    let restated = gone.iter().copied().eq(1..=gone.len() as u64)
+        && gone.iter().all(|seq| {
+            facts.get(seq).is_some_and(|(bytes, sha256)| {
+                let end = at.saturating_add(*bytes as usize);
+                let same = body
+                    .get(at..end)
+                    .is_some_and(|part| hex(&Sha256::digest(part)) == *sha256);
+                at = end;
+                same
+            })
+        });
+    if restated {
+        let mut earlier = EarlierShards::nothing(through);
+        earlier.shards = facts;
+        return Ok(Some(earlier));
+    }
+    // A reclaimed shard present again, or a body that starts over with the
+    // first one, means the two parts may overlap.
+    let starts_over = facts.get(&1).is_some_and(|(bytes, sha256)| {
+        body.get(..*bytes as usize)
+            .is_some_and(|part| hex(&Sha256::digest(part)) == *sha256)
+    });
+    let overlaps = starts_over
+        || present.iter().any(|(_, body)| {
+            let digest = hex(&Sha256::digest(body));
+            facts.values().any(|(_, sha256)| *sha256 == digest)
+        });
+
+    if let Some(recorded) = recorded.filter(|r| r.through_seq >= through) {
+        let mut earlier = recorded.clone();
+        earlier.complete &= !overlaps;
+        earlier.shards = facts;
+        return Ok(Some(earlier));
+    }
+
+    // The last row covers exactly what is gone when it measured the body the
+    // manifest retains, and that body plus what was recorded before is all of it.
+    let covering = previous.filter(|row| {
+        let Ok(Some(retained)) = manifest else {
+            return false;
+        };
+        let bound = row.measured_body.as_ref().is_some_and(|measured| {
+            measured.shard_count == retained.shard_count
+                && measured.concat_sha256 == retained.concat_sha256
+        });
+        let covered: std::collections::BTreeSet<u64> = if identities.is_empty() {
+            // An old retained row lists no shard: it can only be all of them.
+            if retained.shard_count as u64 != through {
+                return false;
+            }
+            (1..=through).collect()
+        } else {
+            identities.clone()
+        };
+        // A retained row describing the present body says nothing about what
+        // is gone.
+        bound
+            && retained.concat_sha256 != concat
+            && covered.is_subset(&gone)
+            && gone
+                .iter()
+                .all(|seq| covered.contains(seq) || recorded.is_some_and(|r| *seq <= r.through_seq))
+            && !recorded.is_some_and(|r| row.line_count < r.line_count)
+    });
+    if let Some(row) = covering {
+        let complete = !overlaps && !recorded.is_some_and(|r| !r.complete);
+        let mut earlier = EarlierShards::of_row(row, through, complete);
+        earlier.shards = facts;
+        return Ok(Some(earlier));
+    }
+
+    // Unproven: keep every bound either record had, and the larger count.
+    let mut earlier = recorded
+        .cloned()
+        .unwrap_or_else(|| EarlierShards::nothing(through));
+    if let Some(row) = previous {
+        earlier.first_unix = earliest(earlier.first_unix, row.first_unix);
+        earlier.last_unix = earlier.last_unix.max(row.last_unix);
+        earlier.line_count = earlier.line_count.max(row.line_count);
+        if !matches!(earlier.title, Some(SessionTitle::Known { .. })) {
+            earlier.title = row.title.clone();
+        }
+        earlier.source_zone = earlier.source_zone.or_else(|| row.source_zone.clone());
+    }
+    earlier.through_seq = through;
+    earlier.complete = false;
+    earlier.shards = facts;
+    Ok(Some(earlier))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    a.into_iter().chain(b).min()
+}
+
+/// Turn a row measured from a session's tail into the row of the session.
+pub fn join_earlier(row: &mut ActivityRow, earlier: &EarlierShards) {
+    let tail_title = row.title.take();
+    row.title = match (&tail_title, &earlier.title) {
+        (
+            Some(SessionTitle::Known {
+                source: TitleSource::HarnessTitle,
+                ..
+            }),
+            _,
+        ) => tail_title,
+        (_, Some(SessionTitle::Known { .. })) => earlier.title.clone(),
+        _ if earlier.complete => tail_title,
+        // The tail's first prompt is not the session's.
+        _ => Some(SessionTitle::NoLabelRecorded),
+    };
+    row.source_zone = row
+        .source_zone
+        .take()
+        .or_else(|| earlier.source_zone.clone());
+    row.first_unix = earliest(row.first_unix, earlier.first_unix);
+    row.last_unix = row.last_unix.max(earlier.last_unix);
+    if earlier.complete {
+        row.line_count += earlier.line_count;
+        row.time_source = join_time_source(&row.harness, &earlier.time_source, &row.time_source);
+        return;
+    }
+    if !earlier.knows_anything() {
+        (row.first_unix, row.last_unix) = (None, None);
+        row.time_source = TimeSource::Unknown {
+            why: EARLIER_UNKNOWN_WHY.to_string(),
+        };
+        return;
+    }
+    row.line_count = row.line_count.max(earlier.line_count);
+    row.time_source = match (row.first_unix, row.last_unix) {
+        (Some(_), Some(_)) => TimeSource::PartialRange {
+            how: match (&earlier.time_source, &row.time_source) {
+                (TimeSource::Exact, _) => RFC3339_HOW.to_string(),
+                (TimeSource::PartialRange { how, .. }, _) | (TimeSource::Inferred { how }, _) => {
+                    how.clone()
+                }
+                _ => EPOCH_HOW.to_string(),
+            },
+            why: EARLIER_PARTIAL_WHY.to_string(),
+        },
+        _ => TimeSource::Unknown {
+            why: EARLIER_PARTIAL_WHY.to_string(),
+        },
+    };
+}
+
+/// The time source one scan over both parts would have reported.
+fn join_time_source(harness: &str, earlier: &TimeSource, tail: &TimeSource) -> TimeSource {
+    use TimeSource as T;
+    match (earlier, tail) {
+        (T::NoConversationContent, other) | (other, T::NoConversationContent) => other.clone(),
+        (partial @ T::PartialRange { .. }, _) | (_, partial @ T::PartialRange { .. }) => {
+            partial.clone()
+        }
+        (T::Unknown { .. }, T::Unknown { .. }) => tail.clone(),
+        // One part has times and the other none: for a harness whose records we
+        // classify, those without a time make the span partial.
+        (T::Unknown { why }, timed) | (timed, T::Unknown { why }) => {
+            if CLASSIFIED_HARNESSES.contains(&harness) {
+                T::PartialRange {
+                    how: if matches!(timed, T::Exact) {
+                        RFC3339_HOW.to_string()
+                    } else {
+                        EPOCH_HOW.to_string()
+                    },
+                    why: why.clone(),
+                }
+            } else {
+                timed.clone()
+            }
+        }
+        (T::Messages { exact: a }, T::Messages { exact: b }) => T::Messages { exact: *a || *b },
+        (messages @ T::Messages { .. }, _) | (_, messages @ T::Messages { .. }) => messages.clone(),
+        (T::ListUpdated, _) | (_, T::ListUpdated) => T::ListUpdated,
+        (T::Exact, _) | (_, T::Exact) => T::Exact,
+        _ => tail.clone(),
+    }
 }
 
 /// The one `AccountIdSource` whose value hashes a **person's** id, and so the
