@@ -920,6 +920,16 @@ pub fn analyze_session(harness: &str, lines: &[&str]) -> TimeAnalysis {
         }
     }
 
+    // A Dot delivers a message again when it changes, so its times and counts
+    // are those of the folded messages, not of the archived lines.
+    if harness == "chatgpt" {
+        if let Some(session) = crate::normalize::dot::fold(lines.iter().copied()) {
+            if session.deliveries > 0 {
+                return dot_analysis(&session, titles.resolve());
+            }
+        }
+    }
+
     // gemini-cli stores a whole session as one **pretty-printed JSON
     // document**, not JSONL, so its lines do not parse individually. When no
     // line yielded a time, re-read the file as the single document it is.
@@ -986,6 +996,43 @@ pub fn analyze_session(harness: &str, lines: &[&str]) -> TimeAnalysis {
         // A harness whose candidates were never folded resolves to the design's
         // "no label recorded" — see the module docs.
         title: titles.resolve(),
+    }
+}
+
+/// The analysis of a Dot: its current messages, plus one count for each line or
+/// record that could not be read, so a damaged session is never an empty one.
+fn dot_analysis(session: &crate::normalize::dot::DotSession, title: SessionTitle) -> TimeAnalysis {
+    let mut stamps = Stamps::default();
+    let mut untimed = 0usize;
+    for message in &session.messages {
+        match message.record.get("timestamp") {
+            Some(raw) if stamp_from_value(raw, EpochMode::Rfc3339).is_some() => {
+                stamps.add(raw, EpochMode::Rfc3339)
+            }
+            _ => untimed += 1,
+        }
+    }
+    let unread = session.unrendered + session.unrecognized;
+    let line_count = (session.messages.len() + unread) as u64;
+    let time_source = match stamps.first {
+        _ if line_count == 0 => TimeSource::NoConversationContent,
+        Some(_) if unread + untimed == 0 => TimeSource::Messages { exact: true },
+        Some(_) => TimeSource::PartialRange {
+            how: RFC3339_HOW.to_string(),
+            why: "part of this Dot's archived records could not be read or carry no timestamp"
+                .to_string(),
+        },
+        None => TimeSource::Unknown {
+            why: "no readable Dot message carries a timestamp".to_string(),
+        },
+    };
+    TimeAnalysis {
+        first_unix: stamps.first,
+        last_unix: stamps.last,
+        line_count,
+        time_source,
+        source_zone: stamps.zone,
+        title,
     }
 }
 
@@ -1759,7 +1806,8 @@ fn web_title(harness: &str, line: &serde_json::Value) -> Option<String> {
     // Two shapes are this conversation's own record: the detail body, whose
     // marker the capture contract requires, and the single metadata record whose
     // span the time pass reads as `List`.
-    let detail = record.get(marker).is_some();
+    let detail = record.get(marker).is_some()
+        || (harness == "chatgpt" && crate::normalize::dot::is_delivery(record));
     if !detail && !matches!(web_span(harness, body), WebSpan::List(_)) {
         return None;
     }
@@ -1828,8 +1876,14 @@ fn array_at<'a>(payload: &'a serde_json::Value, path: &str) -> Option<&'a Vec<se
 
 /// ChatGPT: detail body `{create_time, update_time, mapping:{<id>:{message:
 /// {create_time}}}}`. `create_time` is a (possibly fractional) epoch second.
+/// A Dot delivery instead carries `messages[].timestamp`, RFC 3339 strings.
 fn chatgpt_span(payload: &serde_json::Value) -> WebSpan {
     let mut msg = Stamps::default();
+    if crate::normalize::dot::is_delivery(payload) {
+        if let Some(messages) = array_at(payload, "messages") {
+            msg.add_field(messages.iter(), "timestamp", EpochMode::Rfc3339);
+        }
+    }
     if let Some(mapping) = payload
         .get("mapping")
         .and_then(serde_json::Value::as_object)

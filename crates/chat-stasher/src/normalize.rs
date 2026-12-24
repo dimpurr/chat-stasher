@@ -18,6 +18,7 @@ mod codebuff;
 mod codex;
 mod cursor;
 mod deepseek_harness;
+pub(crate) mod dot;
 mod gemini_cli;
 mod github_copilot_cli;
 mod grok_bot;
@@ -247,6 +248,14 @@ pub fn normalize(harness: &str, body: &str) -> Conversation {
         // say the same facts.
         workbuddy::normalize_body(body, &mut conversation);
         return conversation;
+    }
+    if harness == "chatgpt" {
+        // A Dot's deliveries supersede each other, which only the whole body
+        // shows. Every other chatgpt body takes the line walk below.
+        if let Some(session) = dot::fold(body.lines()) {
+            dot::render(session, &mut conversation);
+            return conversation;
+        }
     }
     for line in body.lines() {
         if line.trim().is_empty() {
