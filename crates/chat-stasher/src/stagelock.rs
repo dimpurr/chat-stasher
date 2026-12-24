@@ -5,8 +5,10 @@
 //! releases them when the holding process dies.
 //!
 //! * The **reclaim lock** is held for a whole reclaim, manual or automatic.
-//! * The **stage lock** is held shared by a backup pass from collect to the end
-//!   of push, and exclusive by a reclaim for its delete phase only.
+//! * The **stage lock** is held shared by every writer or publisher of the
+//!   stage while it works (`run-once`, `collect`, `ingest`, `seal`, `push`,
+//!   `dest-init`, the inbox pull), and exclusive by a reclaim for its delete
+//!   phase only.
 //!
 //! A process that holds the shared stage lock must drop it before asking for
 //! the exclusive one: the two handles conflict even inside one process.
@@ -19,7 +21,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// How long a reclaim waits for the backup passes to let go of the stage.
+/// How long a reclaim waits for the writers and publishers to let go.
 pub const EXCLUSIVE_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(200);
 
@@ -152,7 +154,7 @@ mod tests {
         assert!(held.is_some());
         assert!(try_reclaim_lock(state, "a").unwrap().is_none());
         assert!(try_reclaim_lock(state, "b").unwrap().is_some());
-        // The reclaim lock does not stop a backup pass.
+        // The reclaim lock does not take the stage lock.
         assert!(exclusive(state, "a").is_some());
         drop(held);
         assert!(try_reclaim_lock(state, "a").unwrap().is_some());
