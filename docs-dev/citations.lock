@@ -601,9 +601,9 @@ apps/extension/lib/popup-view.ts:766-773  63c51a5ac958  lines=8
   <- docs-dev/threat-model.md:810  :: export function identityRepairView(model: PopupModel): Popu…
 apps/extension/lib/popup-view.ts:1092-1111  87946f53a631  lines=20
   <- docs-dev/privacy.md:797  :: function evictionNote(log: EvictionLog): string {
-apps/extension/lib/popup-view.ts:1251-1264  00dceceff078  lines=14
+apps/extension/lib/popup-view.ts:1259-1272  00dceceff078  lines=14
   <- docs-dev/install.md:216  :: /**
-apps/extension/lib/popup-view.ts:2027-2114  9f67dd3fe14c  lines=88
+apps/extension/lib/popup-view.ts:2035-2122  9f67dd3fe14c  lines=88
   <- docs-dev/privacy.md:994  :: /**
 apps/extension/lib/recapture.ts:46  cfe455b29ce5  lines=1
   <- docs-dev/privacy.md:812  :: export const LAST_DELIVERED_KEY = 'cs_last_delivered_v1';

@@ -991,7 +991,7 @@ Three things in that table deserve to be called out rather than buried:
   popup ignores a header whose scope is not a registered target, so an abandoned
   halt cannot outrank the organization's own ledger
   (`apps/extension/lib/backfill/alarm.ts:1145-1163, 1160-1205`;
-  `apps/extension/lib/popup-view.ts:2027-2114`).
+  `apps/extension/lib/popup-view.ts:2035-2122`).
 - **The trace of a declined hook report may name a site this extension is not
   built for.** That record says which page's report was refused, and a refusal
   happens precisely when that origin is *not* one of the eight in the platform
