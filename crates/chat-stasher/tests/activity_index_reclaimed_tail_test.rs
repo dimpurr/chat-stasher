@@ -396,3 +396,29 @@ fn a_tail_row_is_not_added_to_the_tail_it_measured() {
         row.time_source
     );
 }
+
+#[test]
+fn an_unreadable_record_of_reclaimed_totals_is_set_aside_and_nothing_is_summed() {
+    let id = id_of("claude-code");
+    let stage = Stage::new();
+    stage.seal(&id, &[claude_line(1), claude_line(2)]);
+    stage.seal(&id, &[claude_line(3)]);
+    stage.row(&id);
+    stage.reclaim(&id);
+    let record = stage
+        .index_path()
+        .with_file_name(".activity-index-earlier-v1.json");
+    fs::write(&record, "not json").unwrap();
+    stage.seal(&id, &[claude_line(10), claude_line(11)]);
+
+    let row = stage.row(&id);
+    assert_eq!(row.line_count, 3, "a lower bound, never 3 + 2");
+    assert!(
+        matches!(row.time_source, TimeSource::PartialRange { .. }),
+        "{:?}",
+        row.time_source
+    );
+    assert!(record.with_extension("json.unreadable").is_file());
+    // The next build reads the record written in its place.
+    assert_eq!(stage.row(&id).line_count, 3);
+}

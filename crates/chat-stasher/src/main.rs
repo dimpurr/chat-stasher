@@ -3437,6 +3437,8 @@ struct ActivityIndexContext {
     retained: Option<BTreeMap<String, chat_stasher::manifest::SessionManifest>>,
     /// What is kept about reclaimed shards, by session id.
     earlier: BTreeMap<String, activity::EarlierShards>,
+    /// That record could not be read: no total from before it may be summed.
+    earlier_lost: bool,
     sessions_without_harness: usize,
     sessions_unassembled: usize,
     shard_bytes_read_hashed: u64,
@@ -3595,7 +3597,12 @@ impl ActivityIndexContext {
                 "cannot read what was reclaimed from session `{session_id}`: {error:#}"
             ))
         })?;
-        if let Some(earlier) = &earlier {
+        if let Some(earlier) = &mut earlier {
+            // Something is known about the reclaimed part only from the last
+            // row, which may already include a tail: a lower bound at most.
+            if self.earlier_lost && (earlier.line_count > 0 || earlier.first_unix.is_some()) {
+                earlier.complete = false;
+            }
             self.earlier.insert(session_id.to_string(), earlier.clone());
         }
         Ok(earlier)
@@ -3976,6 +3983,30 @@ fn update_activity_index_incrementally(
 /// the incremental state beside it. The state is a dot-file working record:
 /// `metahash` skips it, the push does not carry it, and the next build treats
 /// its absence as a full rebuild, never as a shorter answer.
+/// The kept totals of reclaimed shards. A file that cannot be read or parsed
+/// is renamed beside itself, so one bad file does not fail every later build;
+/// `true` says the totals were lost.
+fn read_earlier_shards(path: &Path) -> (BTreeMap<String, activity::EarlierShards>, bool) {
+    let why = match fs::read(path) {
+        Ok(raw) => match serde_json::from_slice(&raw) {
+            Ok(earlier) => return (earlier, false),
+            Err(e) => format!("cannot be parsed: {e}"),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (BTreeMap::new(), false),
+        Err(e) => format!("cannot be read: {e}"),
+    };
+    let aside = path.with_extension("json.unreadable");
+    let moved = match fs::rename(path, &aside) {
+        Ok(()) => format!("set aside as {}.unreadable", activity::EARLIER_SHARDS_FILE),
+        Err(e) => format!("could not be set aside ({e})"),
+    };
+    eprintln!(
+        "[activity-index] warning: the record of reclaimed totals {why}; {moved}. Sessions that \
+         were reclaimed and resumed are indexed with lower bounds"
+    );
+    (BTreeMap::new(), true)
+}
+
 fn build_activity_index(
     stage: &Path,
     machine: &str,
@@ -4090,18 +4121,7 @@ fn build_activity_index(
         Err(_) => None,
     };
     let earlier_path = meta_dir.join(activity::EARLIER_SHARDS_FILE);
-    let earlier: BTreeMap<String, activity::EarlierShards> = match fs::read(&earlier_path) {
-        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
-            ActivityIndexError::Read(format!("cannot parse {}: {e}", earlier_path.display()))
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => {
-            return Err(ActivityIndexError::Read(format!(
-                "cannot read {}: {e}",
-                earlier_path.display()
-            )))
-        }
-    };
+    let (earlier, earlier_lost) = read_earlier_shards(&earlier_path);
     let earlier_before = earlier.clone();
     let mut ctx = ActivityIndexContext {
         machine: machine.to_string(),
@@ -4113,6 +4133,7 @@ fn build_activity_index(
         session_provenance,
         retained,
         earlier,
+        earlier_lost,
         sessions_without_harness: 0,
         sessions_unassembled: 0,
         shard_bytes_read_hashed: 0,
