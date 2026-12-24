@@ -3355,6 +3355,8 @@ pub fn earlier_shards(
         .map(|row| row.shard_identities.iter().map(|s| s.sequence).collect())
         // reason: no retained row, or one that lists no shard, names none.
         .unwrap_or_default();
+    // reason: no earlier record means no shard digest is remembered yet; what the
+    // manifest and the reclaimed list know is added below.
     let mut facts = recorded.map(|r| r.shards.clone()).unwrap_or_default();
     if let Ok(Some(row)) = manifest {
         for shard in &row.shard_identities {
