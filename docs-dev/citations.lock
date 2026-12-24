@@ -619,7 +619,7 @@ crates/chat-stasher/src/activity.rs:2923-2983  30cc16a9f861  lines=61
   <- docs-dev/privacy.md:637  :: /// WorkBuddy's sessions answer their dimensions from two h…
 crates/chat-stasher/src/activity.rs:2985-3009  d02a136d2457  lines=25
   <- docs-dev/privacy.md:631  :: /// The WorkBuddy desktop app and the CodeBuddy CLI build t…
-crates/chat-stasher/src/activity.rs:3312-3361  065dfc706d54  lines=50
+crates/chat-stasher/src/activity.rs:3334-3383  065dfc706d54  lines=50
   <- docs-dev/privacy.md:472  :: fn project_provenance(lines: &[&str]) -> Option<ProjectProv…
 crates/chat-stasher/src/codebuff.rs:37-39  b460a03e1b0f  lines=3
   <- docs-dev/privacy.md:1232  :: /// The only `CapturedStart::source` value this build write…
@@ -627,19 +627,19 @@ crates/chat-stasher/src/codebuff.rs:59-115  317668d09130  lines=57
   <- docs-dev/privacy.md:1232  :: #[derive(Debug, Clone, Serialize, Deserialize)]
 crates/chat-stasher/src/collect.rs:25-34  583ebca50758  lines=10
   <- docs-dev/openclaw-scanner.md:46  :: //! The same rule binds a `.jsonl.zst` source, whose decode…
-crates/chat-stasher/src/collect.rs:3102-3113  3369985c763c  lines=12
+crates/chat-stasher/src/collect.rs:3101-3112  3369985c763c  lines=12
   <- docs-dev/privacy.md:515  :: crate::activity::record_session_provenance(
-crates/chat-stasher/src/collect.rs:3681-3688  c70a2797398c  lines=8
+crates/chat-stasher/src/collect.rs:3869-3876  c70a2797398c  lines=8
   <- docs-dev/privacy.md:605  :: let mut dimensions = crate::provenance::SessionProvenance::…
-crates/chat-stasher/src/collect.rs:5858-6021  13ba4e49b34d  lines=164
+crates/chat-stasher/src/collect.rs:6046-6209  13ba4e49b34d  lines=164
   <- docs-dev/privacy.md:1232  :: /// The codebuff whole-file arm (ADR-054 D2/D5/D6/D9). Dist…
-crates/chat-stasher/src/collect.rs:6029-6084  e659775e292e  lines=56
+crates/chat-stasher/src/collect.rs:6217-6272  e659775e292e  lines=56
   <- docs-dev/privacy.md:1232  :: fn seal_codebuff_sidecars(
-crates/chat-stasher/src/collect.rs:6096-6187  dcf4efa9a36a  lines=92
+crates/chat-stasher/src/collect.rs:6284-6375  dcf4efa9a36a  lines=92
   <- docs-dev/privacy.md:1232  :: fn process_whole_file(
-crates/chat-stasher/src/collect.rs:6230-6245  ce321087167f  lines=16
+crates/chat-stasher/src/collect.rs:6418-6433  ce321087167f  lines=16
   <- docs-dev/openclaw-scanner.md:46  :: let state = OffsetEntry {
-crates/chat-stasher/src/collect.rs:6325-6393  64f66fa20e9d  lines=69
+crates/chat-stasher/src/collect.rs:6513-6581  64f66fa20e9d  lines=69
   <- docs-dev/openclaw-scanner.md:46  :: reset: false,
 crates/chat-stasher/src/config.rs:22-24  c438bae30d5f  lines=3
   <- docs-dev/install.md:294  :: /// Directory + filename of the config relative to the user…
@@ -815,45 +815,45 @@ crates/chat-stasher/src/main.rs:3005-3011  301b86d486c4  lines=7
   <- docs-dev/privacy.md:1246  :: chosen
 crates/chat-stasher/src/main.rs:3051-3057  8fa007df76e5  lines=7
   <- docs-dev/install.md:484  :: // Before the manifests, because this is the half the host …
-crates/chat-stasher/src/main.rs:3435-3448  016136448a8d  lines=14
+crates/chat-stasher/src/main.rs:3441-3454  016136448a8d  lines=14
   <- docs-dev/privacy.md:516  :: /// The row's `session_provenance` stamp, written identical…
-crates/chat-stasher/src/main.rs:7884-7899  0a80b41b55c1  lines=16
+crates/chat-stasher/src/main.rs:7961-7976  0a80b41b55c1  lines=16
   <- docs-dev/install.md:662  :: }
-crates/chat-stasher/src/main.rs:7889-7914  03557907ba0a  lines=26
+crates/chat-stasher/src/main.rs:7966-7991  03557907ba0a  lines=26
   <- docs-dev/install.md:666  :: );
-crates/chat-stasher/src/main.rs:7889-7897  9e92b6f57349  lines=9
+crates/chat-stasher/src/main.rs:7966-7974  9e92b6f57349  lines=9
   <- docs-dev/install.md:701  :: );
-crates/chat-stasher/src/main.rs:7898-7910  7cbcafcfc0c6  lines=13
+crates/chat-stasher/src/main.rs:7975-7987  7cbcafcfc0c6  lines=13
   <- docs-dev/install.md:698  :: } else {
-crates/chat-stasher/src/main.rs:8012-8020  05544b1278b3  lines=9
+crates/chat-stasher/src/main.rs:8089-8097  05544b1278b3  lines=9
   <- docs-dev/threat-model.md:891  :: println!("[import] sessions seen   : {}", report.sessions_s…
-crates/chat-stasher/src/main.rs:10492-10522  b8a1117e98be  lines=31
+crates/chat-stasher/src/main.rs:10582-10612  b8a1117e98be  lines=31
   <- docs-dev/install.md:978  :: /// install` there wrote **systemd** user unit files into t…
-crates/chat-stasher/src/main.rs:10717-10722  66ed0b3b23d3  lines=6
+crates/chat-stasher/src/main.rs:10807-10812  66ed0b3b23d3  lines=6
   <- docs-dev/privacy.md:1295  :: Err(error) => {
-crates/chat-stasher/src/main.rs:10852-10857  23c7a77995b2  lines=6
+crates/chat-stasher/src/main.rs:10942-10947  23c7a77995b2  lines=6
   <- docs-dev/privacy.md:926  :: println!("[schedule] install is NOT automatic.");
-crates/chat-stasher/src/main.rs:11335-11338  41f24a797126  lines=4
+crates/chat-stasher/src/main.rs:11425-11428  41f24a797126  lines=4
   <- docs-dev/install.md:611  :: /// declares any named destination, a command that reaches …
-crates/chat-stasher/src/main.rs:11560-11576  60811f7fe657  lines=17
+crates/chat-stasher/src/main.rs:11650-11666  60811f7fe657  lines=17
   <- SECURITY.md:70, docs-dev/threat-model.md:880  :: "cannot parse masterkey file {}: {error:#}; do not delete t…
-crates/chat-stasher/src/main.rs:11731-11736  9d50497274f2  lines=6
+crates/chat-stasher/src/main.rs:11821-11826  9d50497274f2  lines=6
   <- SECURITY.md:70, docs-dev/threat-model.md:878  :: };
-crates/chat-stasher/src/main.rs:12743-12775  7c2fb210f79a  lines=33
+crates/chat-stasher/src/main.rs:12833-12865  7c2fb210f79a  lines=33
   <- docs-dev/threat-model.md:942  :: }
-crates/chat-stasher/src/main.rs:17898-17949  1b2faadd7e9a  lines=52
+crates/chat-stasher/src/main.rs:17988-18039  1b2faadd7e9a  lines=52
   <- docs-dev/install.md:306  :: let machine = "mbp-test";
-crates/chat-stasher/src/main.rs:17898-17909  ea47a43ce35f  lines=12
+crates/chat-stasher/src/main.rs:17988-17999  ea47a43ce35f  lines=12
   <- docs-dev/install.md:1088  :: let machine = "mbp-test";
-crates/chat-stasher/src/main.rs:18423-18424  2e027a04fb67  lines=2
+crates/chat-stasher/src/main.rs:18513-18514  2e027a04fb67  lines=2
   <- docs-dev/install.md:629  :: // `doctor`/`status`'s to carry.
-crates/chat-stasher/src/main.rs:18795-18809  fbe88d6e192b  lines=15
+crates/chat-stasher/src/main.rs:18885-18899  fbe88d6e192b  lines=15
   <- docs-dev/install.md:630  :: // Whether the destination's key file was on this disk **be…
-crates/chat-stasher/src/main.rs:22596-22603  c57a05c06109  lines=8
+crates/chat-stasher/src/main.rs:22686-22693  c57a05c06109  lines=8
   <- docs-dev/install.md:1077  :: // non-zero when judged 'unhealthy'"), and says why in the …
-crates/chat-stasher/src/main.rs:23186-23190  49081fe0160b  lines=5
+crates/chat-stasher/src/main.rs:23276-23280  49081fe0160b  lines=5
   <- docs-dev/install.md:1064  :: /// Default (`sessions = false`) is deliberately *fixed-siz…
-crates/chat-stasher/src/main.rs:23195-23196  15fe28d563a0  lines=2
+crates/chat-stasher/src/main.rs:23285-23286  15fe28d563a0  lines=2
   <- docs-dev/install.md:1028  :: /// Only ids, paths, sizes, mtimes and flags ever reach std…
 crates/chat-stasher/src/metahash.rs:1-12  8855f2242e16  lines=12
   <- docs-dev/privacy.md:447, docs-dev/threat-model.md:722  :: //! ADR-022: content-addressed hash tracking for stage meta…
