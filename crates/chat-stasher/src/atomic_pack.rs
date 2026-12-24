@@ -367,11 +367,34 @@ struct Walk {
     failed: Option<String>,
 }
 
-/// A poisoned lock means a worker panicked; `std::thread::scope` re-raises
-/// that panic, so the state is never read as a result afterwards.
+/// A poisoned lock means a worker panicked; [`Busy`] and [`OperatorIo::walk`]
+/// mark the walk failed, so the state is never read as a result afterwards.
 fn locked(walk: &Mutex<Walk>) -> std::sync::MutexGuard<'_, Walk> {
     walk.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Why a walk whose worker panicked did not finish.
+const WORKER_PANICKED: &str = "the destination backend panicked while completing the operation";
+
+/// One directory taken from the queue. Dropping it gives the directory up and
+/// wakes the other workers, also while a panic unwinds: a worker waiting for a
+/// count that never falls would hang the command.
+struct Busy<'a> {
+    walk: &'a Mutex<Walk>,
+    changed: &'a Condvar,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let mut state = locked(self.walk);
+        state.busy -= 1;
+        if std::thread::panicking() {
+            state.failed.get_or_insert_with(|| WORKER_PANICKED.into());
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
 }
 
 impl OperatorIo {
@@ -389,8 +412,17 @@ impl OperatorIo {
         });
         let changed = Condvar::new();
         std::thread::scope(|scope| {
-            for _ in 0..self.listing.workers.max(1) {
-                scope.spawn(|| self.walk_worker(&walk, &changed));
+            let workers: Vec<_> = (0..self.listing.workers.max(1))
+                .map(|_| scope.spawn(|| self.walk_worker(&walk, &changed)))
+                .collect();
+            // Joined here so that a panic is this listing's error: one the
+            // scope collects by itself is raised again in the caller.
+            for worker in workers {
+                if worker.join().is_err() {
+                    locked(&walk)
+                        .failed
+                        .get_or_insert_with(|| WORKER_PANICKED.into());
+                }
             }
         });
         let walk = walk
@@ -429,12 +461,13 @@ impl OperatorIo {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
+            // Declared before the state is locked again, so dropped after it.
+            let _busy = Busy { walk, changed };
             if op.is_none() {
                 op = self.idle().pop();
             }
             let outcome = self.list_with_retry(&mut op, &dir);
             let mut state = locked(walk);
-            state.busy -= 1;
             match outcome {
                 Ok(entries) => {
                     state.listed += 1;
@@ -454,7 +487,6 @@ impl OperatorIo {
                     state.failed.get_or_insert(why);
                 }
             }
-            changed.notify_all();
         }
     }
 
@@ -1846,6 +1878,26 @@ mod tests {
             .to_string();
         assert!(error.contains("what it holds is unknown"), "{error}");
         assert!(!error.contains("127.0.0.1"), "{error}");
+    }
+
+    /// L1: a worker that panics ends the listing with an error. The others are
+    /// not left waiting for the directory it held, which would hang the command
+    /// (and every hourly push after it).
+    #[test]
+    fn a_panicking_worker_is_an_error_not_a_hang() {
+        let mut io = flaky_io(flaky::Faults::default(), 0);
+        assert!(io.listing.workers > 1, "a second worker has to be waiting");
+        io.factory = Arc::new(|| panic!("synthetic factory panic"));
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            send.send(io.list_files("data/").map_err(|e| format!("{e:#}")))
+                .ok();
+        });
+        let error = receive
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the listing neither returned nor failed: it hangs or panicked")
+            .expect_err("a listing with a panicked worker is not complete");
+        assert!(error.contains("panicked"), "{error}");
     }
 
     /// L1: a directory that never lists makes the whole listing an error, with
