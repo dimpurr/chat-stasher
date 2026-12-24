@@ -403,7 +403,9 @@ describe('W199-D · the run takes its lease at start', () => {
     const result = await run(store, server.http, ACCOUNT_A, { platform: 'chatgpt', origin: 'https://chatgpt.com' }).report;
     expect(result.accountChangedTo).toBeNull();
     expect(storedHeader('chatgpt', ACCOUNT_A, store.data).accountLease).toBeUndefined();
-    expect(storedHeader('chatgpt', ACCOUNT_A, store.data).suspended).toMatchObject({ reason: 'request-refused' });
+    // No identity: nothing was asked, so there is nothing to suspend; it waits.
+    expect(result.halted?.reason).toBe('identity-unobserved');
+    expect(storedHeader('chatgpt', ACCOUNT_A, store.data).suspended).toBeUndefined();
   });
 });
 
@@ -689,7 +691,7 @@ describe('W303 · ChatGPT checks the request-local account header on every respo
     ['archived', '/backend-api/conversations', 'true'],
     ['project-discovery', '/backend-api/gizmos/snorlax/sidebar', undefined],
     ['project', '/backend-api/gizmos/g-p-fixture/conversations', undefined],
-  ] as const)('%s enumeration without the current header suspends and keeps pending debt', async (source, expectedPath, archivedParam) => {
+  ] as const)('%s enumeration without the current header waits and keeps pending debt', async (source, expectedPath, archivedParam) => {
     const store = memoryStore();
     await seedChatGptLease(store, scope, ACCOUNT_A, [C1]);
     const opened = await openLedger(store, 'chatgpt', scope);
@@ -723,11 +725,9 @@ describe('W303 · ChatGPT checks the request-local account header on every respo
     expect(calls).toHaveLength(1);
     expect(new URL(calls[0]!).pathname).toBe(expectedPath);
     if (archivedParam !== undefined) expect(new URL(calls[0]!).searchParams.get('is_archived')).toBe(archivedParam);
-    expect(result.halted?.reason).toBe('refused-unknown');
+    expect(result.halted?.reason).toBe('identity-unobserved');
     expect(result.state.pending).toEqual([C1]);
-    expect(storedHeader('chatgpt', scope, store.data).suspended).toMatchObject({
-      reason: 'request-refused', lease: { value: identity.value },
-    });
+    expect(storedHeader('chatgpt', scope, store.data).suspended).toBeUndefined();
   });
 
   it('takes its lease before enumeration, then accepts IDs only under that header identity', async () => {
@@ -806,12 +806,12 @@ describe('W303 · ChatGPT checks the request-local account header on every respo
     const { report } = runChatGpt(store, port.http);
     const result = await report;
 
-    expect(result.halted?.reason).toBe('refused-unknown');
+    expect(result.halted?.reason).toBe('identity-unobserved');
     expect(result.newDebts).toBe(0);
     expect(result.state.pending).toEqual([]);
     expect(result.state.enumCursor.offset).toBe(0);
     expect(storedHeader('chatgpt', scope, store.data).accountLease).toBeUndefined();
-    expect(storedHeader('chatgpt', scope, store.data).suspended).toMatchObject({ reason: 'request-refused' });
+    expect(storedHeader('chatgpt', scope, store.data).suspended).toBeUndefined();
     expect(port.calls).toEqual([]);
     expect(resolveChatGptWorkspace({ identities: [
       { value: 'a'.repeat(64), saltId: 'synthetic', source: 'request-header-chatgpt-account-id' },

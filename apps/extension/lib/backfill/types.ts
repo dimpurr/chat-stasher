@@ -315,7 +315,12 @@ export type HaltReason =
    *    account. The detail names the segment and the two fingerprints (never an id),
    *    so the record says exactly what was compared.
    */
-  | 'account-changed';
+  | 'account-changed'
+  /**
+   * ChatGPT's account identity was not known at this moment (a tab just loaded, a
+   * page not yet observed). Nothing was requested. Transient: asked again shortly.
+   */
+  | 'identity-unobserved';
 
 /**
  * 🔴 C28 · The two observable outcomes of an "empty" body.
@@ -542,6 +547,7 @@ export function haltSubjectOf(reason: HaltReason): HaltSubject {
     //    organization changed, this is a response proving the account changed on a
     //    platform with no page to ask.
     case 'account-changed':
+    case 'identity-unobserved':
       return 'account';
 
     // No store, an unreadable store, a store that lost rows, and "there is nowhere
@@ -973,6 +979,7 @@ export const TRANSIENT_RETRY_BASE_MS: Record<TransientHaltReason, number> = {
   //    reason's own note: there is no page to re-ask here, so 0 would be one
   //    request per tick under the wrong account.
   'account-changed': 30 * 60_000,
+  'identity-unobserved': 60_000,
 };
 
 /** The ceiling of each ladder. Never exceeded, however long the streak runs. */
@@ -983,6 +990,7 @@ export const TRANSIENT_RETRY_MAX_MS: Record<TransientHaltReason, number> = {
   'auth-refused': 120 * 60_000,
   'refused-unknown': 120 * 60_000,
   'account-changed': 120 * 60_000,
+  'identity-unobserved': 10 * 60_000,
 };
 
 /**
@@ -997,10 +1005,10 @@ export const TRANSIENT_RETRY_MAX_MS: Record<TransientHaltReason, number> = {
  *    table's own type would have silently accepted a union that no longer matched
  *    `haltClassOf`'s answer. Two edits that must agree are one edit here.
  */
-export type TransientHaltReason = 'scope-mismatch' | 'transport-error' | 'rate-limited' | 'auth-refused' | 'refused-unknown' | 'account-changed';
+export type TransientHaltReason = 'scope-mismatch' | 'transport-error' | 'rate-limited' | 'auth-refused' | 'refused-unknown' | 'account-changed' | 'identity-unobserved';
 
 /** The reasons this ladder is defined for, as a runtime list — one place, so `isTransientReason` cannot disagree with the tables. */
-const TRANSIENT_REASONS: readonly TransientHaltReason[] = ['scope-mismatch', 'transport-error', 'rate-limited', 'auth-refused', 'refused-unknown', 'account-changed'];
+const TRANSIENT_REASONS: readonly TransientHaltReason[] = ['scope-mismatch', 'transport-error', 'rate-limited', 'auth-refused', 'refused-unknown', 'account-changed', 'identity-unobserved'];
 
 /**
  * 🔴 The **one** list: `haltClassOf` (above) delegates to this, and the engine

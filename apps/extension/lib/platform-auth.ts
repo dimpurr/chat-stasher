@@ -90,6 +90,21 @@ export interface MinimalResponse {
 
 export type RawFetch = (url: string, init: RequestInit) => Promise<MinimalResponse>;
 
+/** The account id the signed-in session names. null = signed out or unreadable. */
+export async function readChatGptSessionAccountId(pageOrigin: string, rawFetch: RawFetch): Promise<string | null> {
+  try {
+    const res = await rawFetch(`${pageOrigin}${CHATGPT_SESSION_PATH}`, {
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' },
+    });
+    if (res.status < 200 || res.status > 299) return null;
+    const id = (JSON.parse(await res.text()) as { account?: { id?: unknown } } | null)?.account?.id;
+    return typeof id === 'string' && id.length > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Reads the token from the session endpoint. null = not logged in or unreadable. */
 async function readSessionToken(pageOrigin: string, rawFetch: RawFetch): Promise<string | null> {
   try {

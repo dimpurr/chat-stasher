@@ -69,7 +69,7 @@ async function seededLedger(store: ReturnType<typeof memoryStore>, scope: string
 describe('W931 · ChatGPT runs that cannot observe the account header', () => {
   const scope = chatGptWorkspaceScope(FIXTURE_WORKSPACE)!;
 
-  it('a body request the page refuses leaves the account-identity stop and suspends the scope', async () => {
+  it('a body request the page refuses leaves the account-identity stop and waits', async () => {
     const store = memoryStore();
     await seededLedger(store, scope);
 
@@ -97,13 +97,14 @@ describe('W931 · ChatGPT runs that cannot observe the account header', () => {
     expect(report.archivedThisRun).toEqual([]);
     expect(report.state.pending).toEqual([C1]);
     // The stop names the identity, not the transport.
-    expect(report.halted?.reason).toBe('refused-unknown');
-    expect(report.halted?.detail).toContain('no current ChatGPT account header was available');
-    // …and the scope holds until its own account is used again.
-    expect(header(store, scope).suspended).toMatchObject({ reason: 'request-refused' });
+    expect(report.halted?.reason).toBe('identity-unobserved');
+    expect(report.halted?.detail).toContain('nothing was requested');
+    // …and it is asked again: nothing reached the platform, so nothing is suspended.
+    expect(report.halted?.retryAt).toBeDefined();
+    expect(header(store, scope).suspended).toBeUndefined();
   });
 
-  it('a page that has never observed a header stops before any request, and suspends', async () => {
+  it('a page that has never observed a header stops before any request, and waits', async () => {
     const store = memoryStore();
     await seededLedger(store, scope);
 
@@ -125,8 +126,8 @@ describe('W931 · ChatGPT runs that cannot observe the account header', () => {
 
     // Nothing was issued at all — the run stopped at the preflight.
     expect(calls).toEqual([]);
-    expect(report.halted?.reason).toBe('refused-unknown');
-    expect(header(store, scope).suspended).toMatchObject({ reason: 'request-refused' });
+    expect(report.halted?.reason).toBe('identity-unobserved');
+    expect(header(store, scope).suspended).toBeUndefined();
     expect(report.state.pending).toEqual([C1]);
   });
 });

@@ -795,6 +795,9 @@ popup:
       #    (use that account again; this scope resumes on its own when it is seen). The engine's own
       #    detail is appended for whoever reads the record: it names which segment compared what, and
       #    carries no account id.
+      identityUnobserved: >-
+        This leg is waiting: it does not yet know which ChatGPT account is signed
+        in, so it requested nothing. It tries again in about {minutes} min.
       accountChanged: >-
         This account's history was being fetched while a different account was
         signed in, so this leg stopped before storing anything else: nothing has

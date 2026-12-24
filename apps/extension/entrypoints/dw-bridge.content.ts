@@ -9,7 +9,6 @@ import {
   HOOK_SELF_CHECK_INTERVAL_MS,
   HOOK_STATUS_MESSAGE,
   findPlatformForUrl,
-  chatGptAccountIdHeaderValue,
   isPageCaptureMessage,
   isGeminiTokensReply,
   isHookReportMessage,
@@ -30,7 +29,8 @@ import {
 import { installTabHello } from '../lib/backfill/tab-hello';
 import { applyScope, backfillPlanFor } from '../lib/backfill/enumerate';
 import { createClaudeLiveCapture, isClaudeRpcSeenMessage } from '../lib/claude-live';
-import { observeChatGptWorkspaceFingerprint, resolveChatGptWorkspace, type ChatGptWorkspaceObservation, type FingerprintedChatGptIdentity } from '../lib/backfill/chatgpt-workspace';
+import type { FingerprintedChatGptIdentity } from '../lib/backfill/chatgpt-workspace';
+import { createChatGptAccountTracker } from '../lib/chatgpt-account';
 import { CHATGPT_WORKSPACE_REQUEST_MESSAGE, CLAUDE_ACCOUNT_IDENTITY_MESSAGE } from '../lib/backfill/tab-port';
 import { createClaudePageScope } from '../lib/backfill/claude-page';
 import { readClaudeAccountId, withClaudeAccountReading } from '../lib/claude-account';
@@ -42,6 +42,7 @@ import {
   createKimiAuthorizedFetch,
   createSeenGate,
   isConversationSeenMessage,
+  readChatGptSessionAccountId,
   DEEPSEEK_USER_TOKEN_STORAGE_KEY,
   KIMI_ACCESS_TOKEN_STORAGE_KEY,
   GEMINI_TOKEN_PULL_TIMEOUT_MS,
@@ -88,15 +89,28 @@ export default defineContentScript({
   main() {
     const probeToken = makeProbeToken();
     let mainReady = false;
-    let chatGptWorkspaceObservation: ChatGptWorkspaceObservation = { identities: [] };
-    let chatGptCurrentRawHeader: string | null = null;
-    let chatGptObservationGeneration = 0;
     const isFingerprintAccountIdentity = (value: unknown): value is FingerprintedChatGptIdentity =>
       !!value && typeof value === 'object'
       && typeof (value as AccountIdentity).value === 'string'
       && /^[0-9a-f]{64}$/.test((value as AccountIdentity).value)
       && typeof (value as AccountIdentity).saltId === 'string'
       && (value as AccountIdentity).source === 'request-header-chatgpt-account-id';
+    const chatGptAccount = createChatGptAccountTracker({
+      // The raw id goes to the worker only to be fingerprinted; it keeps none.
+      fingerprint: async (accountId) => {
+        const reply: unknown = await browser.runtime.sendMessage({ type: CHATGPT_WORKSPACE_OBSERVED_MESSAGE, accountId });
+        const identity = (reply as { identity?: unknown } | null | undefined)?.identity;
+        if (!isFingerprintAccountIdentity(identity)) return null;
+        return {
+          value: identity.value,
+          saltId: identity.saltId,
+          source: 'request-header-chatgpt-account-id',
+        } as FingerprintedChatGptIdentity;
+      },
+      readSessionAccountId: () => (findPlatformForUrl(pageOrigin)?.id === 'chatgpt'
+        ? readChatGptSessionAccountId(pageOrigin, (url, init) => fetch(url, init))
+        : Promise.resolve(null)),
+    });
     let fallbackInjectionAttempted = false;
     let fallbackScriptAppended = false;
     let fallbackVerificationRequested = false;
@@ -248,31 +262,7 @@ export default defineContentScript({
       if (event.data && typeof event.data === 'object'
         && (event.data as { type?: unknown }).type === CHATGPT_WORKSPACE_OBSERVED_MESSAGE) {
         const accountId = (event.data as { accountId?: unknown }).accountId;
-        if (typeof accountId === 'string') {
-          const nextHeader = chatGptAccountIdHeaderValue(accountId);
-          if (nextHeader !== chatGptCurrentRawHeader) chatGptObservationGeneration += 1;
-          chatGptCurrentRawHeader = nextHeader;
-          const generation = chatGptObservationGeneration;
-          if (chatGptCurrentRawHeader === null) return;
-          void browser.runtime.sendMessage({ type: CHATGPT_WORKSPACE_OBSERVED_MESSAGE, accountId })
-            .then((reply: unknown) => {
-              if (generation !== chatGptObservationGeneration || chatGptCurrentRawHeader === null) return;
-              if (!reply || typeof reply !== 'object') return;
-              const identity = (reply as { identity?: unknown }).identity;
-              if (!isFingerprintAccountIdentity(identity)) return;
-              const safeIdentity: FingerprintedChatGptIdentity = {
-                value: identity.value,
-                saltId: identity.saltId,
-                source: 'request-header-chatgpt-account-id',
-              } as FingerprintedChatGptIdentity;
-              chatGptWorkspaceObservation = observeChatGptWorkspaceFingerprint(chatGptWorkspaceObservation, safeIdentity);
-            })
-            .catch(() => undefined);
-        } else {
-          chatGptObservationGeneration += 1;
-          chatGptCurrentRawHeader = null;
-          chatGptWorkspaceObservation = { identities: [] };
-        }
+        chatGptAccount.observe(typeof accountId === 'string' ? accountId : null);
         return;
       }
 
@@ -587,10 +577,7 @@ export default defineContentScript({
     // bearer token (in memory only; lib/platform-auth.ts); every other request
     // is sent exactly as before.
     const chatgptFetch = createAuthorizedFetch(pageOrigin, (url, init) => fetch(url, init), {
-      readChatgptAccountIdHeader: () => ({
-        value: chatGptCurrentRawHeader,
-        generation: chatGptObservationGeneration,
-      }),
+      readChatgptAccountIdHeader: () => chatGptAccount.header(),
     });
     // 🔴 W22 · Kimi's two backfill paths need the page origin's own
     //    `access_token` as a bearer token. The wrapper reads it from localStorage
@@ -629,6 +616,7 @@ export default defineContentScript({
       // 🔴 W303 · Bind the lease identity to this exact backfill request using
       //    the header actually sent; the worker fingerprints it at its boundary.
       const isChatGpt = findPlatformForUrl(url)?.id === 'chatgpt';
+      if (isChatGpt) await chatGptAccount.ensure();
       const answer = init && init.method === 'POST'
         ? await authorizedFetch(url, {
             method: 'POST',
@@ -668,11 +656,7 @@ export default defineContentScript({
       };
     };
 
-    const clearChatGptAccountHeader = (): void => {
-      chatGptObservationGeneration += 1;
-      chatGptCurrentRawHeader = null;
-      chatGptWorkspaceObservation = { identities: [] };
-    };
+    const clearChatGptAccountHeader = (): void => chatGptAccount.clear();
     window.addEventListener('pagehide', clearChatGptAccountHeader);
     window.addEventListener('unload', clearChatGptAccountHeader);
 
@@ -768,8 +752,9 @@ export default defineContentScript({
       (message: unknown, _sender: unknown, sendResponse: (r: unknown) => void) => {
         if (message && typeof message === 'object'
           && (message as { type?: unknown }).type === CHATGPT_WORKSPACE_REQUEST_MESSAGE) {
-          sendResponse(resolveChatGptWorkspace(chatGptWorkspaceObservation));
-          return false;
+          void chatGptAccount.resolve().then(sendResponse)
+            .catch(() => sendResponse({ ok: false, reason: 'workspace-unresolved', observed: false }));
+          return true;
         }
         if (message && typeof message === 'object'
           && (message as { type?: unknown }).type === CLAUDE_ACCOUNT_IDENTITY_MESSAGE) {

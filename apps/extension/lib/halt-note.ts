@@ -100,6 +100,8 @@ export function haltNote(
       return t(halted.reason === 'org-ambiguous'
         ? 'popup.notes.halted.orgAmbiguous'
         : 'popup.notes.halted.orgUnresolved');
+    } else if (halted.reason === 'identity-unobserved') {
+      return t('popup.notes.halted.identityUnobserved', { minutes: retryMinutesLeft(halted, now) });
     } else if (halted.reason === 'account-changed') {
       // 🔴 W199 · **The one stop whose remedy is "use that account again", and the only one
       //    whose record is a suspension rather than only a halt.**

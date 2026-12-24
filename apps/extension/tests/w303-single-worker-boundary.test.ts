@@ -4,6 +4,7 @@ import type { FingerprintedChatGptIdentity, FingerprintedChatGptWorkspace } from
 import { fingerprintChatGptIdentityAtWorkerBoundary } from '../lib/backfill/tab-port';
 import type { AccountIdentity } from '../lib/backfill/types';
 
+const trackerSource = readFileSync(new URL('../lib/chatgpt-account.ts', import.meta.url), 'utf8');
 const contentSource = readFileSync(new URL('../entrypoints/dw-bridge.content.ts', import.meta.url), 'utf8');
 const authSource = readFileSync(new URL('../lib/platform-auth.ts', import.meta.url), 'utf8');
 const tabPortSource = readFileSync(new URL('../lib/backfill/tab-port.ts', import.meta.url), 'utf8');
@@ -13,20 +14,17 @@ describe('W303c · one first-worker boundary for raw ChatGPT account ids', () =>
   it('keeps one current raw header slot and fingerprints each sent value at the worker boundary', () => {
     expect(contentSource).not.toContain('accountIds');
     expect(contentSource).not.toContain('observeChatGptAccountId');
-    expect(contentSource).toContain('chatGptCurrentRawHeader');
+    // The slot itself lives in lib/chatgpt-account.ts; the bridge holds no second one.
+    expect(trackerSource.match(/let raw:/g)).toHaveLength(1);
     expect(contentSource).not.toContain('chatGptCurrentRequestIdentity');
-    expect(contentSource.match(/let chatGptCurrentRawHeader:/g)).toHaveLength(1);
     expect(contentSource).toContain("window.addEventListener('pagehide', clearChatGptAccountHeader)");
     expect(contentSource).toContain("window.addEventListener('unload', clearChatGptAccountHeader)");
-    expect(contentSource).toContain('generation !== chatGptObservationGeneration');
+    expect(trackerSource).toContain('at !== generation');
     expect(contentSource).not.toContain('currentAccountId');
-    const observationReply = contentSource.match(/\.then\(\(reply: unknown\) => \{([\s\S]*?)\n\s*\}\)\s*\.catch/)?.[1];
-    expect(observationReply).toBeTruthy();
-    expect(observationReply).not.toContain('currentAccountId');
+    expect(trackerSource).not.toContain('currentAccountId');
     expect(contentSource).toMatch(/runtime\.sendMessage\(\{\s*type:\s*CHATGPT_WORKSPACE_OBSERVED_MESSAGE,\s*accountId\s*\}\)/);
-    expect(contentSource).toContain('observeChatGptWorkspaceFingerprint(chatGptWorkspaceObservation, safeIdentity)');
-    expect(contentSource).toContain('value: chatGptCurrentRawHeader');
-    expect(contentSource).toContain('generation: chatGptObservationGeneration');
+    expect(trackerSource).toContain('observeChatGptWorkspaceFingerprint(observation, identity)');
+    expect(contentSource).toContain('readChatgptAccountIdHeader: () => chatGptAccount.header()');
     expect(contentSource).toContain('chatgptAccountIdHeader: answer.response.chatgptAccountIdHeader');
     expect(authSource).toContain("throw new Error('chatgpt-account-header-unavailable')");
     expect(authSource).toContain("throw new Error('chatgpt-account-header-changed-during-retry')");

@@ -1727,6 +1727,15 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     );
   };
 
+  /**
+   * The account is not known right now, so nothing was sent: wait and ask again.
+   * Not a refusal and not a suspension: no answer arrived under any account.
+   */
+  const waitForIdentity = (where: string): Promise<RunReport> =>
+    halt('identity-unobserved', `${where}: the ChatGPT account is not known yet; nothing was requested and pending conversations remain pending`);
+  const isIdentityMiss = (why: string): boolean => opts.platform === 'chatgpt'
+    && (why === 'chatgpt-account-header-unavailable' || why === 'org-unresolved' || why === 'org-ambiguous');
+
   /** A ChatGPT request without request-local proof must stop this scope until its
    * lease is observed again. This leaves pending debt untouched. */
   const stopForChatGptRequestRefusal = async (
@@ -1752,7 +1761,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       identity = null;
     }
     if (!identity || identity.source !== 'request-header-chatgpt-account-id') {
-      return stopForChatGptRequestRefusal('ChatGPT starting request identity was absent, ambiguous, or incomparable; enumeration was not started');
+      return waitForIdentity('enumeration start');
     }
     if (!leaseIdentity || leaseIdentity.saltId !== identity.saltId
       || leaseIdentity.source !== identity.source) {
@@ -2244,9 +2253,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       res = await sendVia(http, url, init);
     } catch (err) {
       const pageReason = (err as Error).message;
-      if (opts.platform === 'chatgpt' && pageReason === 'chatgpt-account-header-unavailable') {
-        return stopForChatGptRequestRefusal(`${listWhere()}: no current ChatGPT account header was available; the request was not sent`);
-      }
+      if (isIdentityMiss(pageReason)) return waitForIdentity(listWhere());
       if (pageReason === 'scope-mismatch' || pageReason === 'org-ambiguous' || pageReason === 'org-unresolved') {
         return halt(pageReason, pageReason === 'scope-mismatch'
           ? 'the page active organization differs from the stored backfill scope'
@@ -2740,9 +2747,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
           source === 'archived' ? enumeration.archived.offset : 0, listLimit));
       } catch (error) {
         const reason = (error as Error).message;
-        if (reason === 'chatgpt-account-header-unavailable') {
-          return stopForChatGptRequestRefusal(`ChatGPT ${source} page had no current account header; the request was not sent`);
-        }
+        if (isIdentityMiss(reason)) return waitForIdentity(`ChatGPT ${source} page`);
         if (reason === 'scope-mismatch' || reason === 'org-ambiguous' || reason === 'org-unresolved') {
           return halt(reason, `ChatGPT ${source} enumeration refused: the observed workspace did not match this ledger`);
         }
@@ -2774,12 +2779,11 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         try {
           workspace = await http.chatgptWorkspace();
         } catch {
-          return halt('org-unresolved', `ChatGPT ${source} response refused: the observed workspace could not be read`);
+          return waitForIdentity(`ChatGPT ${source} response not accepted`);
         }
         const expectedWorkspace = chatGptWorkspaceOfScope(opts.scope);
         if (!workspace.ok || workspace.observed !== true) {
-          return halt(workspace.reason === 'workspace-ambiguous' ? 'org-ambiguous' : 'org-unresolved',
-            `ChatGPT ${source} response refused: the observed workspace is not established`);
+          return waitForIdentity(`ChatGPT ${source} response not accepted`);
         }
         if (expectedWorkspace !== null && chatGptWorkspaceScope(workspace.workspace) !== expectedWorkspace) {
           return halt('scope-mismatch', `ChatGPT ${source} response refused: the observed workspace changed during the request`);
@@ -3150,9 +3154,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       res = await sendVia(http, url, init);
     } catch (err) {
       const pageReason = (err as Error).message;
-      if (opts.platform === 'chatgpt' && pageReason === 'chatgpt-account-header-unavailable') {
-        return stopForChatGptRequestRefusal('detail: no current ChatGPT account header was available; the request was not sent');
-      }
+      if (isIdentityMiss(pageReason)) return waitForIdentity('detail');
       if (pageReason === 'scope-mismatch' || pageReason === 'org-ambiguous' || pageReason === 'org-unresolved') {
         return halt(pageReason, pageReason === 'scope-mismatch'
           ? 'the page active organization differs from the stored backfill scope'
@@ -3221,9 +3223,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       try {
         res2 = await sendVia(http, step2Url, { method: 'POST', body, contentType: step2.contentType });
       } catch (err) {
-        if (opts.platform === 'chatgpt' && (err as Error).message === 'chatgpt-account-header-unavailable') {
-          return stopForChatGptRequestRefusal('detail step 2: no current ChatGPT account header was available; the request was not sent');
-        }
+        if (isIdentityMiss((err as Error).message)) return waitForIdentity('detail step 2');
         return halt('transport-error', `detail step 2: ${(err as Error).message}`);
       }
       const step2Stop = await stopForUnattributableChatGptResponse(step2Url, res2, id, 'detail step 2');
@@ -3307,9 +3307,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         try {
           next = await sendVia(http, pageUrl, pageInit);
         } catch (err) {
-          if (opts.platform === 'chatgpt' && (err as Error).message === 'chatgpt-account-header-unavailable') {
-            return stopForChatGptRequestRefusal('detail page: no current ChatGPT account header was available; the request was not sent');
-          }
+          if (isIdentityMiss((err as Error).message)) return waitForIdentity('detail page');
           return halt('transport-error', `detail page: ${(err as Error).message}`);
         }
         const pageStop = await stopForUnattributableChatGptResponse(pageUrl, next, id, 'detail page');
