@@ -199,9 +199,10 @@ test('a real tick leaves unscoped legacy debts untouched when the workspace is u
     [LEGACY_KEY]: legacyRecord(),
   });
 
-  // A real capture on a real platform page. It has no ChatGPT-Account-Id header,
-  // so the backfill leg must fail closed before enumeration and leave the old
-  // shared/default ledger untouched.
+  // A real capture on a real platform page. It has no ChatGPT-Account-Id header
+  // and the fixture serves no session that names an account, so the backfill leg
+  // must fail closed before enumeration and leave the old shared/default ledger
+  // untouched.
   await loadFixturePage(ext);
   await waitForOutbox(ext, (rows) => rows.length >= 1);
 
@@ -210,7 +211,9 @@ test('a real tick leaves unscoped legacy debts untouched when the workspace is u
   const unresolvedKey = Object.keys(all).find((key) => key.includes('workspace-unresolved'));
   expect(unresolvedKey, Object.keys(all).join(' | ')).toBeTruthy();
   const header = all[unresolvedKey!] as Record<string, unknown>;
-  expect(header.halted).toMatchObject({ reason: 'refused-unknown' });
+  // Nothing was sent, so this is a wait to be retried, not a suspension.
+  expect(header.halted).toMatchObject({ reason: 'identity-unobserved' });
+  expect(header.suspended).toBeUndefined();
   expect((header.enumCursor as Record<string, unknown>).complete).toBe(false);
   expect((header.pendingCount as number) + (header.archivedCount as number)).toBe(0);
 
