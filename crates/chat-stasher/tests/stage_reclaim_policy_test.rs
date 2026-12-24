@@ -61,7 +61,9 @@ impl Box_ {
         )
         .unwrap();
         fs::write(root.path().join("scheduler.answer"), "0 enabled").unwrap();
-        // Logs its arguments and answers with what `scheduler.answer` holds.
+        // Logs its arguments and answers with what `scheduler.answer` holds. The
+        // tests that ask it are Unix only: this build reads no Windows scheduler.
+        #[cfg(unix)]
         test_support::plant_executable(
             &root.path().join("scheduler"),
             "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$@\" >> \"$d/scheduler.log\"\n\
@@ -323,6 +325,7 @@ fn a_repository_on_the_stages_disk_is_never_the_only_proof() {
     assert_eq!(sandbox.shards().len(), 1, "{line}");
 }
 
+#[cfg(unix)]
 #[test]
 fn upgraded_machines_and_stopped_jobs_stay_undecided() {
     let sandbox = Box_::new();
@@ -347,6 +350,7 @@ fn upgraded_machines_and_stopped_jobs_stay_undecided() {
     assert_eq!(sandbox.shards().len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_loaded_weekly_job_means_auto_and_is_replaced_after_the_first_deletion() {
     let sandbox = Box_::new();
