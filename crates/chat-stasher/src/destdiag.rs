@@ -2682,6 +2682,12 @@ pub fn install_warnings(
 ) -> Vec<String> {
     let mut declared: Vec<&str> = config.destinations.keys().map(String::as_str).collect();
     declared.sort_unstable();
+    // ADR-067 D6: the weekly job still installs, and is said to be redundant.
+    let weekly_note = (unit == schedule::Unit::ReclaimStage).then(|| {
+        "schedule install: this weekly job is no longer needed — backup runs clean up the stage \
+         themselves under `[stage] reclaim` (`chat-stasher stage reclaim auto`)."
+            .to_string()
+    });
     // W964: the declared pull producer rides the run-once timer this
     // install just put down, so its credential trap is named here, at the
     // moment a user is watching — with the same sentence the
@@ -2712,7 +2718,7 @@ pub fn install_warnings(
     // above is independent of the destination set, so it is returned even
     // here.
     if declared.is_empty() {
-        return producer_line;
+        return weekly_note.into_iter().chain(producer_line).collect();
     }
     let run_once_units = schedule::installed_run_once_units(format, home);
     let covered: std::collections::BTreeSet<&str> = run_once_units
@@ -2782,9 +2788,9 @@ pub fn install_warnings(
         }
         schedule::Unit::ReclaimStage => {
             if missing.is_empty() {
-                return Vec::new();
+                return weekly_note.into_iter().collect();
             }
-            vec![
+            weekly_note.into_iter().chain([
                 format!(
                     "schedule install: WARNING ⚠ the weekly clean-up proves every HEALTHY declared \
                      destination before it deletes anything, and no installed hourly timer \
@@ -2801,7 +2807,8 @@ pub fn install_warnings(
                  install --destination <name> --stage <stage>`) or remove the declaration from \
                  the config."
                     .to_string(),
-            ]
+            ])
+            .collect()
         }
     }
 }
@@ -6263,6 +6270,16 @@ mod tests {
         )
         .unwrap();
         only(&f.run(&f.config("reclaim = 'auto'\n")), "unreadable");
+    }
+
+    /// L1: installing the weekly job still works and says it is redundant.
+    #[test]
+    fn installing_the_weekly_job_says_it_is_no_longer_needed() {
+        let home = Path::new("/nonexistent-home-for-this-fixture");
+        let lines =
+            |unit| install_warnings(&Config::default(), unit, Format::Launchd, home).join("\n");
+        assert!(lines(schedule::Unit::ReclaimStage).contains("no longer needed"));
+        assert!(!lines(schedule::Unit::RunOnce).contains("no longer needed"));
     }
 
     /// L1: a start with no end is an attempt only once it is too old to be
