@@ -4907,6 +4907,10 @@ mod sources_edit_tests {
 mod stage_section_tests {
     use super::*;
 
+    /// A path that is absolute on this platform; written in single quotes,
+    /// where TOML leaves a backslash alone.
+    const ABS: &str = if cfg!(windows) { r"C:\s" } else { "/tmp/s" };
+
     /// The file loads, the stage table is dropped, and this is why.
     fn refused(raw: &str) -> String {
         let cfg = Config::from_text(&format!("machine = \"m\"\n{raw}"))
@@ -4931,12 +4935,12 @@ mod stage_section_tests {
 
     #[test]
     fn a_stage_table_parses_with_every_key() {
-        let cfg = Config::from_text(
-            "[stage]\npath = \"/tmp/s\"\nreclaim = \"auto\"\nreclaim_every_days = 90\nwarn_over = \"1GiB\"\n",
-        )
+        let cfg = Config::from_text(&format!(
+            "[stage]\npath = '{ABS}'\nreclaim = \"auto\"\nreclaim_every_days = 90\nwarn_over = \"1GiB\"\n"
+        ))
         .unwrap();
         let stage = cfg.stage.unwrap();
-        assert_eq!(stage.path.as_deref(), Some("/tmp/s"));
+        assert_eq!(stage.path.as_deref(), Some(ABS));
         assert_eq!(stage.reclaim, Some(StageReclaimChoice::Auto));
         assert_eq!(stage.reclaim_every_days, Some(90));
         assert_eq!(stage.warn_over.map(|v| v.bytes()), Some(1 << 30));
@@ -4954,8 +4958,8 @@ mod stage_section_tests {
 
     #[test]
     fn a_bad_stage_keeps_a_usable_path_and_never_keeps_a_bad_one() {
-        let cfg = Config::from_text("[stage]\npath = \"/tmp/s\"\noops = 1\n").unwrap();
-        assert_eq!(cfg.stage_error_path.as_deref(), Some("/tmp/s"));
+        let cfg = Config::from_text(&format!("[stage]\npath = '{ABS}'\noops = 1\n")).unwrap();
+        assert_eq!(cfg.stage_error_path.as_deref(), Some(ABS));
         assert!(!cfg.stage_path_bad);
         for raw in [
             "[stage]\npath = \"relative/stage\"\n",
@@ -4966,6 +4970,28 @@ mod stage_section_tests {
             assert!(cfg.stage_path_bad, "{raw:?}");
             assert!(cfg.stage.is_none() && cfg.stage_error_path.is_none());
             assert!(cfg.stage_error.unwrap().contains("stage.path"));
+        }
+    }
+
+    /// A Windows path pasted into double quotes is read and warned about in
+    /// `[stage] path` exactly as in `[harness_roots]`, also beside a bad key.
+    #[test]
+    fn a_backslash_path_in_double_quotes_is_repaired_like_a_harness_root() {
+        for raw in [
+            "[stage]\npath = \"C:\\Users\\me\\stage\"\n",
+            "[harness_roots]\ncodex = \"C:\\Users\\me\\codex\"\n",
+            "[stage]\npath = \"C:\\Users\\me\\stage\"\noops = 1\n",
+        ] {
+            let cfg = Config::from_text(raw).unwrap();
+            assert_eq!(
+                cfg.source,
+                ConfigSource::FileAfterWindowsPathRepair,
+                "{raw}"
+            );
+            if raw.contains("[stage]") {
+                // Only on Windows is that an absolute path.
+                assert_eq!(cfg.stage_path_bad, !cfg!(windows), "{raw}");
+            }
         }
     }
 

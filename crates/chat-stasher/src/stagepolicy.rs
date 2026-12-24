@@ -648,14 +648,14 @@ mod tests {
         std::fs::create_dir(&b).unwrap();
         let (ida, idb) = (stage_id(&a).unwrap(), stage_id(&b).unwrap());
         let config: Config = toml::from_str(&format!(
-            "[stage]\npath = \"{}\"\nreclaim = \"auto\"\n",
+            "[stage]\npath = '{}'\nreclaim = \"auto\"\n",
             a.display()
         ))
         .unwrap();
         assert!(config_covers_stage(&config, &ida));
         assert!(!config_covers_stage(&config, &idb));
         let host_only: Config = toml::from_str(&format!(
-            "[stage]\nreclaim = \"auto\"\n[native_host]\nstage = \"{}\"\n",
+            "[stage]\nreclaim = \"auto\"\n[native_host]\nstage = '{}'\n",
             a.display()
         ))
         .unwrap();
