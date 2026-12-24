@@ -686,6 +686,24 @@ describe('W43 · the hook reports a patch that did not take', () => {
  * (an answer is the isolated side's only proof that capture is live, and
  * `MAIN_READY_MESSAGE` is that answer).
  */
+describe('a hook the page replaced is not a hook that never ran', () => {
+  it('injects no fallback and warns about none', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const hook = await pageHook();
+    const page = makeFakePage(hook);
+    const sent = stubRuntime();
+    hook.installPageFetchHook(hook.PAGE_HOOK_OPTIONS);
+    page.win.fetch = async () => new Response('{}');
+    await loadBridge();
+    // The probe and its answer are tasks, delivered before the fallback's timer.
+    await settle(page, 0);
+    await settle(page, 500);
+    expect(page.createdScripts).toBe(0);
+    expect(warn).not.toHaveBeenCalledWith(FALLBACK_HOOK_VERIFICATION_WARNING);
+    expect(hookStatusReports(sent).map((r) => r.reason)).toEqual([HOOK_REASON_WAS_REPLACED]);
+  });
+});
+
 describe('W43b · a page whose XHR half is not ours is never reported as healthy', () => {
   it('🔴 a page that replaces XMLHttpRequest after the install is reported, not answered', async () => {
     const page = makeFakePage(await pageHook());

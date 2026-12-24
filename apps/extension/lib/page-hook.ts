@@ -487,8 +487,16 @@ export function installPageFetchHook(options: PageHookOptions): void {
         return false;
       }
       if (!matchesShape(platform, text)) {
+        // Some routes carry more than conversations: another RPC on Gemini's one
+        // endpoint, or a sub-route under a ChatGPT conversation. Those are not
+        // conversations in the wrong shape, and say nothing.
+        const rpc = parsed.searchParams.get('rpcids');
+        const otherRpc = platform.responseShape.encoding === 'text' && rpc !== null
+          && !(platform.responseShape.requiredTextIncludes ?? []).some((marker) => rpc.split(',').includes(marker));
+        const subRoute = platform.id === 'chatgpt'
+          && /\/backend-api\/conversation\/[^/]+\/./.test(parsed.pathname);
         // Keep the signal metadata-only: never print URL, body, or identifiers.
-        console.warn('[chat-stasher] capture skipped: response shape mismatch');
+        if (!otherRpc && !subRoute) console.warn('[chat-stasher] capture skipped: response shape mismatch');
         return false;
       }
       const captureUrl = stripStreamUrlSecrets

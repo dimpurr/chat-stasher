@@ -1461,7 +1461,8 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     }
     await persist(state);
     // Only the technical detail is logged, never a conversation body.
-    console.warn(
+    // A stop that lifts by itself is expected; the Errors list is for the others.
+    (haltClassOf(reason) === 'transient' ? console.info : console.warn)(
       `[chat-stasher] backfill halted: ${reason} — ${detail}`
       + (state.halted.retryAt === undefined
         ? ''
@@ -3023,7 +3024,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       return halt('shape-changed', `detail returned HTTP ${status} for ${UNAVAILABLE_STREAK_HALT} conversations in a row`);
     }
     await persist(state);
-    console.warn(`[chat-stasher] backfill: a conversation answered HTTP ${status}; it stays owed and the next one is fetched`);
+    console.info(`[chat-stasher] backfill: a conversation answered HTTP ${status}; it stays owed and the next one is fetched`);
     return null;
   };
   const isGone = (status: number): boolean => status === 404 || status === 410;

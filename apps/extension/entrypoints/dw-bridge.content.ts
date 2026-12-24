@@ -6,6 +6,7 @@ import {
   MAIN_PROBE_MESSAGE,
   GEMINI_TOKENS_REQUEST_MESSAGE,
   HOOK_REASON_DID_NOT_RUN,
+  HOOK_REASON_WAS_REPLACED,
   HOOK_SELF_CHECK_INTERVAL_MS,
   HOOK_STATUS_MESSAGE,
   findPlatformForUrl,
@@ -91,6 +92,8 @@ export default defineContentScript({
   main() {
     const probeToken = makeProbeToken();
     let mainReady = false;
+    // The page hook ran, took, and reported that the page has since replaced it.
+    let mainReplaced = false;
     const isFingerprintAccountIdentity = (value: unknown): value is FingerprintedChatGptIdentity =>
       !!value && typeof value === 'object'
       && typeof (value as AccountIdentity).value === 'string'
@@ -251,7 +254,8 @@ export default defineContentScript({
      * without recording.
      */
     function noteFallbackUnverified(result: FallbackHookVerification): void {
-      warnFallbackUnverified(result);
+      // A subframe the fallback cannot enter is ordinary; only the top document's counts.
+      if (isTopFrame()) warnFallbackUnverified(result);
       // The report is sent only for a failure; a verified fallback is a hook that
       // is installed, and there is nothing for a reader to act on. `isFallbackHook
       // Verified` is that rule's one definition, shared with the warning.
@@ -322,6 +326,7 @@ export default defineContentScript({
        * a record a person reads.
        */
       if (isHookReportMessage(event.data)) {
+        if (event.data.reason === HOOK_REASON_WAS_REPLACED) mainReplaced = true;
         reportHookStatusFromPage(event.data.reason);
         return;
       }
@@ -842,7 +847,9 @@ export default defineContentScript({
     // the readiness decision — nothing else is injected to look at the page.
     window.postMessage({ type: MAIN_PROBE_MESSAGE, token: probeToken }, pageOrigin);
     setTimeout(() => {
-      if (!mainReady && !fallbackVerificationRequested) {
+      // A replaced hook did run: a second copy installs nothing over it, and its
+      // refusal would be recorded as "never ran".
+      if (!mainReady && !mainReplaced && !fallbackVerificationRequested) {
         injectFallbackHook();
       }
     }, MAIN_FALLBACK_TIMEOUT_MS);
