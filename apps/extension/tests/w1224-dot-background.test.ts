@@ -90,6 +90,24 @@ async function boot(port: unknown) {
   return mod;
 }
 
+describe('a platform whose history never ran is still in the status report', () => {
+  it('has a row that says so, instead of none', async () => {
+    const reports: any[] = [];
+    const send = host.sendNativeMessage.bind(host);
+    host.sendNativeMessage = ((name: string, message: any) => {
+      if (message.type === 'status') reports.push(message.status);
+      return (send as any)(name, message);
+    }) as typeof host.sendNativeMessage;
+    const mod = await boot(null);
+    const { BACKFILL_TARGETS_KEY } = await import('../lib/backfill/alarm');
+    store[BACKFILL_TARGETS_KEY] = [{ platform: 'gemini', origin: 'https://gemini.google.com', scope: 'default', at: now }];
+    await mod.runAlarmTick();
+    expect(reports.at(-1).platforms).toEqual([
+      { platform: 'gemini', captured_by_this_browser: 0, pending: 0, paused_reason: 'history backfill has not run yet' },
+    ]);
+  });
+});
+
 const dotState = () => Object.entries(store).find(([k]) => k.startsWith('cs_dot_v1:'))?.[1] as any;
 
 describe('the alarm tick archives Dots on its own', () => {

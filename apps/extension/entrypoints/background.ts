@@ -3213,6 +3213,13 @@ async function recordAlarmTick(
       existing.paused_reason ??= row.halt?.reason ?? row.suspended?.reason ?? (row.state === 'halted' ? 'halted' : null);
       grouped.set(key, existing);
     }
+    // A registered platform with no ledger yet has no row above, which would read
+    // as "nothing there". Say that it has not run; 0 is not a count of its history.
+    for (const { platform } of await loadTargets(store)) {
+      if (![...grouped.values()].some((row) => row.platform === platform)) {
+        grouped.set(platform, { platform, captured_by_this_browser: 0, pending: 0, paused_reason: 'history backfill has not run yet' });
+      }
+    }
     // Dots are rows of their own, so a stopped Dot is visible beside a healthy ChatGPT.
     const dots = store ? await dotStatusRows(await store.keys(), (key) => store.load(key)) : [];
     const version = (globalThis as { chrome?: { runtime?: { getManifest?: () => { version?: string } } } }).chrome?.runtime?.getManifest?.().version ?? runningBuildId();
