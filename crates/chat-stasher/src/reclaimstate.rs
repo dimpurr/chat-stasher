@@ -19,6 +19,7 @@
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -220,9 +221,10 @@ fn save(state_dir: &Path, attempt: &ReclaimAttempt) -> anyhow::Result<()> {
 //
 // ADR-067 D4: one record per stage, `reclaim-state-<stage id>.json`, beside the
 // single v2 record above, which older binaries keep reading and which this code
-// never rewrites. [`ReclaimAttempt`] and [`ReclaimOutcome`] stay as they are;
-// the per-stage types add the `deferred` outcome, the first-seen time and the
-// last successful applied reclaim.
+// never rewrites. [`ReclaimAttempt`] and [`ReclaimOutcome`] stay as they are
+// for the v2 file; the per-stage types add the `deferred` outcome, the
+// started mark, the first-seen time, the last successful applied reclaim and
+// the destinations owed a `dest-init`. Only applied attempts are recorded.
 
 /// Version of the per-stage record.
 pub const STAGE_RECORD_VERSION: u32 = 3;
@@ -259,36 +261,36 @@ impl From<ReclaimOutcome> for StageOutcome {
     }
 }
 
-/// One attempt on one stage. Fields mean what they do on [`ReclaimAttempt`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The last applied attempt on one stage. No `finished_at_unix` and no
+/// `outcome` means it was started and never finished (killed, panicked), or is
+/// still running under the reclaim lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageAttempt {
-    pub finished_at_unix: u64,
-    pub apply: bool,
-    pub outcome: StageOutcome,
+    pub started_at_unix: u64,
+    pub finished_at_unix: Option<u64>,
+    pub outcome: Option<StageOutcome>,
+    #[serde(default)]
     pub blocked: Vec<ReclaimBlock>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_health: Option<Vec<ReclaimDestinationHealth>>,
-    /// Consecutive non-`ok` attempts ending with this one; set on record.
-    pub consecutive_blocked: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Absent, not zero, when the stage was never surveyed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_bytes: Option<u64>,
 }
 
-impl From<&ReclaimAttempt> for StageAttempt {
-    fn from(attempt: &ReclaimAttempt) -> Self {
-        StageAttempt {
-            finished_at_unix: attempt.finished_at_unix,
-            apply: attempt.apply,
-            outcome: attempt.outcome.into(),
-            blocked: attempt.blocked.clone(),
-            destination_health: attempt.destination_health.clone(),
-            consecutive_blocked: attempt.consecutive_blocked,
-            candidates: attempt.candidates,
-            candidate_bytes: attempt.candidate_bytes,
-        }
-    }
+/// What [`record_finished`] is told about an attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageResult {
+    /// `false`: a dry run, which changes nothing in the record.
+    pub apply: bool,
+    pub finished_at_unix: u64,
+    pub outcome: StageOutcome,
+    pub blocked: Vec<ReclaimBlock>,
+    pub destination_health: Option<Vec<ReclaimDestinationHealth>>,
+    pub candidates: Option<usize>,
+    pub candidate_bytes: Option<u64>,
 }
 
 /// Everything remembered about reclaiming one stage.
@@ -298,11 +300,19 @@ pub struct StageRecord {
     /// When the `auto` policy was first seen for this stage.
     pub first_seen_unix: Option<u64>,
     pub last_attempt: Option<StageAttempt>,
-    /// The last `--apply` that ended `ok`. Kept apart from `last_attempt`, so
-    /// a later blocked, deferred or dry run cannot erase it. `None` is "none
-    /// on record", which after a v2 record that did not end that way does not
+    /// The last applied reclaim that ended `ok`. Kept apart from
+    /// `last_attempt`, so a later attempt cannot erase it. `None` is "none on
+    /// record", which after a v2 record that did not end that way does not
     /// prove there never was one.
-    pub last_applied_success_unix: Option<u64>,
+    pub last_applied_ok_unix: Option<u64>,
+    /// Destinations an applied reclaim did not consult, each owed a completed
+    /// `dest-init` (ADR-067 D8).
+    #[serde(default)]
+    pub skipped_destinations: BTreeSet<String>,
+    /// Consecutive blocked, refused or never-finished attempts. `deferred`
+    /// leaves it as it was.
+    #[serde(default)]
+    pub consecutive_blocked: u32,
 }
 
 impl Default for StageRecord {
@@ -311,7 +321,9 @@ impl Default for StageRecord {
             version: STAGE_RECORD_VERSION,
             first_seen_unix: None,
             last_attempt: None,
-            last_applied_success_unix: None,
+            last_applied_ok_unix: None,
+            skipped_destinations: BTreeSet::new(),
+            consecutive_blocked: 0,
         }
     }
 }
@@ -352,44 +364,169 @@ pub fn load_stage(state_dir: &Path, stage_id: &str, legacy_owner: Option<&str>) 
         Err(_) => match load(state_dir) {
             ReclaimStateRead::Missing => StageRecordRead::Missing,
             ReclaimStateRead::Unreadable(why) => StageRecordRead::Unreadable(why),
-            ReclaimStateRead::Present(attempt) => StageRecordRead::Present(StageRecord {
-                last_applied_success_unix: (attempt.apply && attempt.outcome == ReclaimOutcome::Ok)
-                    .then_some(attempt.finished_at_unix),
-                last_attempt: Some(StageAttempt::from(&attempt)),
-                ..StageRecord::default()
-            }),
+            ReclaimStateRead::Present(attempt) => StageRecordRead::Present(inherited(&attempt)),
         },
     }
 }
 
-/// Persist one completed attempt on one stage. Call it under the reclaim lock.
+/// The v2 record as a stage record. A dry run dates nothing.
+fn inherited(attempt: &ReclaimAttempt) -> StageRecord {
+    if !attempt.apply {
+        return StageRecord::default();
+    }
+    let ok = attempt.outcome == ReclaimOutcome::Ok;
+    StageRecord {
+        last_attempt: Some(StageAttempt {
+            started_at_unix: attempt.finished_at_unix,
+            finished_at_unix: Some(attempt.finished_at_unix),
+            outcome: Some(attempt.outcome.into()),
+            blocked: attempt.blocked.clone(),
+            destination_health: attempt.destination_health.clone(),
+            candidates: attempt.candidates,
+            candidate_bytes: attempt.candidate_bytes,
+        }),
+        last_applied_ok_unix: ok.then_some(attempt.finished_at_unix),
+        skipped_destinations: attempt
+            .destination_health
+            .iter()
+            .flatten()
+            .filter(|row| ok && row.role == "degraded-not-consulted")
+            .map(|row| row.destination.clone())
+            .collect(),
+        consecutive_blocked: attempt.consecutive_blocked,
+        ..StageRecord::default()
+    }
+}
+
+/// Write the attempt-started mark. Call it under the reclaim lock, before any
+/// work; if it fails, do not reclaim. A dry run (`apply == false`) marks nothing.
 ///
-/// The streak, the first-seen time and the last applied success carry over from
-/// the record it replaces. Over an unreadable record they are unknown and start
-/// again from this attempt, which can only postpone the next reclaim.
-pub fn record_stage(
+/// An earlier attempt that never finished joins the streak here. An unreadable
+/// record is set aside as `…json.unreadable` and a new one begins.
+pub fn mark_started(
     state_dir: &Path,
     stage_id: &str,
     legacy_owner: Option<&str>,
-    attempt: &StageAttempt,
+    apply: bool,
+    now_unix: u64,
 ) -> anyhow::Result<()> {
-    let mut record = match load_stage(state_dir, stage_id, legacy_owner) {
-        StageRecordRead::Present(record) => record,
-        StageRecordRead::Missing | StageRecordRead::Unreadable(_) => StageRecord::default(),
-    };
-    let mut attempt = attempt.clone();
-    attempt.consecutive_blocked = match attempt.outcome {
-        StageOutcome::Ok => 0,
-        _ => record
-            .last_attempt
-            .as_ref()
-            .map_or(1, |previous| previous.consecutive_blocked.saturating_add(1)),
-    };
-    if attempt.apply && attempt.outcome == StageOutcome::Ok {
-        record.last_applied_success_unix = Some(attempt.finished_at_unix);
+    if !apply {
+        return Ok(());
     }
-    record.last_attempt = Some(attempt);
-    save_stage(state_dir, stage_id, &record)
+    update(
+        state_dir,
+        stage_id,
+        legacy_owner,
+        Unreadable::SetAside,
+        |record| {
+            if record
+                .last_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.outcome.is_none())
+            {
+                record.consecutive_blocked = record.consecutive_blocked.saturating_add(1);
+            }
+            record.last_attempt = Some(StageAttempt {
+                started_at_unix: now_unix,
+                ..StageAttempt::default()
+            });
+        },
+    )
+}
+
+/// Record how the attempt [`mark_started`] announced has ended. A dry run
+/// records nothing.
+pub fn record_finished(
+    state_dir: &Path,
+    stage_id: &str,
+    legacy_owner: Option<&str>,
+    result: &StageResult,
+) -> anyhow::Result<()> {
+    if !result.apply {
+        return Ok(());
+    }
+    update(
+        state_dir,
+        stage_id,
+        legacy_owner,
+        Unreadable::SetAside,
+        |record| {
+            let started_at_unix = record
+                .last_attempt
+                .as_ref()
+                .filter(|attempt| attempt.outcome.is_none())
+                .map_or(result.finished_at_unix, |attempt| attempt.started_at_unix);
+            match result.outcome {
+                StageOutcome::Ok => {
+                    record.consecutive_blocked = 0;
+                    record.last_applied_ok_unix = Some(result.finished_at_unix);
+                }
+                StageOutcome::Blocked | StageOutcome::Refused => {
+                    record.consecutive_blocked = record.consecutive_blocked.saturating_add(1);
+                }
+                StageOutcome::Deferred => {}
+            }
+            record.last_attempt = Some(StageAttempt {
+                started_at_unix,
+                finished_at_unix: Some(result.finished_at_unix),
+                outcome: Some(result.outcome),
+                blocked: result.blocked.clone(),
+                destination_health: result.destination_health.clone(),
+                candidates: result.candidates,
+                candidate_bytes: result.candidate_bytes,
+            });
+        },
+    )
+}
+
+/// Note destinations owed a `dest-init`. Call it before the first delete, so a
+/// reclaim killed half-way still owes them.
+pub fn record_skipped(
+    state_dir: &Path,
+    stage_id: &str,
+    legacy_owner: Option<&str>,
+    destinations: &[String],
+) -> anyhow::Result<()> {
+    if destinations.is_empty() {
+        return Ok(());
+    }
+    update(
+        state_dir,
+        stage_id,
+        legacy_owner,
+        Unreadable::SetAside,
+        |record| {
+            record
+                .skipped_destinations
+                .extend(destinations.iter().cloned());
+        },
+    )
+}
+
+/// A `dest-init` of `destination` completed: it is no longer owed. A push never
+/// calls this.
+pub fn clear_skipped(
+    state_dir: &Path,
+    stage_id: &str,
+    legacy_owner: Option<&str>,
+    destination: &str,
+) -> anyhow::Result<()> {
+    match load_stage(state_dir, stage_id, legacy_owner) {
+        StageRecordRead::Missing => return Ok(()),
+        StageRecordRead::Present(record) if !record.skipped_destinations.contains(destination) => {
+            return Ok(())
+        }
+        _ => {}
+    }
+    update(
+        state_dir,
+        stage_id,
+        legacy_owner,
+        Unreadable::Refuse,
+        |record| {
+            record.skipped_destinations.remove(destination);
+        },
+    )
 }
 
 /// Start the clock of a stage if it has not started, and return when it did.
@@ -401,30 +538,69 @@ pub fn note_first_seen(
     legacy_owner: Option<&str>,
     now_unix: u64,
 ) -> anyhow::Result<u64> {
+    let mut seen = now_unix;
+    update(
+        state_dir,
+        stage_id,
+        legacy_owner,
+        Unreadable::Refuse,
+        |record| {
+            seen = *record.first_seen_unix.get_or_insert(now_unix);
+        },
+    )?;
+    Ok(seen)
+}
+
+/// What [`update`] does with a record it cannot read.
+#[derive(Clone, Copy)]
+enum Unreadable {
+    /// Keep the bytes beside the record and start a new one: an attempt that
+    /// is happening has to be recorded.
+    SetAside,
+    Refuse,
+}
+
+/// Read, change and write one record, under a lock of its own so that a
+/// `dest-init` and a reclaim cannot lose each other's change.
+fn update(
+    state_dir: &Path,
+    stage_id: &str,
+    legacy_owner: Option<&str>,
+    unreadable: Unreadable,
+    change: impl FnOnce(&mut StageRecord),
+) -> anyhow::Result<()> {
+    fs::create_dir_all(state_dir)
+        .with_context(|| format!("create state dir {}", state_dir.display()))?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(state_dir.join(format!("reclaim-record-{stage_id}.lock")))?;
+    lock.lock().context("lock the stage record")?;
+    let path = stage_record_path(state_dir, stage_id);
     let mut record = match load_stage(state_dir, stage_id, legacy_owner) {
         StageRecordRead::Present(record) => record,
         StageRecordRead::Missing => StageRecord::default(),
-        StageRecordRead::Unreadable(why) => {
-            anyhow::bail!("the reclaim record of this stage is unreadable: {why}")
-        }
+        StageRecordRead::Unreadable(why) => match unreadable {
+            Unreadable::Refuse => {
+                anyhow::bail!("the reclaim record of this stage is unreadable: {why}")
+            }
+            Unreadable::SetAside => {
+                if path.exists() {
+                    fs::copy(&path, path.with_extension("json.unreadable"))
+                        .context("set the unreadable stage record aside")?;
+                }
+                StageRecord::default()
+            }
+        },
     };
-    if let Some(seen) = record.first_seen_unix {
-        return Ok(seen);
-    }
-    record.first_seen_unix = Some(now_unix);
-    save_stage(state_dir, stage_id, &record)?;
-    Ok(now_unix)
-}
-
-fn save_stage(state_dir: &Path, stage_id: &str, record: &StageRecord) -> anyhow::Result<()> {
-    fs::create_dir_all(state_dir)
-        .with_context(|| format!("create state dir {}", state_dir.display()))?;
-    let path = stage_record_path(state_dir, stage_id);
+    change(&mut record);
     let tmp = state_dir.join(format!(
         ".reclaim-state-{stage_id}.{}.tmp",
         std::process::id()
     ));
-    let bytes = serde_json::to_vec_pretty(record).context("serialise stage record")?;
+    let bytes = serde_json::to_vec_pretty(&record).context("serialise stage record")?;
     let mut file = fs::File::create(&tmp)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
@@ -640,17 +816,21 @@ mod tests {
         }
     }
 
-    fn stage_attempt(at: u64, apply: bool, outcome: StageOutcome) -> StageAttempt {
-        StageAttempt {
-            finished_at_unix: at,
+    fn result(at: u64, apply: bool, outcome: StageOutcome) -> StageResult {
+        StageResult {
             apply,
+            finished_at_unix: at,
             outcome,
             blocked: Vec::new(),
             destination_health: None,
-            consecutive_blocked: 0,
             candidates: None,
             candidate_bytes: None,
         }
+    }
+
+    fn attempt(state: &Path, id: &str, at: u64, outcome: StageOutcome) {
+        mark_started(state, id, None, true, at - 1).unwrap();
+        record_finished(state, id, None, &result(at, true, outcome)).unwrap();
     }
 
     fn present(read: StageRecordRead) -> StageRecord {
@@ -664,23 +844,11 @@ mod tests {
     fn two_stages_keep_separate_records() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        record_stage(
-            state,
-            "aaa",
-            None,
-            &stage_attempt(10, true, StageOutcome::Ok),
-        )
-        .unwrap();
+        attempt(state, "aaa", 10, StageOutcome::Ok);
         assert_eq!(load_stage(state, "bbb", None), StageRecordRead::Missing);
-        record_stage(
-            state,
-            "bbb",
-            None,
-            &stage_attempt(20, true, StageOutcome::Blocked),
-        )
-        .unwrap();
+        attempt(state, "bbb", 20, StageOutcome::Blocked);
         assert_eq!(
-            present(load_stage(state, "aaa", None)).last_applied_success_unix,
+            present(load_stage(state, "aaa", None)).last_applied_ok_unix,
             Some(10)
         );
         assert_ne!(
@@ -690,78 +858,130 @@ mod tests {
     }
 
     #[test]
-    fn later_blocked_dry_and_deferred_runs_keep_the_success_time() {
+    fn blocked_and_deferred_keep_the_success_and_deferred_keeps_the_streak() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
         note_first_seen(state, "a", None, 5).unwrap();
-        record_stage(state, "a", None, &stage_attempt(10, true, StageOutcome::Ok)).unwrap();
-        record_stage(
-            state,
-            "a",
-            None,
-            &stage_attempt(20, true, StageOutcome::Blocked),
-        )
-        .unwrap();
-        record_stage(
-            state,
-            "a",
-            None,
-            &stage_attempt(30, true, StageOutcome::Deferred),
-        )
-        .unwrap();
+        attempt(state, "a", 10, StageOutcome::Ok);
+        attempt(state, "a", 20, StageOutcome::Blocked);
+        attempt(state, "a", 30, StageOutcome::Deferred);
         let record = present(load_stage(state, "a", None));
-        assert_eq!(record.last_applied_success_unix, Some(10));
+        assert_eq!(record.last_applied_ok_unix, Some(10));
         assert_eq!(record.first_seen_unix, Some(5));
-        assert_eq!(record.last_attempt.unwrap().consecutive_blocked, 2);
-        record_stage(
-            state,
-            "a",
-            None,
-            &stage_attempt(40, false, StageOutcome::Ok),
-        )
-        .unwrap();
-        let record = present(load_stage(state, "a", None));
-        assert_eq!(record.last_applied_success_unix, Some(10), "a dry run");
+        assert_eq!(record.consecutive_blocked, 1);
+        let last = record.last_attempt.unwrap();
+        assert_eq!(
+            (last.started_at_unix, last.finished_at_unix),
+            (29, Some(30))
+        );
+        attempt(state, "a", 40, StageOutcome::Refused);
+        assert_eq!(present(load_stage(state, "a", None)).consecutive_blocked, 2);
         assert_eq!(note_first_seen(state, "a", None, 99).unwrap(), 5);
+    }
+
+    #[test]
+    fn a_dry_run_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        attempt(state, "a", 10, StageOutcome::Blocked);
+        let before = fs::read(stage_record_path(state, "a")).unwrap();
+        mark_started(state, "a", None, false, 50).unwrap();
+        record_finished(state, "a", None, &result(60, false, StageOutcome::Ok)).unwrap();
+        assert_eq!(fs::read(stage_record_path(state, "a")).unwrap(), before);
+    }
+
+    #[test]
+    fn a_started_attempt_that_never_finishes_is_on_record_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        mark_started(state, "a", None, true, 100).unwrap();
+        let last = present(load_stage(state, "a", None)).last_attempt.unwrap();
+        assert_eq!(
+            (last.started_at_unix, last.finished_at_unix, last.outcome),
+            (100, None, None)
+        );
+        mark_started(state, "a", None, true, 200).unwrap();
+        assert_eq!(present(load_stage(state, "a", None)).consecutive_blocked, 1);
+    }
+
+    #[test]
+    fn a_skipped_destination_stays_owed_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        record_skipped(state, "a", None, &["r2".to_string(), "disk".to_string()]).unwrap();
+        attempt(state, "a", 10, StageOutcome::Ok);
+        attempt(state, "a", 20, StageOutcome::Ok);
+        assert_eq!(
+            present(load_stage(state, "a", None))
+                .skipped_destinations
+                .len(),
+            2
+        );
+        clear_skipped(state, "a", None, "r2").unwrap();
+        let owed = present(load_stage(state, "a", None)).skipped_destinations;
+        assert_eq!(owed.into_iter().collect::<Vec<_>>(), ["disk"]);
+        clear_skipped(state, "never", None, "disk").unwrap();
+        assert_eq!(load_stage(state, "never", None), StageRecordRead::Missing);
     }
 
     #[test]
     fn the_v2_record_is_read_only_for_its_owner_and_never_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        record(state, &ok(1, 10)).unwrap();
+        let mut old = ok(1, 10);
+        old.destination_health = Some(vec![ReclaimDestinationHealth {
+            destination: "r2".to_string(),
+            health: "lagging".to_string(),
+            role: "degraded-not-consulted".to_string(),
+        }]);
+        record(state, &old).unwrap();
         let before = fs::read(reclaim_state_path(state)).unwrap();
         assert_eq!(
             load_stage(state, "other", Some("mine")),
             StageRecordRead::Missing
         );
         assert_eq!(load_stage(state, "mine", None), StageRecordRead::Missing);
-        let inherited = present(load_stage(state, "mine", Some("mine")));
-        assert_eq!(inherited.last_applied_success_unix, Some(200));
-        record_stage(
-            state,
-            "mine",
-            Some("mine"),
-            &stage_attempt(300, true, StageOutcome::Blocked),
-        )
-        .unwrap();
+        let got = present(load_stage(state, "mine", Some("mine")));
+        assert_eq!(got.last_applied_ok_unix, Some(200));
+        assert!(got.skipped_destinations.contains("r2"));
+        mark_started(state, "mine", Some("mine"), true, 300).unwrap();
         assert_eq!(fs::read(reclaim_state_path(state)).unwrap(), before);
         let own = present(load_stage(state, "mine", Some("mine")));
-        assert_eq!(own.last_applied_success_unix, Some(200));
-        assert_eq!(own.last_attempt.unwrap().finished_at_unix, 300);
+        assert_eq!(own.last_applied_ok_unix, Some(200));
     }
 
     #[test]
-    fn an_unreadable_record_is_unknown_and_not_overwritten_by_first_seen() {
+    fn a_v2_dry_run_dates_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        fs::write(stage_record_path(state, "a"), "junk").unwrap();
+        let mut dry = ok(1, 10);
+        dry.apply = false;
+        record(state, &dry).unwrap();
+        assert_eq!(
+            present(load_stage(state, "mine", Some("mine"))),
+            StageRecord::default()
+        );
+    }
+
+    #[test]
+    fn an_unreadable_record_is_unknown_and_its_bytes_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let path = stage_record_path(state, "a");
+        fs::write(&path, "junk").unwrap();
         record(state, &ok(1, 10)).unwrap();
         assert!(matches!(
             load_stage(state, "a", Some("a")),
             StageRecordRead::Unreadable(_)
         ));
         assert!(note_first_seen(state, "a", None, 1).is_err());
-        assert_eq!(fs::read(stage_record_path(state, "a")).unwrap(), b"junk");
+        assert!(clear_skipped(state, "a", None, "r2").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"junk");
+        mark_started(state, "a", None, true, 2).unwrap();
+        assert_eq!(
+            fs::read(path.with_extension("json.unreadable")).unwrap(),
+            b"junk"
+        );
+        present(load_stage(state, "a", None));
     }
 }

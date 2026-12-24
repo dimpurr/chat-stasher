@@ -57,14 +57,13 @@ pub struct ConfiguredStage {
 }
 
 /// The stage the config names. A `--stage` flag outranks this; the caller
-/// applies it.
+/// applies it. A `[stage]` table with an error still names its usable path; an
+/// unusable `[stage] path` names nothing, with no fallback to another key.
 pub fn configured_stage(config: &Config) -> Option<ConfiguredStage> {
-    let table = config
-        .stage
-        .as_ref()
-        .and_then(|stage| stage.path.as_deref())
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+    if config.stage_path_bad {
+        return None;
+    }
+    let table = table_path(config);
     let host = config
         .native_host
         .as_ref()
@@ -89,16 +88,38 @@ pub fn configured_stage(config: &Config) -> Option<ConfiguredStage> {
     }
 }
 
+fn table_path(config: &Config) -> Option<PathBuf> {
+    config
+        .stage
+        .as_ref()
+        .and_then(|stage| stage.path.as_deref())
+        .or(config.stage_error_path.as_deref())
+        .map(PathBuf::from)
+}
+
 fn same_directory(a: &Path, b: &Path) -> bool {
     a == b || matches!((stage_id(a), stage_id(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Whether the config's `reclaim = "auto"` speaks about the stage `id`: it does
-/// when the config names no stage, or names that one.
+/// Whether the config's `reclaim` answer speaks about the stage `id`: only when
+/// `[stage] path` names that very directory.
 pub fn config_covers_stage(config: &Config, id: &str) -> bool {
-    configured_stage(config)
-        .is_none_or(|stage| stage_id(&stage.path).is_ok_and(|named| named == id))
+    table_path(config).is_some_and(|path| stage_id(&path).is_ok_and(|named| named == id))
 }
+
+/// Whether the scheduler has the unit loaded (launchd) or enabled (systemd).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnitActivity {
+    Active,
+    Inactive,
+    /// The probe failed or was not made.
+    #[default]
+    Unknown,
+}
+
+/// Flags that make a unit's command reclaim against something the config may
+/// not describe.
+const OVERRIDE_FLAGS: [&str; 4] = ["--repo", "--key-file", "--connections", "--option"];
 
 /// What an installed weekly reclaim unit says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,17 +132,25 @@ pub struct WeeklyUnit {
     pub stage_id: Option<String>,
     /// Whether the command carries `--apply`.
     pub apply: bool,
+    pub activity: UnitActivity,
+    /// Which of `--repo`, `--key-file`, `--connections`, `--option` it carries.
+    pub overrides: Vec<String>,
     /// Why the unit could not be read, when it could not.
     pub unreadable: Option<String>,
 }
 
 impl WeeklyUnit {
-    /// Read the `--stage` and `--apply` of a unit's shell words.
-    pub fn from_command_tokens(file: &str, tokens: &[String]) -> Self {
+    /// Read a unit's shell words.
+    pub fn from_command_tokens(file: &str, tokens: &[String], activity: UnitActivity) -> Self {
         let mut stage = None;
         let mut apply = false;
+        let mut overrides = Vec::new();
         let mut words = tokens.iter();
         while let Some(word) = words.next() {
+            let flag = word.split_once('=').map_or(word.as_str(), |(flag, _)| flag);
+            if OVERRIDE_FLAGS.contains(&flag) {
+                overrides.push(flag.to_string());
+            }
             if word == "--apply" {
                 apply = true;
             } else if word == "--stage" {
@@ -139,6 +168,8 @@ impl WeeklyUnit {
             stage,
             stage_id: id,
             apply,
+            activity,
+            overrides,
             unreadable: None,
         }
     }
@@ -148,7 +179,11 @@ impl WeeklyUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoSource {
     Config,
-    WeeklyTimer,
+    /// `unit_has_overrides`: the unit carries flags of its own
+    /// ([`WeeklyUnit::overrides`]), so it is not to be removed for the user.
+    WeeklyTimer {
+        unit_has_overrides: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,59 +194,97 @@ pub enum UndecidedWhy {
     UnitNamesAnotherStage,
     /// The weekly unit for this stage lacks `--apply`.
     UnitDoesNotApply,
+    /// Its file is there and the scheduler does not have it loaded or enabled.
+    UnitNotActive,
+    UnitActivityUnknown,
     UnitUnreadable(String),
     SchedulerUnreadable,
-    /// `reclaim = "auto"` is written for another stage than this one.
-    ConfigNamesAnotherStage,
+    /// `stage.reclaim` is written, and `[stage] path` is not this stage.
+    ConfigDoesNotNameThisStage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectivePolicy {
-    Auto { source: AutoSource },
+    Auto {
+        source: AutoSource,
+    },
     Off,
-    Undecided { why: UndecidedWhy },
+    Undecided {
+        why: UndecidedWhy,
+    },
+    /// `[stage]` has an error. Deletes nothing.
+    Invalid {
+        why: String,
+    },
 }
 
-/// The policy in force for the stage `id` (ADR-067 D2).
+/// Everything [`effective`] judges.
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyInputs<'a> {
+    /// [`Config::stage_error`].
+    pub stage_error: Option<&'a str>,
+    /// `stage.reclaim`.
+    pub choice: Option<StageReclaimChoice>,
+    /// [`config_covers_stage`].
+    pub covered: bool,
+    /// [`stage_id`] of the stage being asked about.
+    pub id: &'a str,
+    pub units: &'a [WeeklyUnit],
+    pub scheduler_readable: bool,
+}
+
+/// The policy in force for one stage (ADR-067 D2).
 ///
-/// `off` holds for every stage. `auto` holds for the stage the config covers
-/// ([`config_covers_stage`]). Otherwise only a readable weekly unit that applies
-/// to this very stage keeps it `auto`.
-pub fn effective(
-    choice: Option<StageReclaimChoice>,
-    covered: bool,
-    id: &str,
-    units: &[WeeklyUnit],
-    scheduler_readable: bool,
-) -> EffectivePolicy {
+/// A written answer holds for the stage `[stage] path` names and leaves every
+/// other stage undecided. With no answer written, a weekly unit keeps a stage
+/// `auto` when it is readable, active, and applies to this very stage.
+pub fn effective(inputs: PolicyInputs<'_>) -> EffectivePolicy {
+    let PolicyInputs {
+        stage_error,
+        choice,
+        covered,
+        id,
+        units,
+        scheduler_readable,
+    } = inputs;
+    if let Some(why) = stage_error {
+        return EffectivePolicy::Invalid {
+            why: why.to_string(),
+        };
+    }
+    let undecided = |why| EffectivePolicy::Undecided { why };
     match choice {
+        Some(_) if !covered => return undecided(UndecidedWhy::ConfigDoesNotNameThisStage),
         Some(StageReclaimChoice::Off) => return EffectivePolicy::Off,
-        Some(StageReclaimChoice::Auto) if covered => {
+        Some(StageReclaimChoice::Auto) => {
             return EffectivePolicy::Auto {
                 source: AutoSource::Config,
             }
         }
-        _ => {}
+        None => {}
     }
-    let undecided = |why| EffectivePolicy::Undecided { why };
     if !scheduler_readable {
         return undecided(UndecidedWhy::SchedulerUnreadable);
     }
-    let ours = |unit: &&WeeklyUnit| unit.stage_id.as_deref() == Some(id);
-    if units
+    let ours: Vec<&WeeklyUnit> = units
         .iter()
-        .filter(ours)
-        .any(|unit| unit.apply && unit.unreadable.is_none())
-    {
+        .filter(|unit| unit.stage_id.as_deref() == Some(id) && unit.unreadable.is_none())
+        .collect();
+    let applying = || ours.iter().filter(|unit| unit.apply);
+    if let Some(unit) = applying().find(|unit| unit.activity == UnitActivity::Active) {
         return EffectivePolicy::Auto {
-            source: AutoSource::WeeklyTimer,
+            source: AutoSource::WeeklyTimer {
+                unit_has_overrides: !unit.overrides.is_empty(),
+            },
         };
     }
-    if choice == Some(StageReclaimChoice::Auto) {
-        undecided(UndecidedWhy::ConfigNamesAnotherStage)
+    if applying().any(|unit| unit.activity == UnitActivity::Unknown) {
+        undecided(UndecidedWhy::UnitActivityUnknown)
+    } else if applying().next().is_some() {
+        undecided(UndecidedWhy::UnitNotActive)
     } else if let Some(why) = units.iter().find_map(|unit| unit.unreadable.clone()) {
         undecided(UndecidedWhy::UnitUnreadable(why))
-    } else if units.iter().any(|unit| ours(&unit)) {
+    } else if !ours.is_empty() {
         undecided(UndecidedWhy::UnitDoesNotApply)
     } else if units.is_empty() {
         undecided(UndecidedWhy::NoWeeklyUnit)
@@ -240,7 +313,7 @@ pub enum NotBeforeReason {
     /// No success on record; the interval counts from when the policy was
     /// first seen.
     FirstSeen,
-    /// 24 h after a blocked, refused or deferred attempt.
+    /// 24 h after a blocked, refused or never-finished attempt.
     Retry,
     /// The record cannot be read. The time only says when to look again.
     RecordUnreadable,
@@ -256,6 +329,7 @@ pub enum Due {
 
 /// Whether an `auto` stage is due. `first_seen` falls back to the record's own.
 /// With neither, nothing is due: the caller records first-seen and waits.
+/// `deferred` adds no wait, so it is retried on the next pass.
 pub fn due(now: u64, record: &StageRecordRead, first_seen: Option<u64>, every_days: u64) -> Due {
     if now == 0 {
         return Due::ClockUnusable;
@@ -270,14 +344,19 @@ pub fn due(now: u64, record: &StageRecordRead, first_seen: Option<u64>, every_da
         StageRecordRead::Missing => None,
         StageRecordRead::Present(record) => Some(record),
     };
-    let success = record.and_then(|record| record.last_applied_success_unix);
+    let success = record.and_then(|record| record.last_applied_ok_unix);
     let attempt = record.and_then(|record| record.last_attempt.as_ref());
     let first_seen = first_seen.or_else(|| record.and_then(|record| record.first_seen_unix));
     let ahead = now.saturating_add(CLOCK_SKEW_SECS);
-    if [success, first_seen, attempt.map(|a| a.finished_at_unix)]
-        .into_iter()
-        .flatten()
-        .any(|at| at > ahead)
+    if [
+        success,
+        first_seen,
+        attempt.map(|a| a.started_at_unix),
+        attempt.and_then(|a| a.finished_at_unix),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|at| at > ahead)
     {
         return Due::ClockUnusable;
     }
@@ -291,8 +370,15 @@ pub fn due(now: u64, record: &StageRecordRead, first_seen: Option<u64>, every_da
             NotBeforeReason::FirstSeen,
         ),
     };
-    if let Some(attempt) = attempt.filter(|a| a.outcome != StageOutcome::Ok) {
-        let retry = attempt.finished_at_unix.saturating_add(RETRY_AFTER_SECS);
+    let failed_at = attempt.and_then(|attempt| match attempt.outcome {
+        Some(StageOutcome::Ok | StageOutcome::Deferred) => None,
+        // reason: a never-finished attempt has only its start to count from.
+        Some(StageOutcome::Blocked | StageOutcome::Refused) | None => {
+            Some(attempt.finished_at_unix.unwrap_or(attempt.started_at_unix))
+        }
+    });
+    if let Some(failed_at) = failed_at {
+        let retry = failed_at.saturating_add(RETRY_AFTER_SECS);
         if retry > at {
             (at, reason) = (retry, NotBeforeReason::Retry);
         }
@@ -338,20 +424,16 @@ mod tests {
     fn record(
         first_seen: Option<u64>,
         success: Option<u64>,
-        attempt: Option<(u64, StageOutcome)>,
+        attempt: Option<(u64, Option<StageOutcome>)>,
     ) -> StageRecordRead {
         StageRecordRead::Present(StageRecord {
             first_seen_unix: first_seen,
-            last_applied_success_unix: success,
+            last_applied_ok_unix: success,
             last_attempt: attempt.map(|(at, outcome)| StageAttempt {
-                finished_at_unix: at,
-                apply: true,
+                started_at_unix: at,
+                finished_at_unix: outcome.map(|_| at),
                 outcome,
-                blocked: Vec::new(),
-                destination_health: None,
-                consecutive_blocked: 0,
-                candidates: None,
-                candidate_bytes: None,
+                ..StageAttempt::default()
             }),
             ..StageRecord::default()
         })
@@ -437,69 +519,160 @@ mod tests {
         assert_eq!(parse(""), crate::destdiag::DEFAULT_STAGE_CAP_BYTES);
     }
 
-    fn unit(words: &[&str]) -> WeeklyUnit {
+    fn unit(words: &[&str], activity: UnitActivity) -> WeeklyUnit {
         let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
-        WeeklyUnit::from_command_tokens("u", &words)
+        WeeklyUnit::from_command_tokens("u", &words, activity)
+    }
+
+    fn ask(
+        choice: Option<StageReclaimChoice>,
+        covered: bool,
+        id: &str,
+        units: &[WeeklyUnit],
+    ) -> EffectivePolicy {
+        effective(PolicyInputs {
+            stage_error: None,
+            choice,
+            covered,
+            id,
+            units,
+            scheduler_readable: true,
+        })
+    }
+
+    fn undecided(why: UndecidedWhy) -> EffectivePolicy {
+        EffectivePolicy::Undecided { why }
     }
 
     #[test]
-    fn the_effective_policy_has_four_answers() {
-        use EffectivePolicy::*;
+    fn a_written_answer_covers_only_the_stage_the_table_names() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap().to_string();
-        let id = stage_id(dir.path()).unwrap();
-        let weekly = unit(&["reclaim-stage", "--stage", &path, "--apply"]);
-        let dry = unit(&["reclaim-stage", &format!("--stage={path}")]);
-        let other = unit(&["--stage", "/nowhere/else", "--apply"]);
-        let why = |why| Undecided { why };
-        let auto = Some(StageReclaimChoice::Auto);
-        let off = Some(StageReclaimChoice::Off);
-        let one = std::slice::from_ref::<WeeklyUnit>;
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let (ida, idb) = (stage_id(&a).unwrap(), stage_id(&b).unwrap());
+        let config: Config = toml::from_str(&format!(
+            "[stage]\npath = \"{}\"\nreclaim = \"auto\"\n",
+            a.display()
+        ))
+        .unwrap();
+        assert!(config_covers_stage(&config, &ida));
+        assert!(!config_covers_stage(&config, &idb));
+        let host_only: Config = toml::from_str(&format!(
+            "[stage]\nreclaim = \"auto\"\n[native_host]\nstage = \"{}\"\n",
+            a.display()
+        ))
+        .unwrap();
+        assert!(!config_covers_stage(&host_only, &ida));
 
-        assert_eq!(effective(off, true, &id, one(&weekly), true), Off);
-        assert_eq!(effective(off, false, &id, &[], false), Off);
+        let weekly = unit(
+            &["--stage", b.to_str().unwrap(), "--apply"],
+            UnitActivity::Active,
+        );
+        for choice in [StageReclaimChoice::Auto, StageReclaimChoice::Off] {
+            assert_eq!(
+                ask(Some(choice), false, &idb, std::slice::from_ref(&weekly)),
+                undecided(UndecidedWhy::ConfigDoesNotNameThisStage)
+            );
+        }
         assert_eq!(
-            effective(auto, true, &id, &[], false),
-            Auto {
+            ask(Some(StageReclaimChoice::Auto), true, &ida, &[]),
+            EffectivePolicy::Auto {
                 source: AutoSource::Config
             }
         );
+    }
+
+    #[test]
+    fn a_stage_error_is_invalid_whatever_else_says_auto() {
+        let got = effective(PolicyInputs {
+            stage_error: Some("`stage.x`: unknown"),
+            choice: Some(StageReclaimChoice::Auto),
+            covered: true,
+            id: "i",
+            units: &[],
+            scheduler_readable: true,
+        });
+        assert!(matches!(got, EffectivePolicy::Invalid { .. }), "{got:?}");
+    }
+
+    #[test]
+    fn a_weekly_unit_counts_only_when_active_applying_and_for_this_stage() {
+        use UnitActivity::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let id = stage_id(dir.path()).unwrap();
+        let words = ["reclaim-stage", "--stage", &path, "--apply"];
+        let one = |unit: WeeklyUnit| ask(None, false, &id, &[unit]);
+        let auto = |unit_has_overrides| EffectivePolicy::Auto {
+            source: AutoSource::WeeklyTimer { unit_has_overrides },
+        };
+
+        assert_eq!(one(unit(&words, Active)), auto(false));
         assert_eq!(
-            effective(None, true, &id, one(&weekly), true),
-            Auto {
-                source: AutoSource::WeeklyTimer
-            }
+            one(unit(&words, Inactive)),
+            undecided(UndecidedWhy::UnitNotActive)
         );
         assert_eq!(
-            effective(None, true, &id, &[], true),
-            why(UndecidedWhy::NoWeeklyUnit)
+            one(unit(&words, Unknown)),
+            undecided(UndecidedWhy::UnitActivityUnknown)
         );
         assert_eq!(
-            effective(None, true, &id, one(&other), true),
-            why(UndecidedWhy::UnitNamesAnotherStage)
+            one(unit(&[&format!("--stage={path}")], Active)),
+            undecided(UndecidedWhy::UnitDoesNotApply)
         );
         assert_eq!(
-            effective(None, true, &id, one(&dry), true),
-            why(UndecidedWhy::UnitDoesNotApply)
+            one(unit(&["--stage", "/nowhere/else", "--apply"], Active)),
+            undecided(UndecidedWhy::UnitNamesAnotherStage)
         );
         assert_eq!(
-            effective(None, true, &id, one(&weekly), false),
-            why(UndecidedWhy::SchedulerUnreadable)
+            ask(None, false, &id, &[]),
+            undecided(UndecidedWhy::NoWeeklyUnit)
         );
+        for flag in OVERRIDE_FLAGS {
+            let mut with = words.to_vec();
+            with.extend([flag, "v"]);
+            let parsed = unit(&with, Active);
+            assert_eq!(parsed.overrides, [flag]);
+            assert_eq!(one(parsed), auto(true));
+        }
         assert_eq!(
-            effective(auto, false, &id, &[], true),
-            why(UndecidedWhy::ConfigNamesAnotherStage)
+            effective(PolicyInputs {
+                stage_error: None,
+                choice: None,
+                covered: false,
+                id: &id,
+                units: &[unit(&words, Active)],
+                scheduler_readable: false,
+            }),
+            undecided(UndecidedWhy::SchedulerUnreadable)
         );
+    }
+
+    #[test]
+    fn a_broken_table_keeps_its_path_and_a_bad_path_names_no_stage() {
+        let config = Config {
+            stage_error: Some("x".to_string()),
+            stage_error_path: Some("/a".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(configured_stage(&config).unwrap().path, Path::new("/a"));
+        let mut config: Config = toml::from_str("[native_host]\nstage = \"/b\"\n").unwrap();
+        config.stage_path_bad = true;
+        assert!(configured_stage(&config).is_none());
     }
 
     #[test]
     fn the_v2_record_goes_to_the_weekly_stage_else_the_configured_one() {
         let dir = tempfile::tempdir().unwrap();
         let id = stage_id(dir.path()).unwrap();
-        let weekly = unit(&["--stage", dir.path().to_str().unwrap()]);
+        let weekly = unit(
+            &["--stage", dir.path().to_str().unwrap()],
+            UnitActivity::Inactive,
+        );
         assert_eq!(legacy_owner(&[weekly], Some("cfg")), Some(id));
         assert_eq!(legacy_owner(&[], Some("cfg")), Some("cfg".to_string()));
-        let gone = unit(&["--stage", "/nowhere/else"]);
+        let gone = unit(&["--stage", "/nowhere/else"], UnitActivity::Active);
         assert_eq!(legacy_owner(&[gone], Some("cfg")), None);
     }
 
@@ -519,17 +692,15 @@ mod tests {
 
     #[test]
     fn the_interval_counts_from_success_and_failures_retry_after_a_day() {
-        let ok = record(Some(T - 99 * DAY), Some(T), Some((T, StageOutcome::Ok)));
+        use StageOutcome::*;
+        let ok = record(Some(T - 99 * DAY), Some(T), Some((T, Some(Ok))));
         assert_eq!(
             due(T + DAY, &ok, None, 7),
             Due::NotBefore(T + 7 * DAY, NotBeforeReason::Interval)
         );
         assert_eq!(due(T + 7 * DAY, &ok, None, 7), Due::Now);
-        for outcome in [
-            StageOutcome::Blocked,
-            StageOutcome::Refused,
-            StageOutcome::Deferred,
-        ] {
+        // `None` is an attempt that started and never finished.
+        for outcome in [Some(Blocked), Some(Refused), None] {
             let failed = record(None, Some(T), Some((T + 7 * DAY, outcome)));
             assert_eq!(
                 due(T + 7 * DAY + 1, &failed, None, 7),
@@ -537,8 +708,10 @@ mod tests {
             );
             assert_eq!(due(T + 8 * DAY, &failed, None, 7), Due::Now);
         }
+        let deferred = record(None, Some(T), Some((T + 7 * DAY, Some(Deferred))));
+        assert_eq!(due(T + 7 * DAY + 1, &deferred, None, 7), Due::Now);
         // A failure shortly after a success does not pull the next run forward.
-        let early = record(None, Some(T), Some((T + DAY, StageOutcome::Blocked)));
+        let early = record(None, Some(T), Some((T + DAY, Some(Blocked))));
         assert_eq!(
             due(T + 3 * DAY, &early, None, 7),
             Due::NotBefore(T + 7 * DAY, NotBeforeReason::Interval)
@@ -558,7 +731,7 @@ mod tests {
             record(
                 Some(T - 99 * DAY),
                 Some(T - 99 * DAY),
-                Some((T + 30 * DAY, StageOutcome::Ok)),
+                Some((T + 30 * DAY, Some(StageOutcome::Ok))),
             ),
         ] {
             assert_eq!(due(T, &future, None, 7), Due::ClockUnusable);
