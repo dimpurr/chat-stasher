@@ -660,7 +660,10 @@ multiTest('(b) only one install backfills a platform at a time: the second makes
 
   // Release A: its tick finishes and gives the lease back.
   gate.release();
-  await tickAfter(a, firedAtA);
+  // The same wake goes on to the Dot job, which keeps the platform's gap between
+  // requests (20-45 s after the body) before it asks for the Dot list, and the
+  // tick record is written after that.
+  await tickAfter(a, firedAtA, 90_000);
   expect(logA.list).toEqual([LIST_PATH]);
   expect(logA.detail).toEqual([API_PATH]);
   expect(logA.detailHeaders).toEqual([ACCOUNT_ID_FIXTURE]);
