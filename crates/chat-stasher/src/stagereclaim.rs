@@ -528,8 +528,13 @@ pub fn reclaim_stage_with(
     // must-prove set blocks the whole reclaim: nothing at all can be proven
     // against it (an unconsultable destination is *unproven*, never "does
     // not have it" nor "has it").
-    type Consulted<'a> = (&'a NamedStore, HeldSessions, BTreeMap<String, String>);
+    type Consulted<'a> = (&'a NamedStore, HeldSessions, ProofSnapshots);
     let mut ready: Vec<Consulted> = Vec::new();
+    let wanted: BTreeSet<(String, String)> = report
+        .candidates
+        .iter()
+        .map(|c| (c.machine.clone(), c.session_id.clone()))
+        .collect();
     for dest in must_prove {
         let mk = match store::load_key_file(&dest.cfg) {
             Ok(mk) => mk,
@@ -547,7 +552,7 @@ pub fn reclaim_stage_with(
                 continue;
             }
         };
-        match consult_destination(dest, &mk) {
+        match consult_destination(dest, &mk, &wanted) {
             DestinationRead::Ready(map, snapshots) => ready.push((dest, map, snapshots)),
             DestinationRead::Unreachable { kind, error } => report.blocked.push(Blocked {
                 destination: dest.name.clone(),
@@ -679,7 +684,7 @@ pub fn reclaim_stage_with(
         for cand in &report.candidates {
             let covered = copy_on_disk
                 && snapshots
-                    .get(cand.machine.as_str())
+                    .get(&(cand.machine.clone(), cand.session_id.clone()))
                     .is_some_and(|snapshot_id| {
                         crate::mirrorstate::snapshot_covered(
                             &holdback.state,
@@ -982,6 +987,7 @@ pub fn reclaim_stage_locked(request: LockedRequest<'_>) -> Result<LockedRun, Not
             }
         }
     };
+    let proof_started = std::time::Instant::now();
     let report = reclaim_stage_with(
         stage,
         destinations,
@@ -1008,6 +1014,7 @@ pub fn reclaim_stage_locked(request: LockedRequest<'_>) -> Result<LockedRun, Not
         let result = StageResult {
             apply,
             finished_at_unix: clock(),
+            duration_ms: u64::try_from(proof_started.elapsed().as_millis()).ok(),
             outcome,
             blocked: survey.map_or_else(Vec::new, |r| blocks_as_state(&r.blocked)),
             destination_health: Some(destination_states_as_state(destinations)),
@@ -1061,16 +1068,19 @@ fn same_sequences(archived: &BTreeSet<Option<u64>>, staged: Option<&BTreeSet<u64
     })
 }
 
+/// Per session, the snapshot its proof was read from.
+type ProofSnapshots = BTreeMap<(String, String), String>;
+
 /// How a destination answered the consult. The unreachable arm carries the
 /// classifier's verdict ([`crate::remote_err::RemoteErrorKind`]) beside the
 /// raw chain, so the report can say which failure it was while the original
 /// text stays whole (SG-1 C3).
 enum DestinationRead {
-    /// The per-session digest map, plus each machine's newest snapshot id —
+    /// The per-session digest map, plus each session's snapshot id —
     /// the snapshot the proof came from, which is what the mirror leg must
     /// find coverage for (ADR-060 D6(ii): the proof's snapshot, named by the
     /// destination's own answer, never by a local cursor).
-    Ready(HeldSessions, BTreeMap<String, String>),
+    Ready(HeldSessions, ProofSnapshots),
     Unreachable {
         kind: Option<crate::remote_err::RemoteErrorKind>,
         error: String,
@@ -1078,20 +1088,24 @@ enum DestinationRead {
     PartialRead(String),
 }
 
-/// Ask one destination for the digest triple of every session it holds. The
-/// answer comes from the archive itself (`read_latest_per_machine`, newest snapshot
-/// per machine), never from a local cursor. A read that did not finish is a
-/// `PartialRead` — its absences prove nothing.
+/// Ask one destination for the digest triple of the sessions this run would
+/// delete. The answer comes from the archive itself
+/// ([`BackupStore::read_latest_wanted`], the newest snapshot per host), never
+/// from a local cursor. A read that did not finish is a `PartialRead` — its
+/// absences prove nothing.
 ///
 /// Note on latest snapshot sufficiency (ADR-021 Decision 1 / Task 6):
 /// Reclaim candidates are all present in the stage right now (only sessions with
 /// un-reclaimed bodies in the stage are candidates). Therefore, if a candidate
 /// has been pushed to a destination, it is guaranteed to be present in that
-/// destination's newest snapshot. Consulting older snapshots is unnecessary for
-/// un-reclaimed stage candidates and would add redundant tree walks.
-fn consult_destination(dest: &NamedStore, mk: &MasterKey) -> DestinationRead {
+/// destination's newest snapshot.
+fn consult_destination(
+    dest: &NamedStore,
+    mk: &MasterKey,
+    wanted: &BTreeSet<(String, String)>,
+) -> DestinationRead {
     let store = BackupStore::for_metadata_query(dest.cfg.clone());
-    let report = match store.read_latest_per_machine(mk) {
+    let report = match store.read_latest_wanted(mk, wanted, &dest.name) {
         Ok(r) => r,
         Err(e) => {
             let error = format!("{e:#}");
@@ -1101,32 +1115,29 @@ fn consult_destination(dest: &NamedStore, mk: &MasterKey) -> DestinationRead {
             };
         }
     };
-    if !report.complete() {
+    if !report.warnings.is_empty() {
         return DestinationRead::PartialRead(report.warnings.join("; "));
     }
     let mut map = BTreeMap::new();
-    let mut snapshots: BTreeMap<String, String> = BTreeMap::new();
-    for machine in &report.machines {
-        for session in &machine.sessions {
-            map.insert(
-                (session.machine.clone(), session.session_id.clone()),
-                (
-                    Candidate {
-                        machine: session.machine.clone(),
-                        session_id: session.session_id.clone(),
-                        shard_count: session.shard_count,
-                        concat_bytes: session.concat_bytes,
-                        sha256: session.sha256.clone(),
-                    },
-                    session.shard_sequences.iter().copied().collect(),
-                ),
-            );
-            // The proof's snapshot for this machine: the newest snapshot
-            // the consult read the session's bytes out of. Keyed by the
-            // session's own machine name (the snapshot's hostname equals it
-            // for our pushes, but the path is the fact both sides share).
-            snapshots.insert(session.machine.clone(), machine.snapshot_id.clone());
-        }
+    let mut snapshots = BTreeMap::new();
+    for session in report.sessions {
+        let key = (session.machine.clone(), session.session_id.clone());
+        // The proof's snapshot for this session: the one its bytes were read
+        // out of, which is what the mirror leg must find covered.
+        snapshots.insert(key.clone(), session.snapshot_id);
+        map.insert(
+            key,
+            (
+                Candidate {
+                    machine: session.machine,
+                    session_id: session.session_id,
+                    shard_count: session.shard_count,
+                    concat_bytes: session.concat_bytes,
+                    sha256: session.sha256,
+                },
+                session.shard_sequences.into_iter().collect(),
+            ),
+        );
     }
     DestinationRead::Ready(map, snapshots)
 }

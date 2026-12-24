@@ -269,6 +269,10 @@ pub struct StageAttempt {
     pub started_at_unix: u64,
     pub finished_at_unix: Option<u64>,
     pub outcome: Option<StageOutcome>,
+    /// How long the attempt took, by a clock that does not jump. Absent for
+    /// one that never finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     #[serde(default)]
     pub blocked: Vec<ReclaimBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +291,7 @@ pub struct StageResult {
     pub apply: bool,
     pub finished_at_unix: u64,
     pub outcome: StageOutcome,
+    pub duration_ms: Option<u64>,
     pub blocked: Vec<ReclaimBlock>,
     pub destination_health: Option<Vec<ReclaimDestinationHealth>>,
     pub candidates: Option<usize>,
@@ -390,6 +395,7 @@ fn inherited(attempt: &ReclaimAttempt) -> StageRecord {
             started_at_unix: attempt.finished_at_unix,
             finished_at_unix: Some(attempt.finished_at_unix),
             outcome: Some(attempt.outcome.into()),
+            duration_ms: None,
             blocked: attempt.blocked.clone(),
             destination_health: attempt.destination_health.clone(),
             candidates: attempt.candidates,
@@ -480,6 +486,7 @@ pub fn record_finished(
                 started_at_unix,
                 finished_at_unix: Some(result.finished_at_unix),
                 outcome: Some(result.outcome),
+                duration_ms: result.duration_ms,
                 blocked: result.blocked.clone(),
                 destination_health: result.destination_health.clone(),
                 candidates: result.candidates,
@@ -899,6 +906,7 @@ mod tests {
             apply,
             finished_at_unix: at,
             outcome,
+            duration_ms: None,
             blocked: Vec::new(),
             destination_health: None,
             candidates: None,

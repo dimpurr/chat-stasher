@@ -6088,6 +6088,7 @@ mod tests {
                     apply: true,
                     finished_at_unix: at,
                     outcome,
+                    duration_ms: None,
                     blocked: kind
                         .map(|kind| reclaimstate::ReclaimBlock {
                             destination: "r2".to_string(),

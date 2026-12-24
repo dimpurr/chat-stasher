@@ -590,6 +590,8 @@ impl BackupStore {
         // observed as the remote's own ciphertext. `rustic_backend` hands back
         // `Arc<dyn WriteBackend>`, so this needs no fork: the wrapper delegates
         // every non-body operation unchanged.
+        #[cfg(test)]
+        let backends = crate::proofread::tests::slow(backends);
         let Some(cache) = &self.body_cache else {
             return Ok(backends);
         };
@@ -4770,4 +4772,47 @@ mod atomic_fs_tests {
         // opendal:fs without a root has nowhere to publish: not covered.
         assert_eq!(scheme(&cfg("opendal:fs", &[])), None);
     }
+}
+
+/// One wanted session directory: its name, the path it was found at and its
+/// node.
+pub(crate) type SessionDir = (String, PathBuf, rustic_core::repofile::Node);
+
+/// The directories of the `wanted` sessions of one machine partition in one
+/// snapshot, found by tree lookups alone: nothing below a session and nothing
+/// of any other session is listed. `Ok(None)` when the stage is not the
+/// writer's layout, as in [`fast_directed_entries`].
+pub(crate) fn wanted_session_dirs<S: rustic_core::IndexedFull>(
+    repo: &Repository<S>,
+    snap: &SnapshotFile,
+    root: &rustic_core::repofile::Node,
+    machine: &str,
+    wanted: &BTreeSet<&str>,
+) -> anyhow::Result<Option<Vec<SessionDir>>> {
+    let unknown = |what: &str| what.to_string();
+    let Some(stages) = stage_dir_nodes(repo, snap, root, &unknown)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for (rel, stage) in stages {
+        let Some(sessions) = stage_sessions_dir(repo, &stage, &unknown)? else {
+            return Ok(None);
+        };
+        let Some(id) = tree_child(repo, &sessions, machine.as_ref(), &unknown)?
+            .and_then(|machine_dir| machine_dir.subtree)
+        else {
+            continue;
+        };
+        let tree = repo.get_tree(&id).context("tree walk")?;
+        for node in tree.nodes {
+            let Some(name) = node.name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if node.node_type == NodeType::Dir && wanted.contains(name.as_str()) {
+                let base = rel.join(SESSIONS_DIR).join(machine).join(&name);
+                out.push((name, base, node));
+            }
+        }
+    }
+    Ok(Some(out))
 }

@@ -1653,7 +1653,7 @@ pub(crate) fn is_provenance_path(path: &Path, machine: &str) -> bool {
         && parts[parts.len() - 1] == "provenance-v1.jsonl"
 }
 
-fn store_seq_of(name: &str) -> u64 {
+pub(crate) fn store_seq_of(name: &str) -> u64 {
     crate::store::parse_shard_seq(name).unwrap_or(u64::MAX)
 }
 

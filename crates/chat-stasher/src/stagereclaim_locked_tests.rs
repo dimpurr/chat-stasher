@@ -244,6 +244,7 @@ fn a_stage_in_use_defers_and_the_next_run_reclaims() {
     );
     drop(writer);
     assert_eq!(rig.run().unwrap().outcome, StageOutcome::Ok);
+    assert!(rig.record().last_attempt.unwrap().duration_ms.is_some());
     assert_eq!(rig.shards(), 0);
 }
 
