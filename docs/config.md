@@ -102,6 +102,27 @@ codex = ["~/path/to/another-codex-home"]
 - The list does not turn a tool on: it still needs `"on"` under `[sources]` (or a `[harness_roots]` path).
 - Supported for tools whose registry entry names a home variable and keeps one file per session (Codex is the tested case). For any other tool the entry is reported as unknown, not ignored.
 
+## `[stage]`
+
+Where the stage is, and whether backup runs may clean it up. See [schedule.md](schedule.md#cleaning-up-the-stage).
+
+```toml
+[stage]
+path = "~/stash/chat-stasher/stage"
+reclaim = "auto"
+# reclaim_every_days = 7
+# warn_over = "10GiB"
+```
+
+| Key | Meaning |
+|---|---|
+| `path` | The stage. `--stage` on a command wins over it, and it wins over `[native_host] stage`. `status` reports it when the two keys name different directories. |
+| `reclaim` | `auto`: after a backup run, remove staged session bodies the archive is proven to hold. `off`: keep them. Absent: an installed weekly reclaim job for this stage keeps working; otherwise nothing is deleted and `status` asks you to answer. `chat-stasher stage reclaim auto\|off` writes it. |
+| `reclaim_every_days` | Days between automatic clean-ups, 1 to 90. Default 7. |
+| `warn_over` | Stage size alarm. It never stops or forces anything. Wins over `[reclaim] stage_cap_bytes`. Default 10 GiB. |
+
+An unknown key or value here stops the clean-up and is shown as an error on every surface. The backup still runs.
+
 ## `[destinations.<name>]`
 
 One table per place a copy of your archive lives. Each is a **full copy with its own key**, never a share of one. Setup for each kind is in [destinations.md](destinations.md).
@@ -315,7 +336,7 @@ it.
 | Local archive and key | `~/.local/share/chat-stasher/repo`, `masterkey.json` | **No.** This is your archive. |
 | Machine identity | `~/.local/share/chat-stasher/machine-identity` | No. A new one starts a new partition. |
 | Collection state | `~/.local/share/chat-stasher/state/` | Not recommended. |
-| Stage | the folder you chose | Only through `reclaim-stage`. |
+| Stage | the folder you chose | Only through a reclaim: automatic under `[stage]`, or `reclaim-stage`. |
 | Mirror copy | `~/.local/share/chat-stasher/mirror/<name>/`, one per mirrored destination | Yes — it is a re-downloadable copy; deleting it stops nothing else, the next sync round refills it. Holds ciphertext only, but it does include the mirrored destination's `keys/` directory on the same volume. |
 | Mirror records | `~/.local/share/chat-stasher/state/mirror-state.json`, `…/mirror-progress.json` | Not recommended. Coverage answers come from these. |
 | Metadata cache | the platform cache folder, under `rustic` | Yes. |

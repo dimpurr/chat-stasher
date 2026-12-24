@@ -165,7 +165,7 @@ On Linux, use `--format systemd --output ~/.config/systemd/user/`. Without `--ou
 
 The timer template names the binary by **absolute path**, taken from the running executable. A path inside `target/` is rejected, and `--binary <path>` states one instead — which is why the copy the installer puts outside `target/` is the one a timer should point at.
 
-There is a second unit: `--unit reclaim-stage` renders the weekly stage clean-up rather than the hourly archive, and it is a different cadence with a different job. Do not offer it as a substitute for the hourly one.
+The stage needs no second timer. Backup runs clean it up under `[stage] reclaim` in the config: `setup` writes `auto` on a fresh install, and nothing is deleted until seven days later and only after the archive proof. On an upgraded machine where `status` says the setting is undecided, ask the user before running `chat-stasher stage reclaim auto` or `off`: `auto` lets backup runs delete local copies.
 
 The next run is reported where the scheduler itself can answer it, and otherwise the report says why there is no time to give — a launchd interval job, for instance, has no next fire time to give, and the report says so. The field is `schedule.next_run` in the `setup` object and `local.schedule.next_run` in `status --json`; empty it comes with a `next_run_note` (`setup`) or `next_run_why` (`status`). A cadence is never printed as a timestamp, so do not turn one into a timestamp yourself.
 

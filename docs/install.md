@@ -207,7 +207,7 @@ Uninstalling the tool never deletes your archive. Remove the archive yourself on
 
 | To remove | Do this |
 |---|---|
-| The hourly timer (macOS) | `launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.chat-stasher.run-once.plist`, then delete the file. Do the same for `com.chat-stasher.reclaim-stage.plist` if you installed it. |
+| The hourly timer (macOS) | `launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.chat-stasher.run-once.plist`, then delete the file. Do the same for `com.chat-stasher.reclaim-stage.plist` if you have one. |
 | The hourly timer (Linux) | `systemctl --user disable --now` the chat-stasher timer, then delete its unit files. |
 | The extension, in one profile | Remove it on that profile's own `chrome://extensions` page. Every other profile and every other browser keeps its copy and keeps delivering. ⚠️ This also deletes any captures that profile had not yet delivered, so read the next section first if you are not sure. |
 | The extension, everywhere | Repeat the row above in every profile where you installed it. |

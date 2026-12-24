@@ -15,6 +15,7 @@ under its own heading below.
 
 #### Added
 
+- **Backup runs clean up the stage (ADR-067).** One `[stage]` table says where the stage is and whether it may be reclaimed, and `run-once` does it; there is no second timer to install. A fresh `setup` writes `reclaim = "auto"`; the first deletion comes seven days later, then weekly. Nothing is deleted without the proof that the archive holds the same bytes, and never when no healthy destination is off the stage's disk. **If you upgraded:** a loaded weekly reclaim job for the stage keeps it `auto` and is replaced by the setting after the first clean-up a backup run completes; without that job the setting is undecided, nothing is deleted, and `status` asks for `chat-stasher stage reclaim auto` or `off`. `status`, `doctor`, the menu bar app and `status --json` show the setting, last and next clean-up, stage size, and a destination a clean-up skipped that is owed a `dest-init`.
 - **Every pass runs against a time budget (ISSUE-008 ②, W1084).** `run-once` measures
   each round against an explicit budget — the scheduling interval it is scheduled at,
   or `run_budget_secs` when the machine wants a different line — and records it in

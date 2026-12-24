@@ -162,18 +162,44 @@ A successful pass ends with `result: COMPLETED` (a new snapshot) or `result: NOO
 
 A pass that runs more than 50% over its time budget (strictly past 150% of it — the interval, or `run_budget_secs` when set) writes a WARN line to the error half of this log, so a cost problem shows up where errors live without anyone grepping the phase summary: `[run-once] WARN: this pass overran its time budget: took N ms against a budget of M ms (P% of the budget, past the warn line at 150%); largest phase <name> at K ms`. The largest-phase attribution names the harness inside `collect` when collect was the slow one, because "collect" alone is a sum across sources. The line carries durations and phase names only — nothing it prints can identify a session.
 
-## The weekly stage clean-up (optional)
+## Cleaning up the stage
 
-The stage keeps a full local copy of everything it has sealed, so it only grows. A second, optional timer removes staged copies once **every** declared destination proves it holds those exact bytes:
+The stage keeps a local copy of what it has sealed. Backup runs clean it up themselves: there is no second timer to install.
 
-```sh
-chat-stasher reclaim-stage --stage ~/stash/chat-stasher/stage           # dry run: shows what it would remove
-chat-stasher schedule install --unit reclaim-stage --stage ~/stash/chat-stasher/stage
+One setting decides it, in the config:
+
+```toml
+[stage]
+path = "~/stash/chat-stasher/stage"
+reclaim = "auto"   # or "off"
 ```
 
-It runs weekly, on Sunday at 03:17 local time on macOS, and around then on Linux (with up to 15 minutes of random delay). It is one timer for all destinations, so it takes no `--destination`. If any destination cannot be reached or does not hold a session, nothing is removed that week. The reason is in its log (on macOS, `reclaim-stage.log` and `reclaim-stage.err.log` append across runs; on Linux, the journal for `chat-stasher-reclaim-stage.service`), and it is also what `chat-stasher status` and `doctor` report: a blocked clean-up names the destination it waits for and how much it holds back, and the menu bar app posts a system notification once it has been blocked twice in a row. `schedule install --unit reclaim-stage` warns on the spot when a declared destination is pushed by no installed hourly timer — a destination that never receives pushes keeps the clean-up blocked for the whole machine.
+- `chat-stasher setup` writes `auto` on a fresh install. `setup --no-stage-reclaim` writes `off`.
+- With `auto`, the first clean-up comes **seven days** after a backup run first sees the setting, then every seven days (`reclaim_every_days`). Nothing is deleted on the day you switch it on.
+- A staged session is removed only when **every destination that has to prove it** holds exactly those bytes in the archive. A destination that is lagging or was never pushed is not asked, and at least one must answer. If one that has to answer cannot, nothing is removed. At least one of them must be off the disk that holds the stage.
+- A clean-up never changes the backup's result or exit code. If it is blocked or fails, it tries again a day later.
 
-Run the dry run by hand first, so you see what it would do. Reinstall an existing macOS reclaim schedule to replace older templates that emptied logs over 5 MB.
+`chat-stasher status` and `doctor` show the setting, where it comes from, the last clean-up, the next due date and the stage size.
+
+### If you upgraded
+
+| Your machine | What happens |
+|---|---|
+| The weekly job from an earlier version is installed for this stage, loaded, and runs `--apply` | Treated as `auto`. After the first clean-up a backup run completes itself, it writes `[stage]` and removes the weekly job. A job with its own `--repo`, `--key-file`, `--connections` or `--option` is left in place. |
+| No weekly job | **Undecided.** Nothing is deleted, however large the stage grows, and `status` says so. Answer once: `chat-stasher stage reclaim auto` or `chat-stasher stage reclaim off`. |
+
+`[stage] reclaim` speaks only for the directory `[stage] path` names. A run with another `--stage` deletes nothing.
+
+### By hand
+
+```sh
+chat-stasher reclaim-stage --stage ~/stash/chat-stasher/stage            # dry run: shows what it would remove
+chat-stasher reclaim-stage --stage ~/stash/chat-stasher/stage --apply    # removes it, after the same proof
+```
+
+`schedule install --unit reclaim-stage` still installs the weekly job, and it is no longer needed.
+
+If an automatic or manual clean-up skipped a destination that was lagging, `status` keeps naming it until `chat-stasher dest-init --destination <name> --stage <stage>` completes. A later ordinary push does not fill the gap.
 
 ## Remove the timer
 

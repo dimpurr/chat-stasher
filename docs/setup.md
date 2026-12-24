@@ -50,6 +50,8 @@ Stage directory [~/stash/chat-stasher/stage]:
 
 Accept the default, or type the folder you made. You can also give it up front with `--stage <folder>`.
 
+On a fresh install the wizard also turns on the stage clean-up: seven days later, and weekly after that, backup runs delete staged bodies the archive is proven to hold. `--no-stage-reclaim` keeps everything. See [schedule.md](schedule.md#cleaning-up-the-stage).
+
 ### 2. The first archive
 
 The wizard runs the archive pass twice and reads the result back:

@@ -52,6 +52,10 @@ chat-stasher verify --destination <name> --level l1   # structure only, cheap
 chat-stasher verify --destination <name> --level l2   # downloads and re-hashes everything
 ```
 
+### Cleaning up the stage
+
+The automatic clean-up of the stage needs at least one destination off the disk that holds the stage (a remote backend, or a folder on another disk). A destination that a clean-up skipped because it was lagging is owed a `dest-init`. See [schedule.md](schedule.md#cleaning-up-the-stage).
+
 ## Cloudflare R2
 
 R2 is S3-compatible object storage. Its free tier covers 10 GB-month of Standard storage, which an archive of text conversations reaches very slowly. [Cloudflare's pricing page](https://developers.cloudflare.com/r2/pricing/) is the authority and its terms change: it said 10 GB-month when this page was checked, on 2026-09-25, against a page last updated 2026-08-07.
