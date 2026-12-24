@@ -852,6 +852,8 @@ pub struct LockedRequest<'a> {
     pub timing: LockTiming,
     /// Asked again once the reclaim lock is held; `false` ends the run.
     pub still_due: Option<&'a dyn Fn(&StageRecordRead) -> bool>,
+    /// The time the record is dated with; the clock's when `None`.
+    pub now_unix: Option<u64>,
 }
 
 /// Why a locked reclaim never began. Nothing was read and nothing deleted.
@@ -905,7 +907,9 @@ pub fn reclaim_stage_locked(request: LockedRequest<'_>) -> Result<LockedRun, Not
         sealed_before,
         timing,
         still_due,
+        now_unix,
     } = request;
+    let clock = || now_unix.unwrap_or_else(unix_now);
     let id = if apply {
         match crate::stagepolicy::stage_id(stage) {
             Ok(id) => Some(id),
@@ -936,7 +940,7 @@ pub fn reclaim_stage_locked(request: LockedRequest<'_>) -> Result<LockedRun, Not
                 return Err(NotStarted::NotDue);
             }
         }
-        crate::reclaimstate::mark_started(state_dir, id, legacy_owner, apply, unix_now())
+        crate::reclaimstate::mark_started(state_dir, id, legacy_owner, apply, clock())
             .map_err(|e| NotStarted::Cannot(format!("the attempt could not be recorded: {e:#}")))?;
     }
     #[cfg(test)]
@@ -1003,7 +1007,7 @@ pub fn reclaim_stage_locked(request: LockedRequest<'_>) -> Result<LockedRun, Not
         let survey = report.as_ref().ok();
         let result = StageResult {
             apply,
-            finished_at_unix: unix_now(),
+            finished_at_unix: clock(),
             outcome,
             blocked: survey.map_or_else(Vec::new, |r| blocks_as_state(&r.blocked)),
             destination_health: Some(destination_states_as_state(destinations)),

@@ -378,6 +378,54 @@ pub enum Due {
 /// With neither, nothing is due: the caller records first-seen and waits.
 /// `deferred` adds no wait, so it is retried on the next pass.
 pub fn due(now: u64, record: &StageRecordRead, first_seen: Option<u64>, every_days: u64) -> Due {
+    let interval = every_days.max(1).saturating_mul(DAY_SECS);
+    due_after(now, record, first_seen, None, interval)
+}
+
+/// How much earlier than its interval a pass acts for a stage whose answer is
+/// the weekly job: the job fires exactly one interval after its own last
+/// success, so without this the pass would never come first and the job would
+/// never be retired.
+const WEEKLY_LEAD_SECS: u64 = DAY_SECS;
+
+/// [`due`] for a stage that is `auto`, by where the answer comes from.
+///
+/// Written in the config, the answer has a clock of its own
+/// ([`crate::reclaimstate::note_auto`]): nothing is due within one interval of
+/// it, whatever was reclaimed before. A clock no run has started yet starts
+/// now.
+pub fn due_for(source: AutoSource, now: u64, record: &StageRecordRead, every_days: u64) -> Due {
+    let interval = every_days.max(1).saturating_mul(DAY_SECS);
+    match (source, record) {
+        (AutoSource::WeeklyTimer { .. }, _) => due_after(
+            now,
+            record,
+            None,
+            None,
+            interval.saturating_sub(WEEKLY_LEAD_SECS),
+        ),
+        (AutoSource::Config, StageRecordRead::Unreadable(_)) => {
+            due_after(now, record, None, None, interval)
+        }
+        (AutoSource::Config, StageRecordRead::Missing) => {
+            due_after(now, record, Some(now), Some(now), interval)
+        }
+        (AutoSource::Config, StageRecordRead::Present(present)) => {
+            let since = present.auto_since_unix.unwrap_or(now);
+            due_after(now, record, Some(since), Some(since), interval)
+        }
+    }
+}
+
+/// `not_before` sets aside a success older than it, so the interval counts from
+/// `first_seen` instead.
+fn due_after(
+    now: u64,
+    record: &StageRecordRead,
+    first_seen: Option<u64>,
+    not_before: Option<u64>,
+    interval: u64,
+) -> Due {
     if now == 0 {
         return Due::ClockUnusable;
     }
@@ -392,11 +440,13 @@ pub fn due(now: u64, record: &StageRecordRead, first_seen: Option<u64>, every_da
         StageRecordRead::Present(record) => Some(record),
     };
     let success = record.and_then(|record| record.last_applied_ok_unix);
+    let ahead_of = success;
+    let success = success.filter(|at| not_before.is_none_or(|floor| *at >= floor));
     let attempt = record.and_then(|record| record.last_attempt.as_ref());
     let first_seen = first_seen.or_else(|| record.and_then(|record| record.first_seen_unix));
     let ahead = now.saturating_add(CLOCK_SKEW_SECS);
     if [
-        success,
+        ahead_of,
         first_seen,
         attempt.map(|a| a.started_at_unix),
         attempt.and_then(|a| a.finished_at_unix),
@@ -407,7 +457,6 @@ pub fn due(now: u64, record: &StageRecordRead, first_seen: Option<u64>, every_da
     {
         return Due::ClockUnusable;
     }
-    let interval = every_days.max(1).saturating_mul(DAY_SECS);
     let (mut at, mut reason) = match success {
         Some(success) => (success.saturating_add(interval), NotBeforeReason::Interval),
         None => (

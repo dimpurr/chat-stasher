@@ -776,6 +776,9 @@ final class StatusTests: XCTestCase {
         let off = try decode("{\(base),\"policy\":{\"kind\":\"stage\",\"policy\":\"off\",\"line\":\"[stage] off\"}}")
         XCTAssertEqual(off.policy?.line, "[stage] off")
         XCTAssertNil(reclaimNotificationPayload(reclaim: off, notifiedStreak: 0, blockedStreakAlarm: 2))
+        // A weekly job still installed is still running: its block is news.
+        let running = try decode("{\(base),\"policy\":{\"policy\":\"off\",\"weekly_job\":true}}")
+        XCTAssertNotNil(reclaimNotificationPayload(reclaim: running, notifiedStreak: 0, blockedStreakAlarm: 2))
     }
 
     /// M2 · A refusal never surveyed the stage, so the hold-back is

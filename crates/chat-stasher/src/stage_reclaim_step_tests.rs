@@ -7,6 +7,7 @@ use super::*;
 use chat_stasher::reclaimstate::{self, StageOutcome, StageRecord, StageRecordRead};
 use chat_stasher::stagelock::{self, LockTiming};
 use chat_stasher::stagepolicy::{stage_id, UnitActivity};
+use chat_stasher::stagereclaim::{self, NamedStore};
 use std::cell::Cell;
 use std::time::SystemTime;
 
@@ -183,6 +184,7 @@ impl Rig {
     fn make_due(&self) -> u64 {
         let now = unix_now_secs().unwrap();
         reclaimstate::note_first_seen(&self.state(), &self.id(), None, now - 30 * DAY).unwrap();
+        reclaimstate::note_auto(&self.state(), &self.id(), None, now - 30 * DAY).unwrap();
         self.pushed_at("a", now - 60);
         now
     }
@@ -255,9 +257,14 @@ fn upgraded_never_installed_the_weekly_unit_many_due_passes_delete_nothing() {
         assert!(line.contains("chat-stasher stage reclaim auto"), "{line}");
     }
     assert_eq!(rig.shards(), 1);
+    let record = rig.record();
     assert_eq!(
-        reclaimstate::load_stage(&rig.state(), &rig.id(), None),
-        StageRecordRead::Missing
+        (
+            record.first_seen_unix,
+            record.auto_since_unix,
+            record.last_attempt
+        ),
+        (None, None, None)
     );
     // The control: the same machine deletes once the answer is `auto`.
     rig.passes(&rig.config("reclaim = 'auto'"), &[], true);
@@ -608,4 +615,130 @@ fn a_panic_in_the_reclaim_step_leaves_the_pass_as_it_was() {
     }
     assert_eq!(outcomes[0], outcomes[1]);
     assert_eq!(outcomes[0].0, chat_stasher::runstate::RunOutcome::Completed);
+}
+
+/// W5 finding 3: what was reclaimed long ago does not make a delete due the
+/// day `auto` is switched back on, also after a hand edit.
+#[test]
+fn switching_auto_back_on_starts_a_whole_interval() {
+    for off in ["reclaim = 'off'", "", "reclaim = 'auto'\nbogus = 1"] {
+        let rig = Rig::new();
+        let now = rig.make_due();
+        rig.step(&rig.config("reclaim = 'auto'"), now);
+        assert_eq!(rig.shards(), 0, "the old answer reclaimed");
+        rig.seal(&rig.stage(), "s-one");
+        rig.push_to("a");
+        let month = now + 30 * DAY;
+        let mut other = rig.config(if off.contains("bogus") { "" } else { off });
+        if off.contains("bogus") {
+            other.stage_error = Some("unknown key".to_string());
+        }
+        rig.pushed_at("a", month - 60);
+        rig.step(&other, month);
+        let auto = rig.config("reclaim = 'auto'");
+        for days in [0, 6] {
+            rig.pushed_at("a", month + days * DAY);
+            let line = rig.step(&auto, month + 1 + days * DAY);
+            assert!(line.contains("switched on"), "{off}: {line}");
+            assert_eq!(rig.shards(), 1, "{off}");
+        }
+        rig.pushed_at("a", month + 8 * DAY);
+        rig.step(&auto, month + 1 + 8 * DAY);
+        assert_eq!(rig.shards(), 0, "{off}");
+    }
+}
+
+/// The weekly job fires every Sunday and run-once every hour, over three
+/// weeks of a simulated clock: the pass comes first, retires the job once,
+/// and no week goes without a reclaim.
+#[test]
+fn a_weekly_job_is_retired_once_and_no_week_is_skipped() {
+    let rig = Rig::new();
+    let installed = Cell::new(true);
+    let retired = Cell::new(0);
+    // The job's last success: it fires again seven days later.
+    let start = unix_now_secs().unwrap();
+    let destinations = |now: u64| {
+        rig.pushed_at("a", now - 60);
+        vec![NamedStore {
+            name: "a".to_string(),
+            cfg: rig.cfg("a"),
+            health: chat_stasher::destdiag::DestinationHealth::Healthy,
+        }]
+    };
+    let timer = |now: u64| {
+        let stage = rig.stage();
+        stagereclaim::reclaim_stage_locked(stagereclaim::LockedRequest {
+            stage: &stage,
+            destinations: &destinations(now),
+            apply: true,
+            mirror: None,
+            state_dir: &rig.state(),
+            legacy_owner: None,
+            sealed_before: None,
+            timing: LockTiming::default(),
+            still_due: None,
+            now_unix: Some(now),
+        })
+        .unwrap()
+    };
+    timer(start);
+    let off = |_: &StoreConfig, _: &Path| true;
+    let retire = |_: &Config, _: &Path, _: &str| {
+        retired.set(retired.get() + 1);
+        installed.set(false);
+        Ok(())
+    };
+    let mut reclaimed_at = Vec::new();
+    for hour in 1..=21 * 24u64 {
+        let now = start + hour * 3600;
+        // Something new to reclaim every day, already pushed.
+        if hour % 24 == 1 {
+            rig.seal(&rig.stage(), "s-one");
+            rig.push_to("a");
+        }
+        let before = rig.shards();
+        // The timer's slot comes before the pass of the same hour.
+        if installed.get() && hour % (7 * 24) == 0 {
+            timer(now);
+        }
+        rig.pushed_at("a", now - 60);
+        let config = if installed.get() {
+            rig.upgraded()
+        } else {
+            rig.config("reclaim = 'auto'")
+        };
+        let units = if installed.get() {
+            vec![rig.unit(&rig.stage(), UnitActivity::Active, &[])]
+        } else {
+            Vec::new()
+        };
+        stage_reclaim_step(
+            &config,
+            &rig.stage(),
+            &ReclaimOverrides::default(),
+            &StageStepEnv {
+                state_dir: rig.state(),
+                data_root: rig.root().join("data"),
+                units,
+                scheduler_readable: true,
+                now_unix: Some(now),
+                off_this_disk: &off,
+                timing: LockTiming::default(),
+                retire_weekly_unit: &retire,
+            },
+        );
+        if before > 0 && rig.shards() == 0 {
+            reclaimed_at.push(hour);
+        }
+    }
+    assert_eq!(retired.get(), 1);
+    assert_eq!(reclaimed_at.len(), 3, "{reclaimed_at:?}");
+    for (week, hour) in reclaimed_at.iter().enumerate() {
+        let week = week as u64;
+        assert!(
+            *hour > week * 7 * 24 && *hour <= (week + 1) * 7 * 24,
+            "{reclaimed_at:?}"
+        );
+    }
 }

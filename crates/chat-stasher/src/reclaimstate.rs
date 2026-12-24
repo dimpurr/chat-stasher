@@ -313,6 +313,14 @@ pub struct StageRecord {
     /// leaves it as it was.
     #[serde(default)]
     pub consecutive_blocked: u32,
+    /// Since when a run has seen `auto` written in the config, without seeing
+    /// another answer in between: the clock of that answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_since_unix: Option<u64>,
+    /// A run has seen an answer other than `auto` and none has seen `auto`
+    /// since.
+    #[serde(default)]
+    pub non_auto_seen: bool,
 }
 
 impl Default for StageRecord {
@@ -324,6 +332,8 @@ impl Default for StageRecord {
             last_applied_ok_unix: None,
             skipped_destinations: BTreeSet::new(),
             consecutive_blocked: 0,
+            auto_since_unix: None,
+            non_auto_seen: false,
         }
     }
 }
@@ -546,9 +556,77 @@ pub fn note_first_seen(
         Unreadable::Refuse,
         |record| {
             seen = *record.first_seen_unix.get_or_insert(now_unix);
+            record.non_auto_seen = false;
         },
     )?;
     Ok(seen)
+}
+
+/// A run saw `auto` written in the config: start that answer's clock at
+/// `at_unix` if it is not running (ADR-067).
+pub fn note_auto(
+    state_dir: &Path,
+    stage_id: &str,
+    legacy_owner: Option<&str>,
+    at_unix: u64,
+) -> anyhow::Result<()> {
+    if let StageRecordRead::Present(record) = load_stage(state_dir, stage_id, legacy_owner) {
+        if record.auto_since_unix.is_some() && !record.non_auto_seen {
+            return Ok(());
+        }
+    }
+    update(
+        state_dir,
+        stage_id,
+        legacy_owner,
+        Unreadable::Refuse,
+        |record| {
+            record.auto_since_unix.get_or_insert(at_unix);
+            record.non_auto_seen = false;
+        },
+    )
+}
+
+/// A run saw an answer other than `auto`: the next `auto` starts its clock
+/// anew, whatever the record says was reclaimed before.
+pub fn note_not_auto(
+    state_dir: &Path,
+    stage_id: &str,
+    legacy_owner: Option<&str>,
+) -> anyhow::Result<()> {
+    if let StageRecordRead::Present(record) = load_stage(state_dir, stage_id, legacy_owner) {
+        if record.auto_since_unix.is_none() && record.non_auto_seen {
+            return Ok(());
+        }
+    }
+    update(
+        state_dir,
+        stage_id,
+        legacy_owner,
+        Unreadable::Refuse,
+        |record| {
+            record.auto_since_unix = None;
+            record.non_auto_seen = true;
+        },
+    )
+}
+
+/// The attempt started last among every stage's record, for a reader that has
+/// no stage to name.
+pub fn latest_stage_attempt(state_dir: &Path) -> Option<StageAttempt> {
+    fs::read_dir(state_dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("reclaim-state-") && name.ends_with(".json")
+        })
+        .filter_map(|entry| fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<StageRecord>(&bytes).ok())
+        .filter(|record| record.version == STAGE_RECORD_VERSION)
+        .filter_map(|record| record.last_attempt)
+        .max_by_key(|attempt| attempt.started_at_unix)
 }
 
 /// What [`update`] does with a record it cannot read.

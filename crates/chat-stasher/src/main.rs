@@ -1341,6 +1341,10 @@ enum Command {
         /// Actually delete the proven shard body. Default: dry run (report only).
         #[arg(long)]
         apply: bool,
+        /// Delete although the config says `[stage] reclaim = "off"` for this
+        /// stage. For one run by hand.
+        #[arg(long, requires = "apply")]
+        even_if_off: bool,
         /// Repository path override (single-destination config only).
         #[arg(long)]
         repo: Option<String>,
@@ -2341,6 +2345,10 @@ fn run() -> ExitCode {
     // which would answer a browser with a usage error on stderr and nothing at
     // all on stdout.
     match nativehost::detect_launch(&std::env::args_os().collect::<Vec<_>>()) {
+        // Deliberately without the shared stage lock (ADR-067 D5): the host
+        // lives as long as the browser keeps it, so holding the lock would
+        // starve every reclaim. What it seals is unproven, so no reclaim
+        // deletes it.
         nativehost::Launch::Host => return nativehost::serve_stdin(),
         nativehost::Launch::Foreign { origin } => {
             eprintln!(
@@ -2815,6 +2823,7 @@ fn run() -> ExitCode {
         Command::ReclaimStage {
             stage,
             apply,
+            even_if_off,
             repo,
             key_file,
             connections,
@@ -2824,6 +2833,7 @@ fn run() -> ExitCode {
             Ok(stage) => cmd_reclaim_stage(
                 &stage,
                 apply,
+                even_if_off,
                 repo,
                 key_file,
                 connections,
@@ -14717,9 +14727,34 @@ fn print_degraded_two_roads(name: &str) {
 /// nothing. With no destination healthy enough to prove at all, nothing is
 /// deleted either (the ≥1 guard). A blocked reclaim deletes nothing and
 /// exits 1.
+/// Why an applied reclaim of `stage` must not run: the config says `off` for
+/// it, or `[stage]` has an error, which is never read as either answer.
+fn reclaim_refused_by_config(config: &Config, stage: &Path, even_if_off: bool) -> Option<String> {
+    use chat_stasher::stagepolicy::{self, EffectivePolicy};
+    // A stage that cannot be identified has nothing to delete from.
+    let id = stagepolicy::stage_id(stage).ok()?;
+    match stagepolicy::effective(stagepolicy::PolicyInputs {
+        stage_error: config.stage_error.as_deref(),
+        choice: config.stage.as_ref().and_then(|stage| stage.reclaim),
+        covered: stagepolicy::config_covers_stage(config, &id),
+        id: &id,
+        units: &[],
+        scheduler_readable: true,
+    }) {
+        EffectivePolicy::Off if !even_if_off => Some(
+            "`[stage] reclaim = \"off\"` for this stage. To delete once by hand add \
+             `--even-if-off`; to switch it on, `chat-stasher stage reclaim auto`"
+                .to_string(),
+        ),
+        EffectivePolicy::Invalid { why } => Some(chat_stasher::destdiag::invalid_stage_words(&why)),
+        _ => None,
+    }
+}
+
 fn cmd_reclaim_stage(
     stage: &PathBuf,
     apply: bool,
+    even_if_off: bool,
     repo: Option<String>,
     key_file: Option<String>,
     connections: Option<usize>,
@@ -14730,6 +14765,12 @@ fn cmd_reclaim_stage(
         Ok(config) => config,
         Err(code) => return code,
     };
+    if apply {
+        if let Some(why) = reclaim_refused_by_config(&config, stage, even_if_off) {
+            println!("[reclaim-stage] RESULT       : REFUSED — {why}; nothing was deleted");
+            return ExitCode::FAILURE;
+        }
+    }
     let multi = !config.destinations.is_empty();
     if multi {
         if repo.is_some() || key_file.is_some() {
@@ -14866,6 +14907,7 @@ fn cmd_reclaim_stage(
         sealed_before: plan.sealed_before,
         timing: chat_stasher::stagelock::LockTiming::default(),
         still_due: None,
+        now_unix: None,
     }) {
         Ok(run) => run,
         Err(refusal) => {
@@ -15347,6 +15389,7 @@ fn stage_reclaim_decide_and_run(
     env: &StageStepEnv<'_>,
 ) -> String {
     use chat_stasher::destdiag;
+    use chat_stasher::reclaimstate;
     use chat_stasher::stagepolicy::{self, AutoSource, Due, EffectivePolicy, NotBeforeReason};
 
     let id = match stagepolicy::stage_id(stage) {
@@ -15362,36 +15405,62 @@ fn stage_reclaim_decide_and_run(
         scheduler_readable: env.scheduler_readable,
     });
     let words = destdiag::policy_words(Some(&policy));
-    let source = match &policy {
-        EffectivePolicy::Auto { source } => *source,
-        EffectivePolicy::Off => return format!("{words}; nothing is deleted"),
-        EffectivePolicy::Undecided { why } => {
-            return format!(
-                "{words} ({}); nothing is deleted — `{}` (or `off`) answers it",
-                destdiag::undecided_words(why),
-                destdiag::stage_answer_command(stage)
-            )
+    let owner = stagepolicy::legacy_owner(&env.units, configured_stage_id(config).as_deref());
+    let owner = owner.as_deref();
+    let said = match &policy {
+        EffectivePolicy::Auto { .. } => None,
+        EffectivePolicy::Off => {
+            let job = env
+                .units
+                .iter()
+                .any(|unit| unit.stage_id.is_none() || unit.stage_id.as_deref() == Some(&id));
+            Some(if job {
+                format!(
+                    "{words}, {}; nothing is deleted — `{}` removes it",
+                    destdiag::WEEKLY_JOB_WHILE_OFF,
+                    destdiag::weekly_job_removal_command(native_scheduler_format())
+                )
+            } else {
+                format!("{words}; nothing is deleted")
+            })
         }
-        EffectivePolicy::Invalid { why } => return destdiag::invalid_stage_words(why),
+        EffectivePolicy::Undecided { why } => Some(format!(
+            "{words} ({}); nothing is deleted — `{}` (or `off`) answers it",
+            destdiag::undecided_words(why),
+            destdiag::stage_answer_command(stage)
+        )),
+        EffectivePolicy::Invalid { why } => Some(destdiag::invalid_stage_words(why)),
+    };
+    if let Some(mut line) = said {
+        // So that switching `auto` on later starts a new interval.
+        if let Err(e) = reclaimstate::note_not_auto(&env.state_dir, &id, owner) {
+            line.push_str(&format!("; this could not be noted: {e:#}"));
+        }
+        return line;
+    }
+    let EffectivePolicy::Auto { source } = policy else {
+        return "nothing is deleted".to_string();
     };
     let Some(now) = env.now_unix else {
         return "the clock is unusable; nothing is deleted".to_string();
     };
-    let owner = stagepolicy::legacy_owner(&env.units, configured_stage_id(config).as_deref());
-    let owner = owner.as_deref();
-    let first_seen =
-        match chat_stasher::reclaimstate::note_first_seen(&env.state_dir, &id, owner, now) {
-            Ok(first_seen) => first_seen,
-            Err(e) => return format!("waiting: {e:#}; nothing is deleted"),
-        };
+    let clock = match source {
+        AutoSource::Config => reclaimstate::note_auto(&env.state_dir, &id, owner, now),
+        AutoSource::WeeklyTimer { .. } => {
+            reclaimstate::note_first_seen(&env.state_dir, &id, owner, now).map(|_| ())
+        }
+    };
+    if let Err(e) = clock {
+        return format!("waiting: {e:#}; nothing is deleted");
+    }
     let every = stagepolicy::reclaim_every_days(config);
-    let record = chat_stasher::reclaimstate::load_stage(&env.state_dir, &id, owner);
-    match stagepolicy::due(now, &record, Some(first_seen), every) {
+    let record = reclaimstate::load_stage(&env.state_dir, &id, owner);
+    match stagepolicy::due_for(source, now, &record, every) {
         Due::Now => {}
         Due::NotBefore(at, reason) => {
             let why = match reason {
                 NotBeforeReason::Interval => "since the last reclaim",
-                NotBeforeReason::FirstSeen => "counted from when this policy was first seen",
+                NotBeforeReason::FirstSeen => "counted from when this policy was switched on",
                 NotBeforeReason::Retry => "retrying after an attempt that did not finish",
                 NotBeforeReason::RecordUnreadable => "the record of this stage is unreadable",
             };
@@ -15442,7 +15511,7 @@ fn stage_reclaim_decide_and_run(
     }
 
     let still_due = |record: &chat_stasher::reclaimstate::StageRecordRead| {
-        stagepolicy::due(now, record, None, every) == Due::Now
+        stagepolicy::due_for(source, now, record, every) == Due::Now
     };
     let run = stagereclaim::reclaim_stage_locked(stagereclaim::LockedRequest {
         stage,
@@ -15454,6 +15523,7 @@ fn stage_reclaim_decide_and_run(
         sealed_before: plan.sealed_before,
         timing: env.timing,
         still_due: Some(&still_due),
+        now_unix: Some(now),
     });
     for dest in &plan.destinations {
         reap_remote(&dest.cfg, false);
@@ -15557,7 +15627,16 @@ fn record_auto_for_stage(config: &Config, stage: &Path, id: &str) -> Result<(), 
         && written.stage.as_ref().and_then(|stage| stage.reclaim) == Some(StageReclaimChoice::Auto)
         && chat_stasher::stagepolicy::config_covers_stage(&written, id);
     if reads_back {
-        Ok(())
+        // The written answer takes over the job's count rather than starting
+        // one of its own.
+        let taken_over = unix_now_secs().ok_or_else(|| "the clock is unusable".to_string())?;
+        chat_stasher::reclaimstate::note_auto(
+            &chat_stasher::collect::default_state_dir(),
+            id,
+            None,
+            taken_over,
+        )
+        .map_err(|e| format!("{e:#}"))
     } else {
         Err("the config did not read back `[stage]`".to_string())
     }
@@ -15637,6 +15716,87 @@ fn reclaim_step_after_pass(stage: &Path, overrides: &ReclaimOverrides) {
     }
 }
 
+/// The directory `[stage] path` names, when it is not `stage`.
+fn stage_table_names_another(config: &Config, stage: &Path) -> Option<PathBuf> {
+    use chat_stasher::stagepolicy::{self, StagePathSource};
+    let configured = stagepolicy::configured_stage(config)
+        .filter(|configured| configured.source == StagePathSource::StageTable)?;
+    let same = configured.path == stage
+        || matches!(
+            (stagepolicy::stage_id(&configured.path), stagepolicy::stage_id(stage)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    (!same).then_some(configured.path)
+}
+
+/// The policy in force for `stage` before an answer is written.
+fn stage_policy_now(
+    config: &Config,
+    stage: &Path,
+) -> Option<chat_stasher::stagepolicy::EffectivePolicy> {
+    use chat_stasher::stagepolicy;
+    let id = stagepolicy::stage_id(stage).ok()?;
+    let (units, scheduler_readable) = read_weekly_units();
+    Some(stagepolicy::effective(stagepolicy::PolicyInputs {
+        stage_error: config.stage_error.as_deref(),
+        choice: config.stage.as_ref().and_then(|stage| stage.reclaim),
+        covered: stagepolicy::config_covers_stage(config, &id),
+        id: &id,
+        units: &units,
+        scheduler_readable,
+    }))
+}
+
+/// Start, restart or stop the clock of a written answer. Switching on counts a
+/// whole interval from now; taking over from the weekly job keeps its count.
+fn restart_stage_clock(
+    config: &Config,
+    stage: &Path,
+    before: Option<chat_stasher::stagepolicy::EffectivePolicy>,
+    choice: StageReclaimChoice,
+) -> Result<(), String> {
+    use chat_stasher::reclaimstate::{self, StageRecordRead};
+    use chat_stasher::stagepolicy::{self, AutoSource, EffectivePolicy};
+    // A stage that does not exist yet has no record to correct.
+    let Ok(id) = stagepolicy::stage_id(stage) else {
+        return Ok(());
+    };
+    let state_dir = chat_stasher::collect::default_state_dir();
+    let (units, _) = read_weekly_units();
+    let owner = stagepolicy::legacy_owner(&units, configured_stage_id(config).as_deref());
+    let owner = owner.as_deref();
+    let failed = |e: anyhow::Error| format!("{e:#}");
+    let now = unix_now_secs().ok_or_else(|| "the clock is unusable".to_string())?;
+    let at = match (choice, before) {
+        (StageReclaimChoice::Off, _) => {
+            return reclaimstate::note_not_auto(&state_dir, &id, owner).map_err(failed)
+        }
+        (
+            StageReclaimChoice::Auto,
+            Some(EffectivePolicy::Auto {
+                source: AutoSource::Config,
+            }),
+        ) => return Ok(()),
+        (
+            StageReclaimChoice::Auto,
+            Some(EffectivePolicy::Auto {
+                source: AutoSource::WeeklyTimer { .. },
+            }),
+        ) => match reclaimstate::load_stage(&state_dir, &id, owner) {
+            StageRecordRead::Present(record) => record
+                .last_applied_ok_unix
+                .or(record.first_seen_unix)
+                .unwrap_or(now),
+            _ => now,
+        },
+        (StageReclaimChoice::Auto, _) => {
+            reclaimstate::note_not_auto(&state_dir, &id, owner).map_err(failed)?;
+            now
+        }
+    };
+    reclaimstate::note_auto(&state_dir, &id, owner, at).map_err(failed)
+}
+
 /// `stage reclaim auto|off` — record the answer for one stage.
 fn cmd_stage_reclaim(choice: StageReclaimChoice, stage: Option<PathBuf>) -> ExitCode {
     let config = match config_or_refuse("stage reclaim") {
@@ -15647,6 +15807,17 @@ fn cmd_stage_reclaim(choice: StageReclaimChoice, stage: Option<PathBuf>) -> Exit
         Ok(stage) => absolute_path(&stage),
         Err(code) => return code,
     };
+    if let Some(other) = stage_table_names_another(&config, &stage) {
+        eprintln!(
+            "stage reclaim: `[stage] path` in {} is {}, not {}: nothing was recorded. To answer \
+             for the other directory, edit `[stage] path` there first",
+            chat_stasher::config::config_path().display(),
+            other.display(),
+            stage.display()
+        );
+        return ExitCode::from(2);
+    }
+    let before = stage_policy_now(&config, &stage);
     let Some(path) = stage.to_str() else {
         eprintln!("stage reclaim: the stage path is not UTF-8");
         return ExitCode::from(2);
@@ -15654,6 +15825,9 @@ fn cmd_stage_reclaim(choice: StageReclaimChoice, stage: Option<PathBuf>) -> Exit
     if let Err(e) = Config::set_stage_policy(path, choice) {
         eprintln!("stage reclaim: nothing was recorded: {e:#}");
         return ExitCode::FAILURE;
+    }
+    if let Err(why) = restart_stage_clock(&config, &stage, before, choice) {
+        eprintln!("stage reclaim: warning: the clock could not be noted: {why}");
     }
     println!(
         "stage reclaim: `[stage] reclaim = \"{}\"` for {path}",
@@ -15666,9 +15840,9 @@ fn cmd_stage_reclaim(choice: StageReclaimChoice, stage: Option<PathBuf>) -> Exit
             chat_stasher::stagepolicy::DEFAULT_RECLAIM_EVERY_DAYS
         ),
         StageReclaimChoice::Off => println!(
-            "stage reclaim: backup runs delete nothing from this stage (an installed weekly \
-             reclaim job still does; remove it with `chat-stasher schedule uninstall --unit \
-             reclaim-stage`)"
+            "stage reclaim: nothing is deleted from this stage; an installed weekly reclaim job \
+             now deletes nothing and fails — remove it with `{}`",
+            chat_stasher::destdiag::weekly_job_removal_command(native_scheduler_format())
         ),
     }
     ExitCode::SUCCESS
@@ -21011,6 +21185,15 @@ fn setup_stage_reclaim(
         return;
     };
     let path = absolute_path(stage);
+    if let Some(other) = stage_table_names_another(config, &path) {
+        eprintln!(
+            "setup: `[stage] path` is {}, so no retention answer was recorded for {}; edit \
+             `[stage] path` to answer for it",
+            other.display(),
+            path.display()
+        );
+        return;
+    }
     let written = path
         .to_str()
         .context("the stage path is not UTF-8")

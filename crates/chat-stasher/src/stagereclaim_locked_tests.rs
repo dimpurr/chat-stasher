@@ -114,6 +114,7 @@ impl Rig {
             sealed_before: None,
             timing: SHORT,
             still_due: None,
+            now_unix: None,
         })
     }
 
@@ -310,6 +311,7 @@ fn a_destination_left_out_is_owed_before_the_first_delete() {
         sealed_before: None,
         timing: SHORT,
         still_due: None,
+        now_unix: None,
     })
     .unwrap();
     tests_support::set_before_session_delete(None);
@@ -439,6 +441,7 @@ fn a_run_no_longer_due_once_it_holds_the_lock_deletes_nothing() {
         sealed_before: None,
         timing: SHORT,
         still_due: Some(&|_| false),
+        now_unix: None,
     });
     assert!(matches!(run, Err(NotStarted::NotDue)));
     assert_eq!(rig.shards(), 2);

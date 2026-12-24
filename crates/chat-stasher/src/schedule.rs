@@ -1294,6 +1294,28 @@ pub fn weekly_units(format: Format, home: &Path, tool: &Path) -> Vec<WeeklyUnit>
         .collect()
 }
 
+/// [`weekly_units`] without asking the scheduler anything: what each unit file
+/// names, for a reader that only needs the stage.
+pub fn weekly_unit_files(format: Format, home: &Path) -> Vec<WeeklyUnit> {
+    let dir = install_dir(format, home);
+    installed_reclaim_units(format, home)
+        .into_iter()
+        .filter_map(|unit| {
+            let text = fs::read_to_string(dir.join(&unit.file)).ok()?;
+            let words = match format {
+                Format::Launchd => launchd_command_words(&text),
+                Format::Systemd => systemd_command_words(&text),
+            }
+            .ok()?;
+            Some(WeeklyUnit::from_command_tokens(
+                &unit.file,
+                &words,
+                UnitActivity::Unknown,
+            ))
+        })
+        .collect()
+}
+
 /// The stages the installed `run-once` units name, in unit order. A unit that
 /// cannot be read or names no absolute stage contributes nothing.
 pub fn run_once_stages(format: Format, home: &Path) -> Vec<PathBuf> {

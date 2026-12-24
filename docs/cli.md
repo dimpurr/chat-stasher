@@ -35,6 +35,7 @@ chat-stasher <command> --help
 | [`index`](#index) | Builds, checks or deletes the local full-text index | Local index |
 | [`cache`](#cache) | Shows or clears the local body cache | Local cache (`clear`) |
 | [`reclaim-stage`](#reclaim-stage) | Removes staged copies every destination proves it holds | Stage (with `--apply`) |
+| [`stage reclaim`](#stage-reclaim) | Says whether backup runs may do that on their own | Config |
 | [`prune-orphans`](#prune-orphans) | Reports the archive packs no index file names | No |
 | [`mirror`](#mirror) | Keeps a byte-exact local copy of one declared destination's repository | Mirror copy under the data directory (see [config.md](config.md#mirror)) |
 | [`install-native-host`](#install-native-host) | Registers the browser host | Browser manifests, config |
@@ -325,10 +326,19 @@ Removes staged copies, but only for sessions that **every** declared destination
 
 | Flag | Meaning |
 |---|---|
-| `--stage <dir>` | Required. |
+| `--stage <dir>` | Defaults to `[stage] path`, then `[native_host] stage`. |
 | `--apply` | Actually remove. Without it, a dry run that removes nothing. |
+| `--even-if-off` | With `--apply`: remove although `[stage] reclaim = "off"` for this stage. |
 
-Exit codes: `0` reclaimable or reclaimed · `1` blocked, nothing removed · `2` usage error.
+Sessions sealed since the last push began are left for next time and counted as `recent`.
+
+Exit codes: `0` reclaimable or reclaimed · `1` blocked, or refused because `[stage]` says `off` or has an error; nothing removed · `2` usage error · `3` not started, or the stage was in use; nothing removed.
+
+### `stage reclaim`
+
+`chat-stasher stage reclaim auto|off [--stage <dir>]` writes the retention answer into [`[stage]`](config.md#stage). With `auto`, backup runs remove proven staged bodies, the first time a full interval after the switch. With `off`, nothing removes them, the weekly job included. A `--stage` that names another directory than `[stage] path` is refused and nothing is written.
+
+Exit codes: `0` recorded · `1` the config could not be written · `2` usage error, or another `[stage] path`.
 
 ### `prune-orphans`
 

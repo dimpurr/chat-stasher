@@ -201,6 +201,7 @@ impl Box_ {
         let id = stage_id(&self.stage()).unwrap();
         fs::remove_file(reclaimstate::stage_record_path(&self.state(), &id)).ok();
         reclaimstate::note_first_seen(&self.state(), &id, None, now() - 30 * DAY).unwrap();
+        reclaimstate::note_auto(&self.state(), &id, None, now() - 30 * DAY).unwrap();
     }
 
     fn install_weekly_unit(&self) -> PathBuf {
@@ -427,10 +428,11 @@ fn a_dry_run_records_nothing_and_a_second_apply_leaves() {
     sandbox.seal("{\"n\":1}");
     sandbox.pass();
     let id = stage_id(&sandbox.stage()).unwrap();
+    let before = reclaimstate::load_stage(&sandbox.state(), &id, None);
     sandbox.run(&["reclaim-stage"]);
     assert_eq!(
         reclaimstate::load_stage(&sandbox.state(), &id, None),
-        StageRecordRead::Missing
+        before
     );
     let held = chat_stasher::stagelock::try_reclaim_lock(&sandbox.state(), &id)
         .unwrap()
@@ -687,6 +689,7 @@ fn a_dest_init_in_progress_defers_a_delete() {
                 poll: Duration::from_millis(20),
             },
             still_due: None,
+            now_unix: None,
         })
         .unwrap()
         .outcome
@@ -721,4 +724,133 @@ fn status_prints_the_stage_line_only_where_there_is_a_stage() {
     fs::write(sandbox.config_file(), "[sources]\n").unwrap();
     let out = sandbox.run(&["status"]);
     assert!(!text(&out).contains("[stage]"), "{}", text(&out));
+}
+
+/// The command the installed weekly unit runs, as the scheduler would.
+fn unit_command(unit: &Path) -> Vec<String> {
+    let text = fs::read_to_string(unit).unwrap();
+    let unescape = |s: &str| {
+        s.replace("&apos;", "'")
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    };
+    if cfg!(target_os = "macos") {
+        let array = text
+            .split_once("<key>ProgramArguments</key>")
+            .unwrap()
+            .1
+            .split_once("</array>")
+            .unwrap()
+            .0;
+        array
+            .split("<string>")
+            .skip(1)
+            .map(|part| unescape(part.split_once("</string>").unwrap().0))
+            .collect()
+    } else {
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))
+            .unwrap();
+        vec!["/bin/sh".to_string(), "-c".to_string(), line.to_string()]
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn off_means_the_weekly_job_deletes_nothing() {
+    let sandbox = Box_::new();
+    sandbox.write_config(Some("reclaim = 'off'"));
+    sandbox.seal("{\"n\":1}");
+    sandbox.pass();
+    // The unit names the binary it was installed with: this one.
+    let bin = sandbox.path("home/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_chat-stasher"), bin.join("chat-stasher"))
+        .unwrap();
+    let unit = sandbox.install_weekly_unit();
+    let command = unit_command(&unit);
+    let run = |extra: &str| {
+        let mut words = command.clone();
+        words.last_mut().unwrap().push_str(extra);
+        let mut child = sandbox.command(&[]);
+        let environment: Vec<_> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned())))
+            .collect();
+        child = Command::new(&words[0]);
+        child.args(&words[1..]).envs(environment);
+        child.output().unwrap()
+    };
+    let out = run("");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("--even-if-off"), "{}", text(&out));
+    assert_eq!(sandbox.shards().len(), 1);
+
+    let status = text(&sandbox.run(&["status"]));
+    assert!(
+        status.contains("off (set in the config), but a weekly job is still installed"),
+        "{status}"
+    );
+    assert!(
+        status.contains("schedule uninstall --unit reclaim-stage"),
+        "{status}"
+    );
+    assert!(sandbox
+        .pass()
+        .contains("but a weekly job is still installed"));
+
+    // By hand, once.
+    let out = run(" --even-if-off");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(sandbox.shards().is_empty(), "{}", text(&out));
+}
+
+#[test]
+fn a_broken_stage_table_stops_an_applied_reclaim() {
+    let sandbox = Box_::new();
+    sandbox.write_config(Some("reclaim = 'of'"));
+    sandbox.seal("{\"n\":1}");
+    sandbox.pass();
+    let out = sandbox.run(&["reclaim-stage", "--apply", "--even-if-off"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("REFUSED"), "{}", text(&out));
+    assert_eq!(sandbox.shards().len(), 1);
+}
+
+#[test]
+fn an_answer_for_another_directory_is_refused_and_writes_nothing() {
+    let sandbox = Box_::new();
+    sandbox.write_config(Some("reclaim = 'auto'"));
+    let copy = sandbox.path("copy");
+    fs::create_dir_all(&copy).unwrap();
+    let before = fs::read(sandbox.config_file()).unwrap();
+    for word in ["off", "auto"] {
+        let out = sandbox.run(&["stage", "reclaim", word, "--stage", copy.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        assert!(text(&out).contains("[stage] path"), "{}", text(&out));
+        assert_eq!(fs::read(sandbox.config_file()).unwrap(), before);
+    }
+}
+
+#[test]
+fn stage_reclaim_auto_after_off_starts_the_clock_at_the_switch() {
+    let sandbox = Box_::new();
+    sandbox.write_config(Some("reclaim = 'off'"));
+    sandbox.seal("{\"n\":1}");
+    let id = stage_id(&sandbox.stage()).unwrap();
+    reclaimstate::note_auto(&sandbox.state(), &id, None, now() - 60 * DAY).unwrap();
+    let since = || match reclaimstate::load_stage(&sandbox.state(), &id, None) {
+        StageRecordRead::Present(record) => record.auto_since_unix,
+        other => panic!("{other:?}"),
+    };
+    // A dry run changes nothing.
+    let before = since().unwrap();
+    sandbox.run(&["reclaim-stage"]);
+    assert_eq!(since(), Some(before));
+    let out = sandbox.run(&["stage", "reclaim", "auto"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(since().unwrap() >= now() - 60);
 }

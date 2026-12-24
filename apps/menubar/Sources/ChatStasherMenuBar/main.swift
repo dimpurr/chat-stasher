@@ -310,6 +310,12 @@ struct DestAlertRow: Decodable, Identifiable {
 struct ReclaimPolicyDoc: Decodable {
     let policy: String?
     let line: String?
+    let weeklyJob: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case policy, line
+        case weeklyJob = "weekly_job"
+    }
 }
 
 /// W1012 / SG-1 C2's counter: what the durable reclaim record says about the
@@ -929,8 +935,9 @@ struct ReclaimNotification {
 /// about a destination that is healthy.
 func reclaimNotificationPayload(reclaim: ReclaimState?, notifiedStreak: Int?, blockedStreakAlarm: Int?) -> ReclaimNotification? {
     guard let reclaim, reclaim.kind == "known", reclaim.state != "ok",
-          // Switched off on purpose: an earlier blocked attempt is not news.
-          reclaim.policy?.policy != "off",
+          // Switched off on purpose: an earlier blocked attempt is not news,
+          // unless a weekly job is still installed and running.
+          reclaim.policy?.policy != "off" || reclaim.policy?.weeklyJob == true,
           let consecutive = reclaim.consecutiveBlocked,
           let threshold = blockedStreakAlarm, consecutive >= threshold else { return nil }
     // Re-notifying while the same streak grows keeps the user's attention

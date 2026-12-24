@@ -483,6 +483,8 @@ pub struct StageFacts {
     /// Every destination that could prove a delete sits on the disk that
     /// holds the stage (ADR-067 D3).
     pub no_off_disk_copy: bool,
+    /// An installed weekly reclaim job names this stage, or cannot be read.
+    pub weekly_job: bool,
 }
 
 impl StageFacts {
@@ -503,8 +505,30 @@ impl StageFacts {
 
     /// When an `auto` stage is next due; `None` when it is not `auto`.
     fn next_due(&self) -> Option<Due> {
-        self.auto()
-            .then(|| stagepolicy::due(self.now_unix, &self.record, None, self.every_days))
+        match self.policy {
+            Some(EffectivePolicy::Auto { source }) => Some(stagepolicy::due_for(
+                source,
+                self.now_unix,
+                &self.record,
+                self.every_days,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether the clock the next date counts from is already running.
+    fn clock_running(&self) -> bool {
+        self.present().is_some_and(|record| match self.policy {
+            Some(EffectivePolicy::Auto {
+                source: AutoSource::Config,
+            }) => record.auto_since_unix.is_some(),
+            _ => record.first_seen_unix.is_some(),
+        })
+    }
+
+    /// `off` in the config while a weekly job is installed.
+    fn off_with_a_weekly_job(&self) -> bool {
+        self.weekly_job && matches!(self.policy, Some(EffectivePolicy::Off))
     }
 
     fn interval_secs(&self) -> u64 {
@@ -518,13 +542,19 @@ impl StageFacts {
             return None;
         }
         let record = self.present()?;
+        // Switched on since a run last looked: its clock has yet to start.
+        if record.non_auto_seen {
+            return None;
+        }
         let from = record
             .last_applied_ok_unix
             .or(record.first_seen_unix)
             .or_else(|| {
                 let attempt = record.last_attempt.as_ref()?;
                 Some(attempt.finished_at_unix.unwrap_or(attempt.started_at_unix))
-            })?;
+            })?
+            // reason: no clock of the written answer bounds nothing from below.
+            .max(record.auto_since_unix.unwrap_or(0));
         let late = self
             .now_unix
             .saturating_sub(from.saturating_add(self.interval_secs()));
@@ -533,7 +563,11 @@ impl StageFacts {
 
     /// The one sentence every surface prints about this stage.
     fn line(&self, size: &StageCapFact) -> String {
-        let policy = policy_words(self.policy.as_ref());
+        let mut policy = policy_words(self.policy.as_ref()).to_string();
+        if self.off_with_a_weekly_job() {
+            policy.push_str(", ");
+            policy.push_str(WEEKLY_JOB_WHILE_OFF);
+        }
         let last = match (&self.record, self.last_reclaim_unix()) {
             (StageRecordRead::Unreadable(_), _) => "unknown".to_string(),
             (_, Some(at)) => date(at),
@@ -541,11 +575,7 @@ impl StageFacts {
         };
         let next = match self.next_due() {
             None => "none".to_string(),
-            Some(due) => next_due_words(
-                due,
-                self.every_days,
-                self.present().and_then(|r| r.first_seen_unix).is_some(),
-            ),
+            Some(due) => next_due_words(due, self.every_days, self.clock_running()),
         };
         let size = match size {
             StageCapFact::Measured { bytes, cap } => size_words(*bytes, *cap),
@@ -598,6 +628,19 @@ pub fn size_words(bytes: u64, cap: u64) -> String {
         fmt_bytes(bytes),
         fmt_bytes(cap)
     )
+}
+
+/// Said beside `off` while the weekly job is still there.
+pub const WEEKLY_JOB_WHILE_OFF: &str = "but a weekly job is still installed";
+
+/// The command that removes the weekly reclaim job.
+pub fn weekly_job_removal_command(format: schedule::Format) -> &'static str {
+    match format {
+        schedule::Format::Launchd => "chat-stasher schedule uninstall --unit reclaim-stage",
+        schedule::Format::Systemd => {
+            "chat-stasher schedule uninstall --unit reclaim-stage --format systemd"
+        }
+    }
 }
 
 pub fn invalid_stage_words(why: &str) -> String {
@@ -1177,6 +1220,9 @@ fn stage_retention(inputs: &Inputs, weekly: &[WeeklyUnit]) -> StageRetention {
         },
         None => machine_record(inputs.state_dir),
     };
+    let weekly_job = weekly
+        .iter()
+        .any(|unit| unit.stage_id.is_none() || unit.stage_id == id);
     StageRetention::Stage(Box::new(StageFacts {
         path,
         path_source,
@@ -1188,6 +1234,7 @@ fn stage_retention(inputs: &Inputs, weekly: &[WeeklyUnit]) -> StageRetention {
         every_days: stagepolicy::reclaim_every_days(config),
         now_unix: inputs.now_unix,
         no_off_disk_copy: false,
+        weekly_job,
     }))
 }
 
@@ -1878,9 +1925,12 @@ fn word_alerts(mut reconciliation: Reconciliation, config: &Config) -> Reconcili
     let stage = reconciliation.stage.clone();
     // Switched off on purpose: what an earlier attempt was held back by is
     // nobody's alarm.
+    // With a weekly job still installed, what that job was held back by is
+    // still news.
     let off = matches!(
         &stage,
-        StageRetention::Stage(facts) if matches!(facts.policy, Some(EffectivePolicy::Off))
+        StageRetention::Stage(facts)
+            if matches!(facts.policy, Some(EffectivePolicy::Off)) && !facts.weekly_job
     );
     let stage_words = match &stage {
         StageRetention::Stage(facts) => facts.path.display().to_string(),
@@ -2440,6 +2490,19 @@ fn word_alerts(mut reconciliation: Reconciliation, config: &Config) -> Reconcili
             )),
         });
     }
+    if let StageRetention::Stage(facts) = &stage {
+        if facts.off_with_a_weekly_job() {
+            reconciliation.job_alerts.push(Alert {
+                severity: Severity::Yellow,
+                sentence: format!(
+                    "[stage] reclaim is off for the stage at {}, {WEEKLY_JOB_WHILE_OFF}: it \
+                     deletes nothing and fails every week until it is removed",
+                    facts.path.display()
+                ),
+                fix: Some(weekly_job_removal_command(format).to_string()),
+            });
+        }
+    }
     word_stage(&stage, &reclaim, config, &mut reconciliation.job_alerts);
 
     reconciliation
@@ -2633,6 +2696,7 @@ fn policy_json(r: &Reconciliation) -> serde_json::Value {
         "policy": policy,
         "source": source,
         "every_days": facts.every_days,
+        "weekly_job": facts.weekly_job,
         "last_reclaim_unix": facts.last_reclaim_unix(),
         "next_due_unix": next_due,
         "due_now": facts.next_due() == Some(Due::Now),
@@ -6088,6 +6152,7 @@ mod tests {
     fn every_surface_carries_one_policy_line() {
         let f = Fixture::new();
         let config = f.config("reclaim = 'auto'\n");
+        reclaimstate::note_auto(&f.path("state"), &f.id(), None, NOW - 30 * DAY).unwrap();
         f.finish(NOW - 2 * DAY, StageOutcome::Ok, None);
         let out = f.run(&config);
         let line = stage_lines(&out).remove(0);
@@ -6380,5 +6445,52 @@ mod tests {
         none(&out, "undecided");
         let out = ask(&answering(113));
         assert!(only(&out, "undecided").sentence.contains("not loaded"));
+    }
+
+    /// W5 finding 2: `off` beside an installed weekly job is said, with the
+    /// command that removes it, and the job's blocked record stays an alarm.
+    #[test]
+    fn off_with_a_weekly_job_installed_is_said_and_keeps_the_blocked_alarm() {
+        let f = Fixture::new();
+        let (home, state) = (f.path("home"), f.path("state"));
+        let agents = home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let config = f.config("reclaim = 'off'\n");
+        f.finish(NOW - 2 * DAY, StageOutcome::Blocked, Some("unreachable"));
+        f.finish(NOW - DAY, StageOutcome::Blocked, Some("unreachable"));
+        let tool = f.path("no-such-launchctl");
+        let ask = || reconcile_with_tool(&f.inputs(&config, &home, &state), &tool);
+        none(&ask(), "blocked");
+        none(&ask(), "weekly job is still installed");
+
+        for file in schedule::render(
+            schedule::Unit::ReclaimStage,
+            Format::Launchd,
+            Path::new("/usr/local/bin/chat-stasher"),
+            &f.path("stage"),
+            3600,
+            &schedule::RunOnceArgs::default(),
+            &schedule::ReclaimStageArgs::default(),
+            &home,
+        ) {
+            std::fs::write(agents.join(file.name), file.content).unwrap();
+        }
+        let out = ask();
+        let said = only(&out, "weekly job is still installed");
+        assert_eq!(
+            said.fix.as_deref(),
+            Some("chat-stasher schedule uninstall --unit reclaim-stage")
+        );
+        assert!(
+            stage_alerts(&out)
+                .iter()
+                .any(|a| a.severity == Severity::Red),
+            "{:?}",
+            out.job_alerts
+        );
+        assert_eq!(
+            destinations_json(&out)["reclaim"]["policy"]["weekly_job"],
+            true
+        );
     }
 }

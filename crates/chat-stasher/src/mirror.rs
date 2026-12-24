@@ -2460,6 +2460,42 @@ pub struct MirrorStatus {
     pub rows: Vec<MirrorRow>,
 }
 
+/// What the last reclaim of this machine's stage was blocked by, from that
+/// stage's record (ADR-067 D4; the older machine-wide record only as that
+/// record's fallback). The stage is the config's, else the weekly job's.
+fn last_reclaim_blocks(
+    config: &Config,
+    state_dir: &Path,
+) -> Option<Vec<crate::reclaimstate::ReclaimBlock>> {
+    use crate::reclaimstate::{self, ReclaimStateRead, StageRecordRead};
+    let configured = crate::stagepolicy::configured_stage(config)
+        .and_then(|found| crate::stagepolicy::stage_id(&found.path).ok());
+    let format = if cfg!(target_os = "macos") {
+        crate::schedule::Format::Launchd
+    } else {
+        crate::schedule::Format::Systemd
+    };
+    let units = if crate::schedule::scheduler_readable_on(std::env::consts::OS) {
+        crate::schedule::weekly_unit_files(format, &crate::config::home_dir())
+    } else {
+        Vec::new()
+    };
+    let owner = crate::stagepolicy::legacy_owner(&units, configured.as_deref());
+    match configured.or_else(|| owner.clone()) {
+        Some(id) => match reclaimstate::load_stage(state_dir, &id, owner.as_deref()) {
+            StageRecordRead::Present(record) => record.last_attempt.map(|a| a.blocked),
+            StageRecordRead::Missing | StageRecordRead::Unreadable(_) => None,
+        },
+        None => match reclaimstate::latest_stage_attempt(state_dir) {
+            Some(attempt) => Some(attempt.blocked),
+            None => match reclaimstate::load(state_dir) {
+                ReclaimStateRead::Present(attempt) => Some(attempt.blocked),
+                ReclaimStateRead::Missing | ReclaimStateRead::Unreadable(_) => None,
+            },
+        },
+    }
+}
+
 /// The hold-back count row the rows family promises, read from the
 /// reclaim's own durable record — shared by every state that words a
 /// hold-back: the main ladder, the gone-copy return and the
@@ -2471,20 +2507,14 @@ pub struct MirrorStatus {
 /// destination counts; the row is yellow and never red (ADR-062 C2),
 /// and the sentence is [`HELD_BACK_SENTENCE`], the one spelling every
 /// surface repeats (ruling 8).
-fn held_back_count_row(state_dir: &Path, mirror_of: &str) -> Option<MirrorRow> {
-    let crate::reclaimstate::ReclaimStateRead::Present(attempt) =
-        crate::reclaimstate::load(state_dir)
-    else {
-        return None;
-    };
-    let held_back: usize = attempt
-        .blocked
+fn held_back_count_row(config: &Config, state_dir: &Path, mirror_of: &str) -> Option<MirrorRow> {
+    let blocked = last_reclaim_blocks(config, state_dir)?;
+    let held_back: usize = blocked
         .iter()
         .filter(|block| block.kind == HELD_BACK_KIND && block.destination == mirror_of)
         .map(|block| block.sessions)
         .sum();
-    let unresolved: usize = attempt
-        .blocked
+    let unresolved: usize = blocked
         .iter()
         .filter(|block| block.kind == UNRESOLVED_KIND)
         .map(|block| block.sessions)
@@ -2717,7 +2747,7 @@ pub fn mirror_status(
         // destination the run consulted (D3), so a count in this state
         // comes from an attempt that predates the config edit, and the
         // record — not the config — is what says it.
-        if let Some(row) = held_back_count_row(state_dir, &settings.mirror_of) {
+        if let Some(row) = held_back_count_row(config, state_dir, &settings.mirror_of) {
             rows.push(row);
         }
         return MirrorStatus {
@@ -2768,7 +2798,7 @@ pub fn mirror_status(
         // promises rides it here too — the leg holds everything back in
         // this state, and the reclaim's own record is where the number
         // comes from, not the absent directory.
-        if let Some(row) = held_back_count_row(state_dir, &settings.mirror_of) {
+        if let Some(row) = held_back_count_row(config, state_dir, &settings.mirror_of) {
             rows.push(row);
         }
         return MirrorStatus {
@@ -3004,7 +3034,7 @@ pub fn mirror_status(
     // this destination from a consult that predates a config edit, which
     // is one more reason the count is read from the record rather than
     // inferred from the config.
-    if let Some(row) = held_back_count_row(state_dir, &settings.mirror_of) {
+    if let Some(row) = held_back_count_row(config, state_dir, &settings.mirror_of) {
         rows.push(row);
     }
     MirrorStatus {

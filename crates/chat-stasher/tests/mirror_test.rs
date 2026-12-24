@@ -2037,32 +2037,124 @@ fn a_repointed_mirror_of_expires_the_old_record_not_the_new_machine() {
     );
 }
 
-/// Write the weekly reclaim's durable record the way `record` would (the
-/// record is the interface the rows read, so a hand-built record is the
-/// honest fixture for this state).
-fn write_reclaim_record(state_dir: &Path, attempt: &chat_stasher::reclaimstate::ReclaimAttempt) {
-    fs::create_dir_all(state_dir).unwrap();
-    fs::write(
-        chat_stasher::reclaimstate::reclaim_state_path(state_dir),
-        serde_json::to_vec_pretty(attempt).unwrap(),
-    )
-    .unwrap();
+/// A stage of its own with `sessions` pushed sessions, reclaimed for real
+/// (`reclaim-stage --apply`'s locked run), so the record the rows read is the
+/// one production writes (ADR-067 D4).
+struct Reclaimed {
+    dir: tempfile::TempDir,
+    sessions: usize,
 }
 
-fn reclaim_attempt_blocked(
-    blocked: Vec<chat_stasher::reclaimstate::ReclaimBlock>,
-) -> chat_stasher::reclaimstate::ReclaimAttempt {
-    chat_stasher::reclaimstate::ReclaimAttempt {
-        version: chat_stasher::reclaimstate::RECLAIM_STATE_VERSION,
-        finished_at_unix: 1_800_000_100,
-        apply: true,
-        outcome: chat_stasher::reclaimstate::ReclaimOutcome::Blocked,
-        blocked,
-        destination_health: None,
-        consecutive_blocked: 1,
-        candidates: Some(2),
-        candidate_bytes: Some(2_048),
+impl Reclaimed {
+    fn new(sessions: usize) -> Reclaimed {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Reclaimed { dir, sessions };
+        for n in 0..held.sessions {
+            write_session(&held.stage(), "machine-r", &format!("session-r{n}"), 1);
+        }
+        let mk = MasterKey::new();
+        store::persist_key_file(&held.cfg(), &mk).unwrap();
+        BackupStore::new(held.cfg(), "machine-r".to_string())
+            .push(&held.stage(), &mk)
+            .unwrap();
+        held
     }
+
+    fn stage(&self) -> PathBuf {
+        self.dir.path().join("stage")
+    }
+
+    fn cfg(&self) -> StoreConfig {
+        store_config(
+            &self.dir.path().join("repo"),
+            &self.dir.path().join("key.json"),
+        )
+    }
+
+    /// Reclaim against `destination`, with the mirror leg of `mirror_of` when
+    /// one is named; its copy covers nothing.
+    fn run(&self, state_dir: &Path, destination: &str, mirror_of: Option<&str>) {
+        use chat_stasher::stagereclaim::{self, LockedRequest, MirrorHoldback, NamedStore};
+        let destinations = vec![NamedStore {
+            name: destination.to_string(),
+            cfg: self.cfg(),
+            health: chat_stasher::destdiag::DestinationHealth::Healthy,
+        }];
+        let holdback = mirror_of.map(|name| MirrorHoldback {
+            mirror_of: name.to_string(),
+            mirror_root: self.dir.path().join("no-mirror"),
+            state: MirrorStateRead::Missing,
+        });
+        let stage = self.stage();
+        stagereclaim::reclaim_stage_locked(LockedRequest {
+            stage: &stage,
+            destinations: &destinations,
+            apply: true,
+            mirror: holdback.as_ref(),
+            state_dir,
+            legacy_owner: None,
+            sealed_before: None,
+            timing: Default::default(),
+            still_due: None,
+            now_unix: None,
+        })
+        .unwrap();
+    }
+
+    /// [`mirror_config`] naming this stage.
+    fn config(&self, mirror_section: &str) -> Config {
+        mirror_config(&format!(
+            "{mirror_section}\n[stage]\npath = '{}'",
+            self.stage().display()
+        ))
+    }
+}
+
+/// The record that froze: an older build's machine-wide file says the mirror
+/// holds sessions back, and the stage's own record says the last run did not.
+#[test]
+fn a_later_successful_reclaim_ends_the_hold_back_row() {
+    let held = Reclaimed::new(2);
+    let state_dir = held.dir.path().join("state");
+    let config = held.config("enabled = true\nmirror_of = \"storagebox\"");
+    let data_root = held.dir.path().join("data");
+    let rows = || {
+        mirror_status(&config, &data_root, &state_dir, 1_800_000_000)
+            .rows
+            .iter()
+            .filter(|row| row.sentence.contains("session(s) back"))
+            .count()
+    };
+    chat_stasher::reclaimstate::record(
+        &state_dir,
+        &chat_stasher::reclaimstate::ReclaimAttempt {
+            version: chat_stasher::reclaimstate::RECLAIM_STATE_VERSION,
+            finished_at_unix: 1_700_000_000,
+            apply: true,
+            outcome: chat_stasher::reclaimstate::ReclaimOutcome::Blocked,
+            blocked: vec![chat_stasher::reclaimstate::ReclaimBlock {
+                destination: "storagebox".to_string(),
+                kind: mirror::HELD_BACK_KIND.to_string(),
+                error_kind: None,
+                sessions: 9,
+                bytes: 9,
+            }],
+            destination_health: None,
+            consecutive_blocked: 1,
+            candidates: Some(9),
+            candidate_bytes: Some(9),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rows(),
+        1,
+        "the old record is read until the stage has its own"
+    );
+    held.run(&state_dir, "storagebox", Some("storagebox"));
+    assert_eq!(rows(), 1);
+    held.run(&state_dir, "storagebox", None);
+    assert_eq!(rows(), 0);
 }
 
 /// rev0 ③: a deleted mirror directory reads as an absent copy, never as a
@@ -2190,18 +2282,10 @@ fn the_gone_copy_row_carries_the_hold_back_count_too() {
             torn_bytes: 0,
         },
     );
-    write_reclaim_record(
-        &state_dir,
-        &reclaim_attempt_blocked(vec![chat_stasher::reclaimstate::ReclaimBlock {
-            destination: "storagebox".to_string(),
-            kind: mirror::HELD_BACK_KIND.to_string(),
-            error_kind: None,
-            sessions: 2,
-            bytes: 2_048,
-        }]),
-    );
+    let held = Reclaimed::new(2);
+    held.run(&state_dir, "storagebox", Some("storagebox"));
 
-    let config = mirror_config("enabled = true\nmirror_of = \"storagebox\"");
+    let config = held.config("enabled = true\nmirror_of = \"storagebox\"");
     let status = mirror_status(&config, &data_root, &state_dir, 1_800_000_000);
     assert_eq!(
         status.rows.len(),
@@ -2248,20 +2332,16 @@ fn the_not_declared_row_carries_the_hold_back_count_too() {
     let data_root = sb.path().join("data");
     fs::create_dir_all(&state_dir).unwrap();
 
-    write_reclaim_record(
-        &state_dir,
-        &reclaim_attempt_blocked(vec![chat_stasher::reclaimstate::ReclaimBlock {
-            destination: "storagebox".to_string(),
-            kind: mirror::HELD_BACK_KIND.to_string(),
-            error_kind: None,
-            sessions: 2,
-            bytes: 2_048,
-        }]),
-    );
+    let held = Reclaimed::new(2);
+    held.run(&state_dir, "storagebox", Some("storagebox"));
 
-    let raw = "[destinations.elsewhere]\nrepo = \"/tmp/formal-repo\"\nkey_file = \
-               \"/tmp/formal-key.json\"\n\n[mirror]\nenabled = true\nmirror_of = \"storagebox\"\n";
-    let config: Config = toml::from_str(raw).expect("the fixture config must parse");
+    let raw = format!(
+        "[destinations.elsewhere]\nrepo = \"/tmp/formal-repo\"\nkey_file = \
+         \"/tmp/formal-key.json\"\n\n[mirror]\nenabled = true\nmirror_of = \"storagebox\"\n\
+         [stage]\npath = '{}'\n",
+        held.stage().display()
+    );
+    let config: Config = toml::from_str(&raw).expect("the fixture config must parse");
     let status = mirror_status(&config, &data_root, &state_dir, 1_800_000_000);
     assert_eq!(
         status.rows.len(),
@@ -2293,7 +2373,8 @@ fn the_not_declared_row_carries_the_hold_back_count_too() {
 fn the_mirror_rows_carry_the_reclaim_hold_back_count_from_the_record() {
     let rig = build_rig(None);
     run_round(&rig, &NeverStops);
-    let config = mirror_config("enabled = true\nmirror_of = \"storagebox\"");
+    let held = Reclaimed::new(2);
+    let config = held.config("enabled = true\nmirror_of = \"storagebox\"");
 
     // No reclaim record yet: the steady row alone.
     let status = mirror_status(&config, &rig.data_root, &rig.state_dir, 1_800_000_000);
@@ -2306,16 +2387,7 @@ fn the_mirror_rows_carry_the_reclaim_hold_back_count_from_the_record() {
 
     // A blocked weekly reclaim, held back by the mirror leg: the count and
     // D6.3's sentence ride a row beside the facts.
-    write_reclaim_record(
-        &rig.state_dir,
-        &reclaim_attempt_blocked(vec![chat_stasher::reclaimstate::ReclaimBlock {
-            destination: "storagebox".to_string(),
-            kind: mirror::HELD_BACK_KIND.to_string(),
-            error_kind: None,
-            sessions: 2,
-            bytes: 2_048,
-        }]),
-    );
+    held.run(&rig.state_dir, "storagebox", Some("storagebox"));
     let status = mirror_status(&config, &rig.data_root, &rig.state_dir, 1_800_000_000);
     assert_eq!(status.rows.len(), 2, "steady row + hold-back count row");
     let count_row = &status.rows[1];
@@ -2346,16 +2418,10 @@ fn the_mirror_rows_carry_the_reclaim_hold_back_count_from_the_record() {
     );
 
     // A different kind names no mirror fact: no count row.
-    write_reclaim_record(
-        &rig.state_dir,
-        &reclaim_attempt_blocked(vec![chat_stasher::reclaimstate::ReclaimBlock {
-            destination: "storagebox".to_string(),
-            kind: "unreachable".to_string(),
-            error_kind: None,
-            sessions: 2,
-            bytes: 2_048,
-        }]),
-    );
+    // The destination cannot be read: a different kind.
+    std::fs::rename(held.dir.path().join("repo"), held.dir.path().join("gone")).unwrap();
+    held.run(&rig.state_dir, "storagebox", None);
+    std::fs::rename(held.dir.path().join("gone"), held.dir.path().join("repo")).unwrap();
     let status = mirror_status(&config, &rig.data_root, &rig.state_dir, 1_800_000_000);
     assert_eq!(
         status.rows.len(),
@@ -2365,16 +2431,7 @@ fn the_mirror_rows_carry_the_reclaim_hold_back_count_from_the_record() {
 
     // And a hold-back against some other destination is not this mirror's
     // fact either.
-    write_reclaim_record(
-        &rig.state_dir,
-        &reclaim_attempt_blocked(vec![chat_stasher::reclaimstate::ReclaimBlock {
-            destination: "elsewhere".to_string(),
-            kind: mirror::HELD_BACK_KIND.to_string(),
-            error_kind: None,
-            sessions: 2,
-            bytes: 2_048,
-        }]),
-    );
+    held.run(&rig.state_dir, "elsewhere", Some("elsewhere"));
     let status = mirror_status(&config, &rig.data_root, &rig.state_dir, 1_800_000_000);
     assert_eq!(
         status.rows.len(),
@@ -2390,17 +2447,10 @@ fn the_mirror_rows_carry_the_reclaim_hold_back_count_from_the_record() {
 fn the_mirror_rows_surface_the_unresolved_mirror_hold() {
     let rig = build_rig(None);
     run_round(&rig, &NeverStops);
-    let config = mirror_config("enabled = true\nmirror_of = \"storagebox\"");
-    write_reclaim_record(
-        &rig.state_dir,
-        &reclaim_attempt_blocked(vec![chat_stasher::reclaimstate::ReclaimBlock {
-            destination: "storagebox".to_string(),
-            kind: mirror::UNRESOLVED_KIND.to_string(),
-            error_kind: None,
-            sessions: 3,
-            bytes: 4_096,
-        }]),
-    );
+    let held = Reclaimed::new(3);
+    let config = held.config("enabled = true\nmirror_of = \"storagebox\"");
+    // The run consults another destination than the one mirrored.
+    held.run(&rig.state_dir, "other", Some("storagebox"));
     let status = mirror_status(&config, &rig.data_root, &rig.state_dir, 1_800_000_000);
     let row = status
         .rows
