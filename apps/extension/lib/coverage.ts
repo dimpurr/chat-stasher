@@ -100,6 +100,8 @@ export interface CoverageScopeInput {
   registered: boolean;
   /** What the last wake's walk decided about this scope, when it examined it. `null` = it did not. */
   skippedReason: TickSkipReason | null;
+  /** The ledger belongs to an account that is not signed in: held for it, not failing. */
+  otherAccount?: true;
 }
 
 export interface CoverageInput {
@@ -410,7 +412,7 @@ function stateOf(input: CoverageScopeInput, enabled: boolean, hostPaused: boolea
   //    fact: a suspended scope normally carries an `account-changed` halt too, and the
   //    halt's sentence would describe a backoff that the suspension is there to say has
   //    stopped being the whole story.
-  if (readAccountSuspension(header.suspended)) return 'account-suspended';
+  if (input.otherAccount || readAccountSuspension(header.suspended)) return 'account-suspended';
   if (header.halted) return 'halted';
   /**
    * 🔴 W113b · **The unregistered check is not conditioned on the debt being empty.**
@@ -504,7 +506,7 @@ function rowOf(input: CoverageScopeInput, opts: {
     unknownTime: { archived: archivedMonths?.unknown ?? 0, pending: pendingMonths?.unknown ?? 0 },
     timed: { archived: archivedMonths?.timed ?? 0, pending: pendingMonths?.timed ?? 0 },
     state: stateOf(input, opts.enabled, opts.hostPaused, speed, opts.now),
-    halt: header.halted,
+    halt: input.otherAccount ? null : header.halted,
     // 🔴 W199 · Read through the validators, so a record of unknown shape becomes `null`
     //    ("we cannot read one") rather than a half-built lease a comparison would act on.
     //

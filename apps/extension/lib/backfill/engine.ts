@@ -38,11 +38,12 @@ import {
   type RunLease,
 } from './account-lease';
 import { accountFingerprintFor, accountIdFromCapture } from '../account-fingerprint';
-import { chatGptScopeWorkspace, chatGptUnresolvedScope, chatGptWorkspaceScope, fingerprintedChatGptWorkspace, isChatGptScope, isIdentitylessChatGptScope, isUnresolvedChatGptScope } from './chatgpt-workspace';
+import { chatGptScopeWorkspace, chatGptUnresolvedScope, chatGptWorkspaceScope, fingerprintedChatGptWorkspace, isChatGptScope, isFingerprintedChatGptScope, isIdentitylessChatGptScope, isUnresolvedChatGptScope } from './chatgpt-workspace';
 import type { AccountIdentity } from './types';
 import { withClaudeAccountReading, type ClaudeAccountReading } from '../claude-account';
 import { isClaudeOrgId } from './claude-org';
 import { recordDebtListings, recordDebtTimes } from './debt-store';
+import { idsHeldByLegacyLedger, legacyStillListing } from './chatgpt-account-ledgers';
 import { REFUSED_URL_REASON } from './tab-port';
 import { dropDebt, enqueueDebts, settleDebt, unavailableBlocked,
 } from './debts';
@@ -2105,6 +2106,21 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   //   · listCursorUrl declared     ⇒ cursor paging (DeepSeek: count + lte_cursor.*);
   //   · listCursorUrl not declared ⇒ offset paging (ChatGPT, byte-identical to C22).
   const cursorMode = plan.listCursorUrl !== undefined;
+  // Debts the unscoped ledger of an older build holds are not owed again here.
+  const heldElsewhere = opts.platform === 'chatgpt'
+    ? await idsHeldByLegacyLedger(store, opts.scope)
+    : new Set<string>();
+  if (heldElsewhere === null) {
+    return halt('state-unreadable', 'the older unscoped ledger\'s debts cannot be read, so nothing is listed that might be fetched twice');
+  }
+  if (opts.platform === 'chatgpt' && isFingerprintedChatGptScope(opts.scope) && await legacyStillListing(store, opts.scope)) {
+    return finish('queue-empty');
+  }
+  const notHeld = (ids: readonly string[]): string[] => {
+    const own = ids.filter((id) => !heldElsewhere.has(id));
+    skippedAlreadyPending += ids.length - own.length;
+    return own;
+  };
   /**
    * 🔴 W21 · **Opaque-token paging** (Grok): the next page needs a cursor the API
    * produced and this code may not interpret. See listTokenUrl in enumerate.ts.
@@ -2483,7 +2499,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       if (archivedSet.has(id)) skippedAlreadyArchived += 1;
       else if (pendingSet.has(id)) skippedAlreadyPending += 1;
     }
-    newDebts += enqueueDebts(state, parsed.page.ids).length;
+    newDebts += enqueueDebts(state, notHeld(parsed.page.ids)).length;
 
     // Offset mode normally advances by the number of rows read; Perplexity's three
     // sources state explicitly that the client does `offset += limit` itself, so
@@ -2838,7 +2854,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         if (alreadyArchived.has(id)) skippedAlreadyArchived += 1;
         else if (alreadyPending.has(id)) skippedAlreadyPending += 1;
       }
-      newDebts += enqueueDebts(state, ids).length;
+      newDebts += enqueueDebts(state, notHeld(ids)).length;
       enumeration.counts.archived.complete = enumeration.archived.complete;
       enumeration.counts.project.complete = enumeration.projects.discoveryComplete
         && enumeration.projects.entries.every((entry) => entry.complete);

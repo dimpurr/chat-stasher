@@ -22,6 +22,8 @@ ChatGPT is OpenAI's web conversational interface, accessible at `https://chatgpt
 
 The extension captures the conversation content route: HTTP GET requests to `/backend-api/conversation/<uuid>` that return a 2xx response. The response must satisfy the JSON shape gate by containing both the `mapping` dictionary (the conversation message tree) and the `current_node` pointer (the leaf of the active thread). The conversation UUID is parsed directly from the request path. WebSocket frames are explicitly ignored (`webSocketCapture: false`) because complete message state is delivered over HTTP GET. When you open a conversation, the page hook requests the complete message graph. The delivered capture bundle preserves that response whole: the detail body itself carries the conversation's title and its create and update timestamps alongside the node tree, so those travel with the capture rather than with a separate list request.
 
+Each account has a history ledger of its own, created once the signed-in account is known and ChatGPT history is already being collected. A ledger of another account is left as it is and not run; the status report and coverage page show it as waiting for that account. The unscoped ledger of older builds keeps what it holds: the account's ledger does not take those conversations again, and starts listing only after that ledger has finished listing.
+
 ### Dots
 
 **Experimental:** Dot support ships in the stable build but is not verified: it is tested against synthetic bodies in shapes measured in a logged-in session, and no Dot has been archived from the live site yet.

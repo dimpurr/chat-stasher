@@ -111,10 +111,11 @@ import { readSpeedPlan, SPEED_PLANS, type SpeedPreset } from '../lib/backfill/sp
 import { daySlowPlan, daySlowTriggeredBy, isPlatformDaySlowed, recordPlatformRateLimit } from '../lib/backfill/day-slow';
 import { bakedBuildStamp, runningBuildId } from '../lib/extension-build';
 import { isClaudeOrgId, orgFromRequestUrl, type OrgResolution } from '../lib/backfill/claude-org';
-import { chatGptUnresolvedScope, chatGptWorkspaceScope, fingerprintedChatGptScope, isChatGptFingerprint, isChatGptScope, isDefaultChatGptScope, isUnresolvedChatGptScope } from '../lib/backfill/chatgpt-workspace';
+import { isFingerprintedChatGptScope, chatGptUnresolvedScope, chatGptWorkspaceScope, fingerprintedChatGptScope, isChatGptFingerprint, isChatGptScope, isDefaultChatGptScope, isUnresolvedChatGptScope } from '../lib/backfill/chatgpt-workspace';
 import { dotStatusRows } from '../lib/backfill/dot';
 import { systemClock } from '../lib/backfill/pace';
 import { runDotJob } from '../lib/backfill/dot-run';
+import { ledgerStanding, noteChatGptAccount, readChatGptAccounts } from '../lib/backfill/chatgpt-account-ledgers';
 import { migrateChatGptWorkspaceScopes } from '../lib/backfill/chatgpt-scope-migration';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
 import { accountSuspensionHolds, dayKeyOf, haltClassOf, haltStillApplies, isHaltRetry, isHeader, parseRetryAfterMs, readAccountLease, readAccountSuspension, stateKey, type AccountIdentity, type AccountSuspension, type HaltReason } from '../lib/backfill/types';
@@ -2567,6 +2568,7 @@ async function runDotTick(store: ReturnType<typeof browserLocalStore>): Promise<
       const http = backfillTransport ?? (live && tabs ? tabHttpPort(live.tabId, tabs.sendMessage, undefined, store) : undefined);
       if (!http?.chatgptAccountIdentity) continue;
       const identity = await http.chatgptAccountIdentity().catch(() => null);
+      if (identity) await noteChatGptAccount(store, identity, origin, tickNow());
       const run = async (port: HttpPort | undefined, gentle: boolean): Promise<TickResult> => {
         if (!port) return { ran: false, reason: 'no-http-port', report: null };
         const counted: HttpPort = (url, init) => {
@@ -2937,6 +2939,17 @@ async function runAlarmTickBody(): Promise<TickResult> {
         continue;
       }
     }
+    // A ledger that is not the signed-in account's is not run at all: no request,
+    // and no stop written on it.
+    if (store && target.platform === 'chatgpt' && isFingerprintedChatGptScope(target.scope)) {
+      const identity = await http.chatgptAccountIdentity?.().catch(() => null);
+      if (identity) await noteChatGptAccount(store, identity, target.origin, tickNow());
+      if (ledgerStanding(target.scope, await readChatGptAccounts(store)) !== 'current') {
+        schedule.skipped.push({ platform: target.platform, reason: 'account-suspended' });
+        if (await endWalkIfAsked()) break;
+        continue;
+      }
+    }
     // 🔴 W76 · **Only real work consumes this tick.** A target with a live tab
     //    but a permanent halt that still applies, or a transient halt still
     //    inside its backoff, will issue no request at all — `finish('halted')` /
@@ -3195,7 +3208,10 @@ async function recordAlarmTick(
     const input = await readCoverageInputs(store, Date.now());
     const report = buildCoverage({ ...input, install: { ...identity, profile_label: identity.profile_label ?? 'Unnamed profile' } });
     const grouped = new Map<string, { platform: string; captured_by_this_browser: number; pending: number; paused_reason: string | null; account_fingerprint?: string }>();
+    const accounts = store ? await readChatGptAccounts(store) : { current: null, placeholders: new Set<string>() };
     for (const row of report.rows) {
+      const standing = row.platform === 'chatgpt' ? ledgerStanding(row.scope, accounts) : 'current';
+      if (standing === 'no-account') continue;
       /**
        * 🔴 W239 · **A row's lease is an account lease, or it is nothing.** The row is
        *    built by `buildCoverage`, which refuses to fill this field for a plan whose
@@ -3206,8 +3222,11 @@ async function recordAlarmTick(
        *    header must not be able to decide what this build reports.
        */
       const fingerprint = row.accountLease?.value;
-      const key = `${row.platform}\u0000${fingerprint ?? ''}`;
+      // Another account's ledger is its own row, and is not a fault of this one.
+      const other = standing === 'other-account';
+      const key = `${row.platform}\u0000${other ? row.scope : fingerprint ?? ''}`;
       const existing = grouped.get(key) ?? { platform: row.platform, captured_by_this_browser: 0, pending: 0, paused_reason: null, ...(fingerprint ? { account_fingerprint: fingerprint } : {}) };
+      if (other) existing.paused_reason = 'this account is not logged in';
       existing.captured_by_this_browser += row.archived;
       existing.pending += row.pending;
       existing.paused_reason ??= row.halt?.reason ?? row.suspended?.reason ?? (row.state === 'halted' ? 'halted' : null);

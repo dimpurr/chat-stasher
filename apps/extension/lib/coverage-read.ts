@@ -32,6 +32,7 @@
 
 import { BACKFILL_TARGETS_KEY, loadLastTick, type BackfillTarget, type BackfillTickRecord, type TickSkipReason } from './backfill/alarm';
 import { readDebtSet } from './backfill/debt-store';
+import { ledgerStanding, readChatGptAccounts } from './backfill/chatgpt-account-ledgers';
 import { migrateChatGptWorkspaceScopes } from './backfill/chatgpt-scope-migration';
 import { isBackfillEnabled } from './backfill/schedule';
 import { readSpeedPreset } from './backfill/speed';
@@ -215,8 +216,12 @@ export async function readCoverageInputs(
   };
 
   const scopes: CoverageScopeInput[] = [];
+  const accounts = store ? await readChatGptAccounts(store) : { current: null, placeholders: new Set<string>() };
   for (const { platform, scope, header } of headers) {
+    const standing = platform === 'chatgpt' ? ledgerStanding(scope, accounts) : 'current';
+    if (standing === 'no-account') continue;
     scopes.push({
+      ...(standing === 'other-account' ? { otherAccount: true as const } : {}),
       platform,
       scope,
       header,

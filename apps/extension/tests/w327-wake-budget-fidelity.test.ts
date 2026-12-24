@@ -18,6 +18,14 @@ import { DAY_SLOW_INTERVAL_FACTOR, DAY_SLOW_KEY, daySlowPlan } from '../lib/back
 import { stateKey } from '../lib/backfill/types';
 import { SPEED_PLANS } from '../lib/backfill/speed';
 
+// This file measures pacing across consecutive wakes of ONE ledger. In the product
+// the signed-in account also gets a ledger of its own beside `default`, which takes
+// wakes in turn; that is covered by w1224-chatgpt-ledgers, so it is not created here.
+vi.mock('../lib/backfill/chatgpt-account-ledgers', async (original) => ({
+  ...await original<typeof import('../lib/backfill/chatgpt-account-ledgers')>(),
+  noteChatGptAccount: async () => {},
+}));
+
 const ORIGIN = 'https://chatgpt.com';
 const START = new Date(2026, 9, 1, 12, 0, 0, 0).getTime();
 const ENABLED_KEY = 'cs_backfill_enabled_v1';
