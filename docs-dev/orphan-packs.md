@@ -54,7 +54,7 @@ the wrong shape for a scheduled run in any case.
 **When.** A push adopts as it opens, because it deduplicates against those packs
 and then names them. A reader walks the plain index first and adopts only after a
 tree or blob it needs is not found there, so a read that needs none of them
-downloads none of them (`crates/chat-stasher/src/store.rs:674-691`). A few paths
+downloads none of them (`crates/chat-stasher/src/store.rs:676-693`). A few paths
 that only count or list still adopt as they open: the activity-index rebuild, the
 destination snapshot listing, `setup`'s snapshot count and `doctor`'s reclaim
 check. `verify` does not adopt for its own sake; it names how many unindexed packs
@@ -101,7 +101,7 @@ retry adds only its snapshot, index and tree pack
 (`crates/chat-stasher/tests/w245_interrupted_push_test.rs:639-650`).
 
 Implementation: `crates/chat-stasher/src/orphans.rs:870`. Readers reach it
-through `crates/chat-stasher/src/store.rs:674-691`, which is the whole point of
+through `crates/chat-stasher/src/store.rs:676-693`, which is the whole point of
 routing reads through it — after an adopting push that did not persist, the
 snapshot's tree and its shards exist **only** in packs no index file names, so a
 read that reads only index files would fail with "cannot ls tree" and exit 3.

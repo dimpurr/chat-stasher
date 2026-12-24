@@ -97,4 +97,4 @@ Implementation: `crates/chat-stasher/src/sqlite_probe.rs:417-472`,
 `crates/chat-stasher/src/id.rs:239-298`,
 `crates/chat-stasher/src/inbox.rs:635-664`,
 `crates/chat-stasher/src/export.rs:1025-1042`, and
-`crates/chat-stasher/src/store.rs:2099-2102`.
+`crates/chat-stasher/src/store.rs:2101-2104`.
