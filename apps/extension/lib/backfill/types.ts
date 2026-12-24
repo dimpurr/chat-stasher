@@ -1608,6 +1608,17 @@ export interface BackfillState {
    */
   emptyStreak?: number;
   /**
+   * The conversation whose body request last failed with `transport-error` or
+   * `auth-refused`, and how many times in a row. After
+   * `DETAIL_STALL_LIMIT` it moves to `deferredDetail`.
+   */
+  detailStall?: { id: string; count: number };
+  /**
+   * Debts that keep failing: skipped while any other debt is waiting, then tried
+   * again. They stay in `pending`; nothing here writes one off.
+   */
+  deferredDetail?: string[];
+  /**
    * 🔴 W92d · **The ids parked because their body came back empty and nothing has
    * yet proven the endpoint works.**
    *
@@ -1936,6 +1947,10 @@ export interface BackfillHeader {
   detailOutcomes?: DetailOutcomeRecord[];
   /** W92d · Same meaning and same compatibility rule as `BackfillState.emptyStreak`; spelled out here so a change to one is forced to be a change to the other. */
   emptyStreak?: number;
+  /** Same meaning as `BackfillState.detailStall`; absent in an older record. */
+  detailStall?: BackfillState['detailStall'];
+  /** Same meaning as `BackfillState.deferredDetail`; absent in an older record. */
+  deferredDetail?: string[];
   /** W92d · Same meaning and same compatibility rule as `BackfillState.parkedEmpty`; spelled out here so a change to one is forced to be a change to the other. */
   parkedEmpty?: string[];
   detailToday: DailyCounter;
@@ -1984,6 +1999,8 @@ export function headerOf(state: BackfillState): BackfillHeader {
     archivedCount: state.archived.length,
     detailOutcomes: state.detailOutcomes,
     emptyStreak: state.emptyStreak,
+    ...(state.detailStall ? { detailStall: state.detailStall } : {}),
+    ...(state.deferredDetail?.length ? { deferredDetail: state.deferredDetail } : {}),
     parkedEmpty: state.parkedEmpty,
     detailToday: state.detailToday,
     lastFetchAt: state.lastFetchAt,
@@ -2029,6 +2046,10 @@ export function stateFrom(
     //    turn into NaN. The parked list is filtered to strings for the same reason
     //    the failure list is validated on read: what sits at a storage key can be
     //    anything, and an id of unknown shape is not an id to skip.
+    ...(typeof header.detailStall?.id === 'string' && Number.isInteger(header.detailStall.count)
+      ? { detailStall: { ...header.detailStall } } : {}),
+    ...(Array.isArray(header.deferredDetail)
+      ? { deferredDetail: header.deferredDetail.filter((id) => typeof id === 'string') } : {}),
     emptyStreak: typeof header.emptyStreak === 'number' && Number.isFinite(header.emptyStreak) && header.emptyStreak > 0
       ? Math.floor(header.emptyStreak)
       : 0,

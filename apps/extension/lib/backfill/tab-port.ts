@@ -135,6 +135,7 @@ import {
   ALLOWED_BACKFILL_METHODS,
   MAX_BODY_ARRAY_ITEMS,
   MAX_FORM_REQUEST_BODY_BYTES,
+  MAX_ARRAY_REQUEST_BODY_BYTES,
   MAX_REQUEST_BODY_BYTES,
   type BackfillEnumPlan,
   type BackfillMethod,
@@ -609,7 +610,8 @@ export function checkBackfillRequest(
 
   // 7 · The closed-set validation of a POST segment's body.
   if (typeof spec.body !== 'string') return refuseRequest('refused: POST request has no string body');
-  if (new TextEncoder().encode(spec.body).byteLength > MAX_REQUEST_BODY_BYTES) {
+  const ceiling = post.bodyArrayKeys?.length ? MAX_ARRAY_REQUEST_BODY_BYTES : MAX_REQUEST_BODY_BYTES;
+  if (new TextEncoder().encode(spec.body).byteLength > ceiling) {
     return refuseRequest('refused: request body exceeds MAX_REQUEST_BODY_BYTES');
   }
   if (spec.contentType !== post.contentType) {

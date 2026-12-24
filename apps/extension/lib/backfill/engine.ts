@@ -744,6 +744,9 @@ export async function markScopeRetried(
   return true;
 }
 
+/** Consecutive failed body requests for one conversation before it steps aside. */
+export const DETAIL_STALL_LIMIT = 3;
+
 /** Classify a non-2xx: rate-limit family vs everything else. Both stop, but they leave different traces. */
 function haltReasonForStatus(
   status: number,
@@ -1337,6 +1340,9 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
    */
   const unjudged = (): { verdict?: false } => (attemptUnanswered() ? { verdict: false } : {});
 
+  /** The debt whose body is being requested, for `halt`'s stall count. */
+  let currentDetailId: string | null = null;
+
   const halt = async (
     reason: HaltReason,
     detail: string,
@@ -1429,6 +1435,16 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
      */
     if (opts2.verdict !== false) state.haltRetried = undefined;
     redecting = false;
+    // A failure that belongs to one conversation must not hold the whole queue.
+    if (currentDetailId !== null && (reason === 'transport-error' || reason === 'auth-refused')) {
+      const count = state.detailStall?.id === currentDetailId ? state.detailStall.count + 1 : 1;
+      if (count < DETAIL_STALL_LIMIT) {
+        state.detailStall = { id: currentDetailId, count };
+      } else {
+        state.deferredDetail = [...(state.deferredDetail ?? []), currentDetailId];
+        delete state.detailStall;
+      }
+    }
     await persist(state);
     // Only the technical detail is logged, never a conversation body.
     console.warn(
@@ -2945,7 +2961,13 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     if (archivedThisRun.length >= budget) return finish('budget-exhausted');
     if (dailyCap !== null && state.detailToday.count >= dailyCap) return finish('daily-cap');
 
-    const id = nextDebt(state);
+    const deferred = new Set(state.deferredDetail ?? []);
+    let id = state.pending.find((pendingId) => !deferred.has(pendingId)) ?? null;
+    if (id === null) {
+      // Only the ones that kept failing are left: try them again.
+      delete state.deferredDetail;
+      id = nextDebt(state);
+    }
     if (id === null) break;
 
     /**
@@ -2968,13 +2990,16 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
      */
     if (isParkedEmpty(state, id)) {
       const parked = new Set(state.parkedEmpty ?? []);
-      if (state.pending.every((pendingId) => parked.has(pendingId))) {
-        return finish('detail-empty-parked');
+      if (state.pending.every((pendingId) => parked.has(pendingId) || deferred.has(pendingId))) {
+        if (state.pending.every((pendingId) => parked.has(pendingId))) return finish('detail-empty-parked');
+        delete state.deferredDetail;
+        continue;
       }
       rotatePendingToTail(state, id);
       continue;
     }
 
+    currentDetailId = id;
     await detailPacer.gate();
     // 🔴 The moment is persisted **before the request goes out**. Body-fetching is
     // the segment that really has to be gentle: if the SW is reclaimed mid-fetch, or

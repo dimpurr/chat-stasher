@@ -448,6 +448,15 @@ export type BackfillContentType = (typeof ALLOWED_BACKFILL_CONTENT_TYPES)[number
 export const MAX_REQUEST_BODY_BYTES = 4096;
 
 /**
+ * The ceiling for a JSON body whose plan declares an array key (Grok's
+ * `responseIds`). `MAX_REQUEST_BODY_BYTES` assumes "tens of bytes", but this body
+ * grows with the conversation: at about 39 bytes per id it passed 4 KiB near 105
+ * responses, the request was refused page-side, and that conversation failed on
+ * every retry. 256 KiB covers `MAX_BODY_ARRAY_ITEMS` ids of that size.
+ */
+export const MAX_ARRAY_REQUEST_BODY_BYTES = 256 * 1024;
+
+/**
  * 🔴 W101 · The byte ceiling for a **form** request body — today, only Gemini's
  * `batchexecute` body (`FormPostSpec`, `encoding: 'form'`). The JSON ceiling
  * above is unchanged.
