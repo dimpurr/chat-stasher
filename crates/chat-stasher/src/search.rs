@@ -1173,8 +1173,7 @@ where
 {
     let mut progress = progress;
     let backends = store.backends()?;
-    let (repo, _adoption) = crate::orphans::open_adopting(&store.cfg, &backends, mk)
-        .context("open repository for search")?;
+    store.read_lazily(&backends, mk, "open repository for search", |repo, miss| {
 
     let snaps = repo
         .get_all_snapshots()
@@ -1252,8 +1251,11 @@ where
     // damaged snapshot could have governed cannot be listed at all. The
     // strict single-identity paths (`read --session`, the FTS build) close
     // on that state instead.
-    let (control_policy, _damage_notes) =
-        crate::deletion_control::load_reader_policy_with_notes(&repo, &grouped_hosts)?;
+    let (control_policy, damage_notes) =
+        crate::deletion_control::load_reader_policy_with_notes(repo, &grouped_hosts)?;
+    if damage_notes.index_miss {
+        miss.note();
+    }
 
     for (host, host_snaps) in grouped_hosts {
         // The machine-level identity comes from the host's **newest** snapshot
@@ -1343,7 +1345,7 @@ where
             // the walk runs, on the same terms.
             if let Some(cache) = cache {
                 if let Some(cached) = cache.load(&snap_id) {
-                    if trees_available.holds(&repo, &backends, &cached.trees) {
+                    if trees_available.holds(repo, &backends, &cached.trees) {
                         let mut index_nodes_from_cache: BTreeMap<
                             String,
                             rustic_core::repofile::Node,
@@ -1392,7 +1394,7 @@ where
                 }
             }
 
-            let root = match repo.node_from_snapshot_and_path(snap, "") {
+            let root = match miss.watch(repo.node_from_snapshot_and_path(snap, "")) {
                 Ok(node) => node,
                 Err(e) => {
                     report.unreadable.push(format!(
@@ -1408,10 +1410,10 @@ where
                     continue;
                 }
             };
-            let entries = match repo
+            let listed = repo
                 .ls(&root, &LsOptions::default())
-                .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>())
-            {
+                .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>());
+            let entries = match miss.watch(listed) {
                 Ok(entries) => entries,
                 Err(e) => {
                     report.unreadable.push(format!(
@@ -1550,7 +1552,7 @@ where
         let mut machines_with_index: BTreeSet<String> = BTreeSet::new();
         for (machine, node) in &index_nodes {
             let mut buf = Vec::new();
-            match repo.dump(node, &mut buf) {
+            match miss.watch(repo.dump(node, &mut buf)) {
                 Ok(()) => {
                     report.index_files_read += 1;
                     machines_with_index.insert(machine.clone());
@@ -1789,6 +1791,7 @@ where
         .sort_by(|a, b| (&a.machine, &a.session_id).cmp(&(&b.machine, &b.session_id)));
     report.machines_with_legacy_index = legacy_index_machines.into_iter().collect();
     Ok(report)
+    })
 }
 
 #[cfg(test)]

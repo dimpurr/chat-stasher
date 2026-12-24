@@ -287,6 +287,9 @@ pub struct BackupStore {
     /// replay shards by default, while retaining exact sequence-bound captured
     /// duplicates; or hand back every shard. See [`DuplicateShardPolicy`].
     shard_policy: DuplicateShardPolicy,
+    /// Packs no index names that this command has already verified, shared with
+    /// [`BackupStore::owned_twin`], so no reader downloads one twice.
+    verified_packs: std::sync::Arc<crate::orphans::VerifiedCache>,
 }
 
 impl BackupStore {
@@ -314,6 +317,7 @@ impl BackupStore {
             mirror_reads: None,
             offline_mirror: false,
             shard_policy: DuplicateShardPolicy::Collapse,
+            verified_packs: std::sync::Arc::default(),
         }
     }
 
@@ -331,6 +335,7 @@ impl BackupStore {
             mirror_reads: None,
             offline_mirror: false,
             shard_policy: DuplicateShardPolicy::Collapse,
+            verified_packs: std::sync::Arc::default(),
         }
     }
 
@@ -507,6 +512,7 @@ impl BackupStore {
             mirror_reads: self.mirror_reads.clone(),
             offline_mirror: self.offline_mirror,
             shard_policy: self.shard_policy,
+            verified_packs: std::sync::Arc::clone(&self.verified_packs),
         }
     }
 
@@ -634,6 +640,55 @@ impl BackupStore {
     ) -> anyhow::Result<(Repository<IndexedFullStatus>, crate::orphans::OrphanOutcome)> {
         let backends = self.backends()?;
         crate::orphans::open_adopting(&self.cfg, &backends, mk)
+    }
+
+    /// Packs no index file names that nothing in this command has verified, as
+    /// `(count, backend bytes)`. A reader does not open them unless a snapshot
+    /// needs one, so a command that certifies the archive has to name them.
+    ///
+    /// # Errors
+    ///
+    /// If the repository cannot be opened, listed or its index files read: the
+    /// count is then unknown, not zero.
+    pub fn unexamined_packs(&self, mk: &MasterKey) -> anyhow::Result<(usize, u64)> {
+        let backends = self.backends()?;
+        let repo = crate::orphans::open_for_survey(&self.cfg, &backends, mk)?;
+        let report = crate::orphans::survey(&repo, &backends)?;
+        let known = self
+            .verified_packs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(report
+            .unindexed
+            .iter()
+            .filter(|(hex, _)| !known.contains_key(hex))
+            .fold((0, 0), |(n, total), (_, bytes)| (n + 1, total + bytes)))
+    }
+
+    /// Run a reader over the archive: [`crate::orphans::read_adopting_lazily`]
+    /// with this store's configuration. `attempt` may run twice.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::orphans::read_adopting_lazily`].
+    pub fn read_lazily<T>(
+        &self,
+        backends: &RepositoryBackends,
+        mk: &MasterKey,
+        what: &'static str,
+        attempt: impl FnMut(
+            &Repository<IndexedFullStatus>,
+            &crate::orphans::IndexMiss,
+        ) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        crate::orphans::read_adopting_lazily(
+            &self.cfg,
+            backends,
+            mk,
+            &self.verified_packs,
+            what,
+            attempt,
+        )
     }
 
     /// Like [`BackupStore::open_or_init`], but the freshly created repository
@@ -1291,91 +1346,100 @@ impl BackupStore {
         mk: &MasterKey,
         view: BodyView,
     ) -> anyhow::Result<(Vec<u8>, Vec<(String, String)>)> {
-        let (repo, _adoption) = self
-            .open_indexed(mk)
-            .context("open repository for session content")?;
-        self.require_sound_packs(&repo)?;
-        let snaps = repo
-            .get_all_snapshots()
-            .context("list snapshots")
-            .map_err(|error| self.explain_short_files(error))?;
-        let grouped_hosts = crate::readback::snapshots_by_host_newest_first(snaps);
-        // ADR-046 (draft) Phase 1: an explicit session read is a reader, so
-        // the effective control stream is folded from the union of every
-        // host's newest snapshot before any body is fetched, and an omitted
-        // identity is a typed refusal the command layer distinguishes from a
-        // read that did not finish. An unreadable or conflicting control
-        // stream is an `Err`: this call fails closed — it never answers from
-        // a policy it could not establish.
-        let control_policy =
-            crate::deletion_control::load_strict_reader_policy(&repo, &grouped_hosts)?;
-        if let visibility @ (crate::deletion_control::Visibility::Hidden
-        | crate::deletion_control::Visibility::Purged
-        | crate::deletion_control::Visibility::RedactedThroughCutoff { .. }) =
-            control_policy.visibility(machine, session_id)
-        {
-            return Err(anyhow::anyhow!(crate::deletion_control::SessionOmitted {
-                machine: machine.to_string(),
-                session_id: session_id.to_string(),
-                state: visibility,
-            }));
-        }
-        let Some(host_snaps) = grouped_hosts
-            .into_iter()
-            .find(|(host, _)| host == machine)
-            .map(|(_, snaps)| snaps)
-        else {
-            // Offline, "this repository" is only what the mirror copy holds:
-            // the destination was not contacted, so an empty partition set
-            // proves nothing about it (W1053 — the same three-state rule the
-            // deadline wording keeps, because absence offline is unknown).
-            if self.is_offline_mirror() {
-                let mirror_of = self.offline_mirror_of();
-                return Err(anyhow!(
-                    "no snapshot for machine `{machine}` in the local mirror copy of \
+        let backends = self.backends()?;
+        self.read_lazily(
+            &backends,
+            mk,
+            "open repository for session content",
+            |repo, miss| {
+                self.require_sound_packs(repo)?;
+                let snaps = repo
+                    .get_all_snapshots()
+                    .context("list snapshots")
+                    .map_err(|error| self.explain_short_files(error))?;
+                let grouped_hosts = crate::readback::snapshots_by_host_newest_first(snaps);
+                // ADR-046 (draft) Phase 1: an explicit session read is a reader, so
+                // the effective control stream is folded from the union of every
+                // host's newest snapshot before any body is fetched, and an omitted
+                // identity is a typed refusal the command layer distinguishes from a
+                // read that did not finish. An unreadable or conflicting control
+                // stream is an `Err`: this call fails closed — it never answers from
+                // a policy it could not establish.
+                let control_policy = crate::deletion_control::load_strict_reader_policy_watching(
+                    repo,
+                    &grouped_hosts,
+                    miss,
+                )?;
+                if let visibility @ (crate::deletion_control::Visibility::Hidden
+                | crate::deletion_control::Visibility::Purged
+                | crate::deletion_control::Visibility::RedactedThroughCutoff {
+                    ..
+                }) = control_policy.visibility(machine, session_id)
+                {
+                    return Err(anyhow::anyhow!(crate::deletion_control::SessionOmitted {
+                        machine: machine.to_string(),
+                        session_id: session_id.to_string(),
+                        state: visibility,
+                    }));
+                }
+                let Some(host_snaps) = grouped_hosts
+                    .into_iter()
+                    .find(|(host, _)| host == machine)
+                    .map(|(_, snaps)| snaps)
+                else {
+                    // Offline, "this repository" is only what the mirror copy holds:
+                    // the destination was not contacted, so an empty partition set
+                    // proves nothing about it (W1053 — the same three-state rule the
+                    // deadline wording keeps, because absence offline is unknown).
+                    if self.is_offline_mirror() {
+                        let mirror_of = self.offline_mirror_of();
+                        return Err(anyhow!(
+                            "no snapshot for machine `{machine}` in the local mirror copy of \
                      `{mirror_of}` it was read from (--offline) — the destination was not \
                      contacted, so whether its repository holds a snapshot for this machine \
                      is unknown, not a measured absence"
-                ));
-            }
-            return Err(anyhow!(
-                "no snapshot for machine `{machine}` in this repository"
-            ));
-        };
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "no snapshot for machine `{machine}` in this repository"
+                    ));
+                };
 
-        let snapshots_held = host_snaps.len();
-        if let Some(result) = dump_cumulative_session(
-            &repo,
-            &host_snaps,
-            machine,
-            session_id,
-            self.body_cache.as_ref(),
-            self.shard_policy,
-            view,
-        )? {
-            return Ok(result);
-        }
-        // Reached only when every snapshot of the machine was walked and none
-        // held the session — a proof of absence rather than a failure to look.
-        // Offline, the walk read every snapshot **the mirror copy** holds, and
-        // the destination may hold more (W1053), so the proof the online
-        // wording claims is not this read's to make: the session stays
-        // unknown, and the exit family that follows is "did not finish".
-        if self.is_offline_mirror() {
-            let mirror_of = self.offline_mirror_of();
-            return Err(anyhow!(
-                "session `{}` holds no shards in any of the {snapshots_held} snapshots of \
+                let snapshots_held = host_snaps.len();
+                if let Some(result) = dump_cumulative_session(
+                    repo,
+                    &host_snaps,
+                    machine,
+                    session_id,
+                    self.body_cache.as_ref(),
+                    self.shard_policy,
+                    view,
+                )? {
+                    return Ok(result);
+                }
+                // Reached only when every snapshot of the machine was walked and none
+                // held the session — a proof of absence rather than a failure to look.
+                // Offline, the walk read every snapshot **the mirror copy** holds, and
+                // the destination may hold more (W1053), so the proof the online
+                // wording claims is not this read's to make: the session stays
+                // unknown, and the exit family that follows is "did not finish".
+                if self.is_offline_mirror() {
+                    let mirror_of = self.offline_mirror_of();
+                    return Err(anyhow!(
+                        "session `{}` holds no shards in any of the {snapshots_held} snapshots of \
                  machine `{machine}` the local mirror copy of `{mirror_of}` holds (--offline; \
                  all of them were read) — the destination was not contacted and may hold \
                  newer snapshots, so this is unknown, not a proof the session is absent",
-                crate::id::short_session_id(session_id),
-            ));
-        }
-        Err(anyhow!(
+                        crate::id::short_session_id(session_id),
+                    ));
+                }
+                Err(anyhow!(
             "session `{}` holds no shards in any of the {snapshots_held} snapshots of machine \
              `{machine}` (all of them were read)",
             crate::id::short_session_id(session_id),
         ))
+            },
+        )
     }
 
     /// Dump the sealed shards of **several** selected sessions in one repository
@@ -1430,43 +1494,49 @@ impl BackupStore {
         wanted: &BTreeSet<(String, String)>,
         view: BodyView,
     ) -> anyhow::Result<BTreeMap<(String, String), (Vec<u8>, Vec<(String, String)>)>> {
-        let mut out = BTreeMap::new();
         if wanted.is_empty() {
-            return Ok(out);
+            return Ok(BTreeMap::new());
         }
-        let (repo, _adoption) = self
-            .open_indexed(mk)
-            .context("open repository for export")?;
-        self.require_sound_packs(&repo)?;
-        let snaps = repo
-            .get_all_snapshots()
-            .context("list snapshots")
-            .map_err(|error| self.explain_short_files(error))?;
+        let backends = self.backends()?;
+        self.read_lazily(
+            &backends,
+            mk,
+            "open repository for export",
+            |repo, _miss| {
+                let mut out = BTreeMap::new();
+                self.require_sound_packs(repo)?;
+                let snaps = repo
+                    .get_all_snapshots()
+                    .context("list snapshots")
+                    .map_err(|error| self.explain_short_files(error))?;
 
-        for (machine, host_snaps) in crate::readback::snapshots_by_host_newest_first(snaps) {
-            let wanted_here: BTreeSet<&str> = wanted
-                .iter()
-                .filter(|(m, _)| m == &machine)
-                .map(|(_, s)| s.as_str())
-                .collect();
-            if wanted_here.is_empty() {
-                continue;
-            }
-            for session_id in wanted_here {
-                if let Some(result) = dump_cumulative_session(
-                    &repo,
-                    &host_snaps,
-                    &machine,
-                    session_id,
-                    self.body_cache.as_ref(),
-                    self.shard_policy,
-                    view,
-                )? {
-                    out.insert((machine.clone(), session_id.to_string()), result);
+                for (machine, host_snaps) in crate::readback::snapshots_by_host_newest_first(snaps)
+                {
+                    let wanted_here: BTreeSet<&str> = wanted
+                        .iter()
+                        .filter(|(m, _)| m == &machine)
+                        .map(|(_, s)| s.as_str())
+                        .collect();
+                    if wanted_here.is_empty() {
+                        continue;
+                    }
+                    for session_id in wanted_here {
+                        if let Some(result) = dump_cumulative_session(
+                            repo,
+                            &host_snaps,
+                            &machine,
+                            session_id,
+                            self.body_cache.as_ref(),
+                            self.shard_policy,
+                            view,
+                        )? {
+                            out.insert((machine.clone(), session_id.to_string()), result);
+                        }
+                    }
                 }
-            }
-        }
-        Ok(out)
+                Ok(out)
+            },
+        )
     }
 }
 

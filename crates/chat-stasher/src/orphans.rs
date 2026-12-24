@@ -406,13 +406,33 @@ fn verify_for_adoption(
     backends: &RepositoryBackends,
     unindexed: &[(String, u64)],
     mk: &MasterKey,
+    cache: Option<&VerifiedCache>,
 ) -> Result<(Vec<IndexPack>, Vec<ExcludedTorn>), crate::packcheck::PackError> {
     let be = backends.repository();
     let mut verified = Vec::new();
     let mut torn = Vec::new();
     for (hex, listed) in unindexed {
+        let known = cache.and_then(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(hex)
+                .cloned()
+        });
+        if let Some(pack) = known {
+            verified.push(pack);
+            continue;
+        }
         match crate::packcheck::verify_pack(&be, hex, *listed, mk) {
-            Ok(pack) => verified.push(pack),
+            Ok(pack) => {
+                if let Some(cache) = cache {
+                    cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(hex.clone(), pack.clone());
+                }
+                verified.push(pack);
+            }
             Err(err) => {
                 let check = Err::<(), _>(&err);
                 match crate::debris::classify_pack(Some(false), &check) {
@@ -712,6 +732,110 @@ pub fn open_adopting(
     index_adopting(opened, backends, mk)
 }
 
+/// Packs verified earlier in this command, by hex id, so that a second read of
+/// the same store downloads none of them again.
+pub type VerifiedCache = std::sync::Mutex<BTreeMap<String, IndexPack>>;
+
+/// Where a reader records that the index it walks did not name something the
+/// archive refers to. Errors that reach the caller classify themselves; this is
+/// for the places that answer around such an error (an older snapshot, a
+/// warning, an "unreadable" row), which would otherwise hide it.
+#[derive(Debug, Default)]
+pub struct IndexMiss(std::cell::Cell<bool>);
+
+impl IndexMiss {
+    /// Record a miss.
+    pub fn note(&self) {
+        self.0.set(true);
+    }
+
+    /// Hand `result` back, recording it when it is an index miss.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `result` carried.
+    pub fn watch<T>(&self, result: rustic_core::RusticResult<T>) -> rustic_core::RusticResult<T> {
+        if result
+            .as_ref()
+            .is_err_and(|error| crate::readback::index_race_rustic(error))
+        {
+            self.note();
+        }
+        result
+    }
+
+    fn seen(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// Run a **reader** over the archive, paying for packs no index file names only
+/// when it needs one of them.
+///
+/// `attempt` first runs over the plain index. A tree or blob that index does
+/// not name is an error there, never an empty answer, so an attempt that saw no
+/// miss answered exactly what the adopting open would have. Only after a miss,
+/// and only when such packs exist, are they downloaded, verified and adopted and
+/// `attempt` run again; it must therefore start from nothing each time.
+///
+/// Readers only. A push keeps [`index_adopting`]: it deduplicates against the
+/// adopted packs and names them in an index file.
+///
+/// # Errors
+///
+/// If the repository cannot be opened or indexed (worded with `what`), or the
+/// attempt that answers fails.
+pub fn read_adopting_lazily<T>(
+    cfg: &StoreConfig,
+    backends: &RepositoryBackends,
+    mk: &MasterKey,
+    cache: &VerifiedCache,
+    what: &'static str,
+    mut attempt: impl FnMut(&Repository<IndexedFullStatus>, &IndexMiss) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let repo = open_for_survey(cfg, backends, mk)
+        .and_then(|repo| repo.to_indexed().context("index repository"))
+        .map_err(|error| explain_short_files(backends, error))
+        .context(what)?;
+    let miss = IndexMiss::default();
+    let first = attempt(&repo, &miss);
+    let missed = miss.seen()
+        || first
+            .as_ref()
+            .err()
+            .is_some_and(crate::readback::index_race_in);
+    if !missed {
+        return first;
+    }
+    let report = survey(&repo, backends)?;
+    if report.unindexed.is_empty() {
+        // The plain index is all there is: this answer is the final one.
+        return first;
+    }
+    drop(repo);
+    let (packs, bytes) = {
+        let known = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        report
+            .unindexed
+            .iter()
+            .filter(|(hex, _)| !known.contains_key(hex))
+            .fold((0_usize, 0_u64), |(n, total), (_, bytes)| {
+                (n + 1, total + bytes)
+            })
+    };
+    eprintln!(
+        "[read] slow: this read needs data that no index file names (left by a push that is \
+         still running or was cut off), so {packs} pack(s), {bytes} bytes, are being downloaded \
+         and checked first"
+    );
+    let opened = open_for_survey(cfg, backends, mk)?;
+    let (repo, _adoption) = index_adopting_with(opened, backends, mk, Some(cache))
+        .context("adopt the packs no index file names")?;
+    attempt(&repo, &IndexMiss::default())
+}
+
 /// The plain-index fallback every refusal returns: the index this repository had
 /// before this module existed, plus the reason it was not adopted.
 ///
@@ -746,7 +870,16 @@ pub fn index_adopting<S: Open>(
     backends: &RepositoryBackends,
     mk: &MasterKey,
 ) -> anyhow::Result<(Repository<IndexedFullStatus>, OrphanOutcome)> {
-    index_adopting_unexplained(repo, backends, mk)
+    index_adopting_with(repo, backends, mk, None)
+}
+
+fn index_adopting_with<S: Open>(
+    repo: Repository<S>,
+    backends: &RepositoryBackends,
+    mk: &MasterKey,
+    cache: Option<&VerifiedCache>,
+) -> anyhow::Result<(Repository<IndexedFullStatus>, OrphanOutcome)> {
+    index_adopting_unexplained(repo, backends, mk, cache)
         .map_err(|error| explain_short_files(backends, error))
 }
 
@@ -860,6 +993,7 @@ fn index_adopting_unexplained<S: Open>(
     repo: Repository<S>,
     backends: &RepositoryBackends,
     mk: &MasterKey,
+    cache: Option<&VerifiedCache>,
 ) -> anyhow::Result<(Repository<IndexedFullStatus>, OrphanOutcome)> {
     let initial = survey_inventory(&repo, backends)?;
     let report = initial.report;
@@ -901,7 +1035,7 @@ fn index_adopting_unexplained<S: Open>(
     // these entries directly; it must not list packs again after
     // verification, because a pack appearing in that second listing would
     // otherwise enter the dedup index unread.
-    let (verified, torn) = match verify_for_adoption(backends, &report.unindexed, mk) {
+    let (verified, torn) = match verify_for_adoption(backends, &report.unindexed, mk, cache) {
         Ok(verified) => verified,
         Err(why) => return refused(repo, report, why.to_string()),
     };

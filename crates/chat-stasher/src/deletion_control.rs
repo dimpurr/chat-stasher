@@ -562,6 +562,8 @@ pub struct ArchiveControlRead {
     pub unreadable_paths: Vec<String>,
     pub skipped_snapshots: Vec<String>,
     pub unestablished_hosts: Vec<String>,
+    /// A skipped snapshot was skipped because the index does not name a tree.
+    pub index_miss: bool,
 }
 
 /// Read the newest copy of every machine's control stream from a destination,
@@ -603,6 +605,7 @@ pub fn collect_archive_control(
             let entries = match listed {
                 Ok(entries) => entries,
                 Err(e) => {
+                    out.index_miss |= crate::readback::index_race_in(&e);
                     out.skipped_snapshots.push(format!(
                         "host `{host}` snapshot {short}: control state could not be read from \
                          this snapshot ({e:#}) — an older one governs, so a hide recorded only \
@@ -659,6 +662,8 @@ pub fn collect_archive_control(
 pub struct PolicyReadNotes {
     pub skipped_snapshots: Vec<String>,
     pub unestablished_hosts: Vec<String>,
+    /// See [`ArchiveControlRead::index_miss`].
+    pub index_miss: bool,
 }
 
 impl PolicyReadNotes {
@@ -691,6 +696,7 @@ pub fn load_reader_policy_with_notes(
     let notes = PolicyReadNotes {
         skipped_snapshots: control.skipped_snapshots,
         unestablished_hosts: control.unestablished_hosts,
+        index_miss: control.index_miss,
     };
     Ok((policy, notes))
 }
@@ -703,7 +709,24 @@ pub fn load_strict_reader_policy(
     repo: &Repository<IndexedFullStatus>,
     hosts: &[(String, Vec<SnapshotFile>)],
 ) -> anyhow::Result<ControlPolicy> {
+    load_strict_reader_policy_watching(repo, hosts, &crate::orphans::IndexMiss::default())
+}
+
+/// [`load_strict_reader_policy`] that records an index miss, which this loader
+/// would otherwise answer around with an older snapshot's control state.
+///
+/// # Errors
+///
+/// As [`load_strict_reader_policy`].
+pub fn load_strict_reader_policy_watching(
+    repo: &Repository<IndexedFullStatus>,
+    hosts: &[(String, Vec<SnapshotFile>)],
+    miss: &crate::orphans::IndexMiss,
+) -> anyhow::Result<ControlPolicy> {
     let (policy, notes) = load_reader_policy_with_notes(repo, hosts)?;
+    if notes.index_miss {
+        miss.note();
+    }
     if !notes.unestablished_hosts.is_empty() {
         anyhow::bail!(
             "the control state of machine(s) {} could not be read from any snapshot, so the \
@@ -792,62 +815,67 @@ pub fn occurrence_inventory(
     session_id: &str,
 ) -> anyhow::Result<OccurrenceInventory> {
     let backends = store.backends()?;
-    let (repo, _adoption) = crate::orphans::open_adopting(&store.cfg, &backends, mk)
-        .context("open repository for purge preview")?;
-    store.require_sound_packs(&repo)?;
-    let snaps = repo
-        .get_all_snapshots()
-        .context("list snapshots for preview")
-        .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
-    let mut inventory = OccurrenceInventory {
-        snapshots_in_repo: snaps.len(),
-        ..OccurrenceInventory::default()
-    };
-    // Newest snapshot of each host first, within each host newest first, so
-    // the report's snapshot list is deterministic rather than ls order.
-    let mut ordered: Vec<SnapshotFile> = Vec::new();
-    for (_host, host_snaps) in crate::readback::snapshots_by_host_newest_first(snaps) {
-        ordered.extend(host_snaps);
-    }
-    for snap in ordered {
-        let root = repo
-            .node_from_snapshot_and_path(&snap, "")
-            .context("read snapshot root for purge preview")?;
-        let entries = repo
-            .ls(&root, &LsOptions::default())
-            .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>())
-            .context("list snapshot tree for purge preview")?;
-        inventory.snapshots_scanned += 1;
-        let mut shard_files = 0usize;
-        let mut bytes = 0u64;
-        for (path, node) in entries {
-            if node.node_type != NodeType::File {
-                continue;
-            }
-            let Some((found_machine, found_session, _shard)) =
-                crate::readback::bucket_shard_path(&path)
-            else {
-                continue;
+    store.read_lazily(
+        &backends,
+        mk,
+        "open repository for purge preview",
+        |repo, _miss| {
+            store.require_sound_packs(repo)?;
+            let snaps = repo
+                .get_all_snapshots()
+                .context("list snapshots for preview")
+                .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
+            let mut inventory = OccurrenceInventory {
+                snapshots_in_repo: snaps.len(),
+                ..OccurrenceInventory::default()
             };
-            if found_machine != machine || found_session != session_id {
-                continue;
+            // Newest snapshot of each host first, within each host newest first, so
+            // the report's snapshot list is deterministic rather than ls order.
+            let mut ordered: Vec<SnapshotFile> = Vec::new();
+            for (_host, host_snaps) in crate::readback::snapshots_by_host_newest_first(snaps) {
+                ordered.extend(host_snaps);
             }
-            shard_files += 1;
-            bytes += node.meta.size;
-        }
-        // A walk failure above is an Err, so reaching here means this
-        // snapshot was completely listed: counting it is sound either way.
-        if shard_files > 0 {
-            inventory.snapshots_with_target.push(SnapshotOccurrence {
-                snapshot_id: snap.id.to_hex().as_str()[..8].to_string(),
-                shard_files,
-                bytes,
-            });
-            inventory.shard_occurrences += shard_files;
-            inventory.bytes += bytes;
-        }
-    }
-    Ok(inventory)
+            for snap in ordered {
+                let root = repo
+                    .node_from_snapshot_and_path(&snap, "")
+                    .context("read snapshot root for purge preview")?;
+                let entries = repo
+                    .ls(&root, &LsOptions::default())
+                    .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>())
+                    .context("list snapshot tree for purge preview")?;
+                inventory.snapshots_scanned += 1;
+                let mut shard_files = 0usize;
+                let mut bytes = 0u64;
+                for (path, node) in entries {
+                    if node.node_type != NodeType::File {
+                        continue;
+                    }
+                    let Some((found_machine, found_session, _shard)) =
+                        crate::readback::bucket_shard_path(&path)
+                    else {
+                        continue;
+                    };
+                    if found_machine != machine || found_session != session_id {
+                        continue;
+                    }
+                    shard_files += 1;
+                    bytes += node.meta.size;
+                }
+                // A walk failure above is an Err, so reaching here means this
+                // snapshot was completely listed: counting it is sound either way.
+                if shard_files > 0 {
+                    inventory.snapshots_with_target.push(SnapshotOccurrence {
+                        snapshot_id: snap.id.to_hex().as_str()[..8].to_string(),
+                        shard_files,
+                        bytes,
+                    });
+                    inventory.shard_occurrences += shard_files;
+                    inventory.bytes += bytes;
+                }
+            }
+            Ok(inventory)
+        },
+    )
 }
 
 /// Build one validated hide/unhide record for the CLI to append. The

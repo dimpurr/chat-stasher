@@ -364,7 +364,7 @@ const TEST_RACE_WAIT_DIR_ENV: &str = "CHAT_STASHER_TEST_HOLD_INDEX_RACE_WAIT";
 const INDEX_RACE_ERROR_CODES: [&str; 3] = ["I001", "I002", "I003"];
 
 /// Whether a `rustic_core` error is an index-miss (`I001`/`I002`/`I003`).
-fn index_race_rustic(error: &rustic_core::RusticError) -> bool {
+pub(crate) fn index_race_rustic(error: &rustic_core::RusticError) -> bool {
     INDEX_RACE_ERROR_CODES
         .iter()
         .any(|code| error.is_code(code))
@@ -376,7 +376,7 @@ fn index_race_rustic(error: &rustic_core::RusticError) -> bool {
 /// RusticError>` — which is itself the chain root, per how `anyhow` keeps
 /// the boxed type — so the downcast targets the box first and the bare
 /// error second. Context layers above it never hide the root.
-fn index_race_in(error: &anyhow::Error) -> bool {
+pub(crate) fn index_race_in(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         let rustic = match cause.downcast_ref::<Box<rustic_core::RusticError>>() {
             Some(boxed) => boxed.as_ref(),
@@ -549,32 +549,38 @@ impl BackupStore {
         machine: &str,
     ) -> anyhow::Result<Vec<crate::provenance::ProvenanceObservation>> {
         let backends = self.backends()?;
-        let (repo, _adoption) = crate::orphans::open_adopting(&self.cfg, &backends, mk)
-            .context("open repository for provenance observations")?;
-        self.require_sound_packs(&repo)?;
-        let snapshots = snapshots_by_host_newest_first(
-            repo.get_all_snapshots()
-                .map_err(|error| crate::orphans::explain_short_files(&backends, error.into()))?,
-        );
-        let Some((_, host_snaps)) = snapshots.into_iter().find(|(host, _)| host == machine) else {
-            anyhow::bail!("no snapshot for machine `{machine}` in this repository");
-        };
-        for snapshot in host_snaps {
-            let root = repo.node_from_snapshot_and_path(&snapshot, "")?;
-            let entries = repo
-                .ls(&root, &LsOptions::default())?
-                .collect::<rustic_core::RusticResult<Vec<_>>>()?;
-            for (path, node) in entries {
-                if node.node_type != NodeType::File || !is_provenance_path(&path, machine) {
-                    continue;
+        self.read_lazily(
+            &backends,
+            mk,
+            "open repository for provenance observations",
+            |repo, _miss| {
+                self.require_sound_packs(repo)?;
+                let snapshots =
+                    snapshots_by_host_newest_first(repo.get_all_snapshots().map_err(|error| {
+                        crate::orphans::explain_short_files(&backends, error.into())
+                    })?);
+                let Some((_, host_snaps)) = snapshots.into_iter().find(|(host, _)| host == machine)
+                else {
+                    anyhow::bail!("no snapshot for machine `{machine}` in this repository");
+                };
+                for snapshot in host_snaps {
+                    let root = repo.node_from_snapshot_and_path(&snapshot, "")?;
+                    let entries = repo
+                        .ls(&root, &LsOptions::default())?
+                        .collect::<rustic_core::RusticResult<Vec<_>>>()?;
+                    for (path, node) in entries {
+                        if node.node_type != NodeType::File || !is_provenance_path(&path, machine) {
+                            continue;
+                        }
+                        let mut bytes = Vec::new();
+                        repo.dump(&node, &mut bytes)
+                            .context("read archived provenance observations")?;
+                        return crate::provenance::parse_observations(&bytes);
+                    }
                 }
-                let mut bytes = Vec::new();
-                repo.dump(&node, &mut bytes)
-                    .context("read archived provenance observations")?;
-                return crate::provenance::parse_observations(&bytes);
-            }
-        }
-        Ok(Vec::new())
+                Ok(Vec::new())
+            },
+        )
     }
 
     /// Read every machine's `meta/<machine>/writer.json` from its newest
@@ -586,38 +592,45 @@ impl BackupStore {
     /// marker ([`crate::sidecar::writer_machine`]) — never by a local path.
     pub fn read_archived_writers(&self, mk: &MasterKey) -> anyhow::Result<ArchivedWriters> {
         let backends = self.backends()?;
-        let (repo, _adoption) = crate::orphans::open_adopting(&self.cfg, &backends, mk)
-            .context("open repository for writer versions")?;
-        self.require_sound_packs(&repo)?;
-        let mut out = ArchivedWriters::default();
-        for snapshot in newest_snapshot_per_host(
-            repo.get_all_snapshots()
-                .map_err(|error| crate::orphans::explain_short_files(&backends, error.into()))?,
-        ) {
-            out.machines.insert(snapshot.hostname.clone());
-            let root = repo.node_from_snapshot_and_path(&snapshot, "")?;
-            let entries = repo
-                .ls(&root, &LsOptions::default())?
-                .collect::<rustic_core::RusticResult<Vec<_>>>()?;
-            for (path, node) in entries {
-                let Some(machine) = crate::sidecar::writer_machine(&path) else {
-                    continue;
-                };
-                let mut bytes = Vec::new();
-                repo.dump(&node, &mut bytes)?;
-                match serde_json::from_slice::<crate::sidecar::WriterVersionRecord>(&bytes) {
-                    // A record whose own `machine_id` disagrees with its path is
-                    // not a version for either machine: it is unreadable.
-                    Ok(record) if record.machine_id == machine => {
-                        out.records.insert(machine, record);
-                    }
-                    _ => {
-                        out.unreadable.insert(machine);
+        self.read_lazily(
+            &backends,
+            mk,
+            "open repository for writer versions",
+            |repo, _miss| {
+                self.require_sound_packs(repo)?;
+                let mut out = ArchivedWriters::default();
+                for snapshot in
+                    newest_snapshot_per_host(repo.get_all_snapshots().map_err(|error| {
+                        crate::orphans::explain_short_files(&backends, error.into())
+                    })?)
+                {
+                    out.machines.insert(snapshot.hostname.clone());
+                    let root = repo.node_from_snapshot_and_path(&snapshot, "")?;
+                    let entries = repo
+                        .ls(&root, &LsOptions::default())?
+                        .collect::<rustic_core::RusticResult<Vec<_>>>()?;
+                    for (path, node) in entries {
+                        let Some(machine) = crate::sidecar::writer_machine(&path) else {
+                            continue;
+                        };
+                        let mut bytes = Vec::new();
+                        repo.dump(&node, &mut bytes)?;
+                        match serde_json::from_slice::<crate::sidecar::WriterVersionRecord>(&bytes)
+                        {
+                            // A record whose own `machine_id` disagrees with its path is
+                            // not a version for either machine: it is unreadable.
+                            Ok(record) if record.machine_id == machine => {
+                                out.records.insert(machine, record);
+                            }
+                            _ => {
+                                out.unreadable.insert(machine);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        Ok(out)
+                Ok(out)
+            },
+        )
     }
 
     /// Read only the newest snapshot per machine.
@@ -639,148 +652,157 @@ impl BackupStore {
         mk: &MasterKey,
     ) -> anyhow::Result<(ReadAllReport, bool)> {
         let backends = self.backends()?;
-        let (repo, _adoption) = crate::orphans::open_adopting(&self.cfg, &backends, mk)
-            .context("open repository for read-all")?;
-        self.require_sound_packs(&repo)?;
+        self.read_lazily(
+            &backends,
+            mk,
+            "open repository for read-all",
+            |repo, miss| {
+                self.require_sound_packs(repo)?;
 
-        let snaps = repo
-            .get_all_snapshots()
-            .context("list snapshots")
-            .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
-        // `get_all_snapshots` reads every snapshot file under `snapshots/` —
-        // that is the (one and only) snapshot read cost of this command.
-        let snapshots_in_repo = snaps.len();
-        let newest = newest_snapshot_per_host(snaps);
+                let snaps = repo
+                    .get_all_snapshots()
+                    .context("list snapshots")
+                    .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
+                // `get_all_snapshots` reads every snapshot file under `snapshots/` —
+                // that is the (one and only) snapshot read cost of this command.
+                let snapshots_in_repo = snaps.len();
+                let newest = newest_snapshot_per_host(snaps);
 
-        let mut report = ReadAllReport::default();
-        report.snapshots_in_repo = snapshots_in_repo;
-        let mut raced_index = false;
+                let mut report = ReadAllReport::default();
+                report.snapshots_in_repo = snapshots_in_repo;
+                let mut raced_index = false;
 
-        // Machine-log generations, accumulated across the snapshots this read
-        // walks. Kept out of `buckets`/`sessions` entirely (ADR-053 D4).
-        let mut machine_log_shards: MachineLogShards = BTreeMap::new();
+                // Machine-log generations, accumulated across the snapshots this read
+                // walks. Kept out of `buckets`/`sessions` entirely (ADR-053 D4).
+                let mut machine_log_shards: MachineLogShards = BTreeMap::new();
 
-        let mut merges = Vec::new();
-        for snap in newest {
-            let hostname = snap.hostname.clone();
-            let snapshot_id = snap.id.to_hex().as_str().to_string();
-            let snapshot_time = snap.time.to_string();
-            let snapshot_time_unix = snap.time.timestamp().as_second();
+                let mut merges = Vec::new();
+                for snap in newest {
+                    let hostname = snap.hostname.clone();
+                    let snapshot_id = snap.id.to_hex().as_str().to_string();
+                    let snapshot_time = snap.time.to_string();
+                    let snapshot_time_unix = snap.time.timestamp().as_second();
 
-            let root = match repo.node_from_snapshot_and_path(&snap, "") {
-                Ok(n) => n,
-                Err(e) => {
-                    raced_index = raced_index || index_race_rustic(&e);
-                    report.warnings.push(format!(
+                    let root = match repo.node_from_snapshot_and_path(&snap, "") {
+                        Ok(n) => n,
+                        Err(e) => {
+                            raced_index = raced_index || index_race_rustic(&e);
+                            report.warnings.push(format!(
                         "host `{hostname}` snapshot {snapshot_id}: cannot read tree root: {e}"
                     ));
+                            merges.push(MachineMerge {
+                                hostname,
+                                snapshot_id,
+                                snapshot_time,
+                                snapshot_time_unix,
+                                sessions: Vec::new(),
+                            });
+                            continue;
+                        }
+                    };
+                    let entries = repo
+                        .ls(&root, &LsOptions::default())
+                        .context("ls snapshot root")?
+                        .collect::<rustic_core::RusticResult<Vec<_>>>()
+                        .context("collect snapshot entries")?;
+
+                    let mut buckets: BTreeMap<(String, String), Vec<(String, usize)>> =
+                        BTreeMap::new();
+                    for (i, (path, node)) in entries.iter().enumerate() {
+                        if node.node_type != NodeType::File {
+                            continue;
+                        }
+                        if let Some((machine, session, shard)) = bucket_shard_path(path) {
+                            buckets
+                                .entry((machine, session))
+                                .or_default()
+                                .push((shard, i));
+                        }
+                        if let Some(key) = machine_log_shard_path(path) {
+                            collect_machine_log_shard(
+                                &mut machine_log_shards,
+                                path,
+                                key,
+                                node,
+                                &snapshot_id,
+                            );
+                        }
+                    }
+
+                    let mut sessions = Vec::new();
+                    for ((machine, session_id), mut shards) in buckets {
+                        // Bucket names are not the ordering key: the six-digit shard
+                        // sequence is global across all buckets.
+                        shards.sort_by_key(|(n, _)| store_seq_of(n));
+                        let mut concat = Vec::new();
+                        let mut shard_sha256 = Vec::with_capacity(shards.len());
+                        let mut shard_sequences = Vec::with_capacity(shards.len());
+                        let mut shard_bytes = Vec::with_capacity(shards.len());
+                        let mut shard_run_duplicates = Vec::new();
+                        let mut shard_offsets: Vec<usize> = Vec::with_capacity(shards.len());
+                        for (shard, idx) in &shards {
+                            let mut buf = Vec::new();
+                            repo.dump(&entries[*idx].1, &mut buf)
+                                .with_context(|| format!("dump shard {shard}"))?;
+                            let current_index = shard_sha256.len();
+                            for (start, offset) in shard_offsets.iter().copied().enumerate() {
+                                let Some(end_offset) = offset.checked_add(buf.len()) else {
+                                    continue;
+                                };
+                                let ends_at_shard_boundary = end_offset == concat.len()
+                                    || shard_offsets.binary_search(&end_offset).is_ok();
+                                if ends_at_shard_boundary
+                                    && concat.get(offset..end_offset) == Some(buf.as_slice())
+                                {
+                                    shard_run_duplicates.push((start, current_index));
+                                }
+                            }
+                            shard_offsets.push(concat.len());
+                            shard_sha256.push(hex_digest(&Sha256::digest(&buf)));
+                            shard_sequences.push(crate::store::parse_shard_seq(shard));
+                            shard_bytes.push(buf.len() as u64);
+                            concat.extend_from_slice(&buf);
+                        }
+                        sessions.push(SessionBackedUp {
+                            machine,
+                            session_id,
+                            shard_count: shards.len(),
+                            concat_bytes: concat.len() as u64,
+                            sha256: hex_digest(&Sha256::digest(&concat)),
+                            shard_sha256,
+                            shard_sequences,
+                            shard_bytes,
+                            shard_run_duplicates,
+                            // This newest-snapshot view lists one snapshot's files,
+                            // never the accumulated cross-snapshot set, so it has no
+                            // re-seal copy to fold and no fold decision to report.
+                            folded_shard_indices: Vec::new(),
+                        });
+                    }
+
                     merges.push(MachineMerge {
                         hostname,
                         snapshot_id,
                         snapshot_time,
                         snapshot_time_unix,
-                        sessions: Vec::new(),
+                        sessions,
                     });
-                    continue;
                 }
-            };
-            let entries = repo
-                .ls(&root, &LsOptions::default())
-                .context("ls snapshot root")?
-                .collect::<rustic_core::RusticResult<Vec<_>>>()
-                .context("collect snapshot entries")?;
 
-            let mut buckets: BTreeMap<(String, String), Vec<(String, usize)>> = BTreeMap::new();
-            for (i, (path, node)) in entries.iter().enumerate() {
-                if node.node_type != NodeType::File {
-                    continue;
+                merges.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+                // Machine logs are read whether or not a `wanted` session set was
+                // given: a wanted-set answer that omitted a log would be read as "the
+                // archive does not hold it" and force a full re-read of that log, so
+                // the small generation set is always included. Session filtering is
+                // unchanged.
+                report.machine_logs = materialize_machine_logs(repo, machine_log_shards)?;
+                report.machines = merges;
+                if raced_index {
+                    miss.note();
                 }
-                if let Some((machine, session, shard)) = bucket_shard_path(path) {
-                    buckets
-                        .entry((machine, session))
-                        .or_default()
-                        .push((shard, i));
-                }
-                if let Some(key) = machine_log_shard_path(path) {
-                    collect_machine_log_shard(
-                        &mut machine_log_shards,
-                        path,
-                        key,
-                        node,
-                        &snapshot_id,
-                    );
-                }
-            }
-
-            let mut sessions = Vec::new();
-            for ((machine, session_id), mut shards) in buckets {
-                // Bucket names are not the ordering key: the six-digit shard
-                // sequence is global across all buckets.
-                shards.sort_by_key(|(n, _)| store_seq_of(n));
-                let mut concat = Vec::new();
-                let mut shard_sha256 = Vec::with_capacity(shards.len());
-                let mut shard_sequences = Vec::with_capacity(shards.len());
-                let mut shard_bytes = Vec::with_capacity(shards.len());
-                let mut shard_run_duplicates = Vec::new();
-                let mut shard_offsets: Vec<usize> = Vec::with_capacity(shards.len());
-                for (shard, idx) in &shards {
-                    let mut buf = Vec::new();
-                    repo.dump(&entries[*idx].1, &mut buf)
-                        .with_context(|| format!("dump shard {shard}"))?;
-                    let current_index = shard_sha256.len();
-                    for (start, offset) in shard_offsets.iter().copied().enumerate() {
-                        let Some(end_offset) = offset.checked_add(buf.len()) else {
-                            continue;
-                        };
-                        let ends_at_shard_boundary = end_offset == concat.len()
-                            || shard_offsets.binary_search(&end_offset).is_ok();
-                        if ends_at_shard_boundary
-                            && concat.get(offset..end_offset) == Some(buf.as_slice())
-                        {
-                            shard_run_duplicates.push((start, current_index));
-                        }
-                    }
-                    shard_offsets.push(concat.len());
-                    shard_sha256.push(hex_digest(&Sha256::digest(&buf)));
-                    shard_sequences.push(crate::store::parse_shard_seq(shard));
-                    shard_bytes.push(buf.len() as u64);
-                    concat.extend_from_slice(&buf);
-                }
-                sessions.push(SessionBackedUp {
-                    machine,
-                    session_id,
-                    shard_count: shards.len(),
-                    concat_bytes: concat.len() as u64,
-                    sha256: hex_digest(&Sha256::digest(&concat)),
-                    shard_sha256,
-                    shard_sequences,
-                    shard_bytes,
-                    shard_run_duplicates,
-                    // This newest-snapshot view lists one snapshot's files,
-                    // never the accumulated cross-snapshot set, so it has no
-                    // re-seal copy to fold and no fold decision to report.
-                    folded_shard_indices: Vec::new(),
-                });
-            }
-
-            merges.push(MachineMerge {
-                hostname,
-                snapshot_id,
-                snapshot_time,
-                snapshot_time_unix,
-                sessions,
-            });
-        }
-
-        merges.sort_by(|a, b| a.hostname.cmp(&b.hostname));
-        // Machine logs are read whether or not a `wanted` session set was
-        // given: a wanted-set answer that omitted a log would be read as "the
-        // archive does not hold it" and force a full re-read of that log, so
-        // the small generation set is always included. Session filtering is
-        // unchanged.
-        report.machine_logs = materialize_machine_logs(&repo, machine_log_shards)?;
-        report.machines = merges;
-        Ok((report, raced_index))
+                Ok((report, raced_index))
+            },
+        )
     }
 
     /// Cumulative cross-machine read-back merge (`read --all-machines` and `verify` L3).
@@ -850,9 +872,8 @@ impl BackupStore {
         apply_control_policy: bool,
     ) -> anyhow::Result<(ReadAllReport, bool)> {
         let backends = self.backends()?;
-        let (repo, _adoption) = crate::orphans::open_adopting(&self.cfg, &backends, mk)
-            .context("open repository for read-all")?;
-        self.require_sound_packs(&repo)?;
+        self.read_lazily(&backends, mk, "open repository for read-all", |repo, miss| {
+        self.require_sound_packs(repo)?;
 
         let snaps = repo
             .get_all_snapshots()
@@ -887,8 +908,11 @@ impl BackupStore {
             // strict single-identity paths
             // (`BackupStore::read_session_concat`, the FTS build) close on
             // that state instead of summarizing beside it.
-            let (policy, _damage_notes) =
-                crate::deletion_control::load_reader_policy_with_notes(&repo, &grouped_hosts)?;
+            let (policy, damage_notes) =
+                crate::deletion_control::load_reader_policy_with_notes(repo, &grouped_hosts)?;
+            if damage_notes.index_miss {
+                miss.note();
+            }
             Some(policy)
         } else {
             None
@@ -968,7 +992,7 @@ impl BackupStore {
                     let directed = match wanted_here.as_ref() {
                         Some(sessions) if !apply_control_policy => {
                             crate::store::fast_directed_entries(
-                                &repo,
+                                repo,
                                 snap,
                                 &root,
                                 &hostname,
@@ -1197,9 +1221,13 @@ impl BackupStore {
         // archive does not hold it" and force a full re-read of that log, so
         // the small generation set is always included. Session filtering is
         // unchanged.
-        report.machine_logs = materialize_machine_logs(&repo, machine_log_shards)?;
+        report.machine_logs = materialize_machine_logs(repo, machine_log_shards)?;
         report.machines = merges;
+        if raced_index {
+            miss.note();
+        }
         Ok((report, raced_index))
+        })
     }
 
     /// Cross-machine read-back merge (`read --all-machines`).
@@ -1244,59 +1272,64 @@ impl BackupStore {
         machine: &str,
         wanted: &std::collections::BTreeSet<String>,
     ) -> anyhow::Result<BTreeMap<String, Vec<Vec<u8>>>> {
-        let mut out: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
         if wanted.is_empty() {
-            return Ok(out);
+            return Ok(BTreeMap::new());
         }
         let backends = self.backends()?;
-        let (repo, _adoption) = crate::orphans::open_adopting(&self.cfg, &backends, mk)
-            .context("open repository for shard restore")?;
-        self.require_sound_packs(&repo)?;
-        let snaps = repo
-            .get_all_snapshots()
-            .context("list snapshots")
-            .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
-        for snap in newest_snapshot_per_host(snaps) {
-            if snap.hostname != machine {
-                continue;
-            }
-            let root = repo
-                .node_from_snapshot_and_path(&snap, "")
-                .context("read snapshot root for shard restore")?;
-            let entries = repo
-                .ls(&root, &LsOptions::default())
-                .context("ls snapshot root for shard restore")?
-                .collect::<rustic_core::RusticResult<Vec<_>>>()
-                .context("collect snapshot entries for shard restore")?;
-            let mut buckets: BTreeMap<String, Vec<(u64, usize)>> = BTreeMap::new();
-            for (i, (path, node)) in entries.iter().enumerate() {
-                if node.node_type != NodeType::File {
-                    continue;
+        self.read_lazily(
+            &backends,
+            mk,
+            "open repository for shard restore",
+            |repo, _miss| {
+                let mut out: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+                self.require_sound_packs(repo)?;
+                let snaps = repo
+                    .get_all_snapshots()
+                    .context("list snapshots")
+                    .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
+                for snap in newest_snapshot_per_host(snaps) {
+                    if snap.hostname != machine {
+                        continue;
+                    }
+                    let root = repo
+                        .node_from_snapshot_and_path(&snap, "")
+                        .context("read snapshot root for shard restore")?;
+                    let entries = repo
+                        .ls(&root, &LsOptions::default())
+                        .context("ls snapshot root for shard restore")?
+                        .collect::<rustic_core::RusticResult<Vec<_>>>()
+                        .context("collect snapshot entries for shard restore")?;
+                    let mut buckets: BTreeMap<String, Vec<(u64, usize)>> = BTreeMap::new();
+                    for (i, (path, node)) in entries.iter().enumerate() {
+                        if node.node_type != NodeType::File {
+                            continue;
+                        }
+                        let Some((found_machine, session, shard)) = bucket_shard_path(&path) else {
+                            continue;
+                        };
+                        if found_machine != machine || !wanted.contains(&session) {
+                            continue;
+                        }
+                        buckets
+                            .entry(session)
+                            .or_default()
+                            .push((store_seq_of(&shard), i));
+                    }
+                    for (session, mut shards) in buckets {
+                        shards.sort_by_key(|(seq, _)| *seq);
+                        let mut bytes = Vec::with_capacity(shards.len());
+                        for (_, idx) in &shards {
+                            let mut buf = Vec::new();
+                            repo.dump(&entries[*idx].1, &mut buf)
+                                .context("dump shard for restore")?;
+                            bytes.push(buf);
+                        }
+                        out.insert(session, bytes);
+                    }
                 }
-                let Some((found_machine, session, shard)) = bucket_shard_path(&path) else {
-                    continue;
-                };
-                if found_machine != machine || !wanted.contains(&session) {
-                    continue;
-                }
-                buckets
-                    .entry(session)
-                    .or_default()
-                    .push((store_seq_of(&shard), i));
-            }
-            for (session, mut shards) in buckets {
-                shards.sort_by_key(|(seq, _)| *seq);
-                let mut bytes = Vec::with_capacity(shards.len());
-                for (_, idx) in &shards {
-                    let mut buf = Vec::new();
-                    repo.dump(&entries[*idx].1, &mut buf)
-                        .context("dump shard for restore")?;
-                    bytes.push(buf);
-                }
-                out.insert(session, bytes);
-            }
-        }
-        Ok(out)
+                Ok(out)
+            },
+        )
     }
 
     /// Walk **one** machine's snapshots newest-first and hand every session's
@@ -1429,171 +1462,183 @@ impl BackupStore {
         F: FnMut(&str, &[(Option<u64>, Vec<u8>)]) -> anyhow::Result<()>,
     {
         let backends = self.backends()?;
-        let (repo, _adoption) = crate::orphans::open_adopting(&self.cfg, &backends, mk)
-            .context("open repository for archived sessions")?;
-        self.require_sound_packs(&repo)?;
-        let snaps = repo
-            .get_all_snapshots()
-            .context("list snapshots")
-            .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
-        let snapshots_in_repo = snaps.len();
-        // ADR-046 (draft) Phase 1: a single-machine walk still loads the
-        // control union from every host's newest snapshot — control records
-        // sit in each writer's own partition, so machine A's hide of a
-        // machine B identity is honorably loadable here or not at all, and an
-        // unreadable stream fails the walk closed.
-        let grouped_hosts = snapshots_by_host_newest_first(snaps);
-        let control_policy =
-            crate::deletion_control::load_strict_reader_policy(&repo, &grouped_hosts)?;
-        let Some(host_snaps) = grouped_hosts
-            .into_iter()
-            .find(|(host, _)| host == machine)
-            .map(|(_, snaps)| snaps)
-        else {
-            anyhow::bail!("no snapshot for machine `{machine}` in this repository");
-        };
+        self.read_lazily(
+            &backends,
+            mk,
+            "open repository for archived sessions",
+            |repo, miss| {
+                self.require_sound_packs(repo)?;
+                let snaps = repo
+                    .get_all_snapshots()
+                    .context("list snapshots")
+                    .map_err(|error| crate::orphans::explain_short_files(&backends, error))?;
+                let snapshots_in_repo = snaps.len();
+                // ADR-046 (draft) Phase 1: a single-machine walk still loads the
+                // control union from every host's newest snapshot — control records
+                // sit in each writer's own partition, so machine A's hide of a
+                // machine B identity is honorably loadable here or not at all, and an
+                // unreadable stream fails the walk closed.
+                let grouped_hosts = snapshots_by_host_newest_first(snaps);
+                let control_policy = crate::deletion_control::load_strict_reader_policy_watching(
+                    repo,
+                    &grouped_hosts,
+                    miss,
+                )?;
+                let Some(host_snaps) = grouped_hosts
+                    .into_iter()
+                    .find(|(host, _)| host == machine)
+                    .map(|(_, snaps)| snaps)
+                else {
+                    anyhow::bail!("no snapshot for machine `{machine}` in this repository");
+                };
 
-        let mut out = CumulativeSessionRead {
-            sessions: 0,
-            snapshots_scanned: 0,
-            snapshots_in_repo,
-        };
-        // Take the newest copy of each sequence number, while retaining older
-        // sequence numbers that later snapshots no longer contain. Reclaimed
-        // stages can append a new shard after an earlier push, so resolving a
-        // whole session from its newest snapshot would lose the archived prefix.
-        let mut held: BTreeMap<String, BTreeMap<(u64, String), (Option<u64>, String, Node)>> =
-            BTreeMap::new();
-        let mut observations: BTreeMap<String, Vec<crate::provenance::ProvenanceObservation>> =
-            BTreeMap::new();
-        let mut metadata_loaded = false;
-        let mut sequence_paths: BTreeMap<(String, u64), String> = BTreeMap::new();
-        let mut ambiguous_sequences: BTreeSet<(String, u64)> = BTreeSet::new();
-        for snap in &host_snaps {
-            let snap_id = snap.id.to_hex().as_str().to_string();
-            let short = &snap_id[..8.min(snap_id.len())];
-            let root = repo
-                .node_from_snapshot_and_path(snap, "")
-                .with_context(|| format!("snapshot {short}: cannot read tree root"))?;
-            let entries = repo
-                .ls(&root, &LsOptions::default())
-                .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>())
-                .with_context(|| format!("snapshot {short}: cannot list tree"))?;
-            out.snapshots_scanned += 1;
+                let mut out = CumulativeSessionRead {
+                    sessions: 0,
+                    snapshots_scanned: 0,
+                    snapshots_in_repo,
+                };
+                // Take the newest copy of each sequence number, while retaining older
+                // sequence numbers that later snapshots no longer contain. Reclaimed
+                // stages can append a new shard after an earlier push, so resolving a
+                // whole session from its newest snapshot would lose the archived prefix.
+                let mut held: BTreeMap<
+                    String,
+                    BTreeMap<(u64, String), (Option<u64>, String, Node)>,
+                > = BTreeMap::new();
+                let mut observations: BTreeMap<
+                    String,
+                    Vec<crate::provenance::ProvenanceObservation>,
+                > = BTreeMap::new();
+                let mut metadata_loaded = false;
+                let mut sequence_paths: BTreeMap<(String, u64), String> = BTreeMap::new();
+                let mut ambiguous_sequences: BTreeSet<(String, u64)> = BTreeSet::new();
+                for snap in &host_snaps {
+                    let snap_id = snap.id.to_hex().as_str().to_string();
+                    let short = &snap_id[..8.min(snap_id.len())];
+                    let root = repo
+                        .node_from_snapshot_and_path(snap, "")
+                        .with_context(|| format!("snapshot {short}: cannot read tree root"))?;
+                    let entries = repo
+                        .ls(&root, &LsOptions::default())
+                        .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>())
+                        .with_context(|| format!("snapshot {short}: cannot list tree"))?;
+                    out.snapshots_scanned += 1;
 
-            for (path, node) in entries {
-                if node.node_type != NodeType::File {
-                    continue;
-                }
-                if shard_policy.collapses() && is_provenance_path(&path, machine) {
-                    if !metadata_loaded {
-                        let mut bytes = Vec::new();
-                        repo.dump(&node, &mut bytes).with_context(|| {
-                            format!("snapshot {short}: cannot read provenance metadata")
-                        })?;
-                        for observation in crate::provenance::parse_observations(&bytes)
-                            .with_context(|| {
-                                format!("snapshot {short}: parse provenance metadata")
-                            })?
-                        {
-                            if observation.dimensions.is_valid() {
-                                observations
-                                    .entry(observation.session_id.clone())
-                                    .or_default()
-                                    .push(observation);
+                    for (path, node) in entries {
+                        if node.node_type != NodeType::File {
+                            continue;
+                        }
+                        if shard_policy.collapses() && is_provenance_path(&path, machine) {
+                            if !metadata_loaded {
+                                let mut bytes = Vec::new();
+                                repo.dump(&node, &mut bytes).with_context(|| {
+                                    format!("snapshot {short}: cannot read provenance metadata")
+                                })?;
+                                for observation in crate::provenance::parse_observations(&bytes)
+                                    .with_context(|| {
+                                        format!("snapshot {short}: parse provenance metadata")
+                                    })?
+                                {
+                                    if observation.dimensions.is_valid() {
+                                        observations
+                                            .entry(observation.session_id.clone())
+                                            .or_default()
+                                            .push(observation);
+                                    }
+                                }
+                                metadata_loaded = true;
+                            }
+                            continue;
+                        }
+                        let Some((found_machine, session, shard)) = bucket_shard_path(&path) else {
+                            continue;
+                        };
+                        if found_machine != machine {
+                            continue;
+                        }
+                        if control_policy.omitted_from_readers(&found_machine, &session) {
+                            continue;
+                        }
+                        let (identity, sequence) = archive_shard_identity(&path, &shard);
+                        if let Some(sequence) = sequence {
+                            let key = (session.clone(), sequence);
+                            let path_identity = path.to_string_lossy().into_owned();
+                            if sequence_paths
+                                .insert(key.clone(), path_identity.clone())
+                                .is_some_and(|prior| prior != path_identity)
+                            {
+                                ambiguous_sequences.insert(key);
                             }
                         }
-                        metadata_loaded = true;
-                    }
-                    continue;
-                }
-                let Some((found_machine, session, shard)) = bucket_shard_path(&path) else {
-                    continue;
-                };
-                if found_machine != machine {
-                    continue;
-                }
-                if control_policy.omitted_from_readers(&found_machine, &session) {
-                    continue;
-                }
-                let (identity, sequence) = archive_shard_identity(&path, &shard);
-                if let Some(sequence) = sequence {
-                    let key = (session.clone(), sequence);
-                    let path_identity = path.to_string_lossy().into_owned();
-                    if sequence_paths
-                        .insert(key.clone(), path_identity.clone())
-                        .is_some_and(|prior| prior != path_identity)
-                    {
-                        ambiguous_sequences.insert(key);
+                        held.entry(session).or_default().entry(identity).or_insert((
+                            sequence,
+                            short.to_string(),
+                            node,
+                        ));
                     }
                 }
-                held.entry(session).or_default().entry(identity).or_insert((
-                    sequence,
-                    short.to_string(),
-                    node,
-                ));
-            }
-        }
-        for (session, shards) in held {
-            // (raw sequence, body): the raw number is the re-seal evidence the
-            // fold rule needs; the ambiguity-nulled number is what a
-            // provenance observation may safely bind to. The nulled pairs are
-            // derived once, below, so both consumers see one alignment.
-            let mut shard_bodies = Vec::with_capacity(shards.len());
-            for ((_sort_sequence, _identity), (sequence, snapshot, node)) in shards {
-                let mut buf = Vec::new();
-                repo.dump(&node, &mut buf).with_context(|| {
-                    format!(
-                        "snapshot {snapshot}: cannot read a shard of session `{}`",
-                        crate::id::short_session_id(&session)
-                    )
-                })?;
-                shard_bodies.push((sequence, buf));
-            }
-            let selected = if shard_policy.collapses() {
-                let duplicates: BTreeSet<_> =
-                    crate::store::duplicate_shard_indices_sequenced(&shard_bodies)
-                        .into_iter()
-                        .collect();
-                let observed_bodies: Vec<_> = shard_bodies
-                    .iter()
-                    .map(|(sequence, body)| {
-                        (
-                            sequence.filter(|sequence| {
-                                !ambiguous_sequences.contains(&(session.clone(), *sequence))
-                            }),
-                            body.clone(),
-                        )
-                    })
-                    .collect();
-                let observed_sequences = crate::provenance::verified_observation_sequences(
-                    &session,
-                    observations.get(&session).map_or(&[], Vec::as_slice),
-                    &observed_bodies,
-                );
-                shard_bodies
-                    .into_iter()
-                    .map(|(raw_sequence, body)| {
-                        let published_sequence = raw_sequence.filter(|sequence| {
-                            !ambiguous_sequences.contains(&(session.clone(), *sequence))
-                        });
-                        (published_sequence, body)
-                    })
-                    .enumerate()
-                    .filter_map(|(index, shard)| {
-                        let provenance_bound = shard
-                            .0
-                            .is_some_and(|sequence| observed_sequences.contains(&sequence));
-                        (!duplicates.contains(&index) || provenance_bound).then_some(shard)
-                    })
-                    .collect()
-            } else {
-                shard_bodies
-            };
-            visit(&session, &selected)?;
-            out.sessions += 1;
-        }
-        Ok(out)
+                for (session, shards) in held {
+                    // (raw sequence, body): the raw number is the re-seal evidence the
+                    // fold rule needs; the ambiguity-nulled number is what a
+                    // provenance observation may safely bind to. The nulled pairs are
+                    // derived once, below, so both consumers see one alignment.
+                    let mut shard_bodies = Vec::with_capacity(shards.len());
+                    for ((_sort_sequence, _identity), (sequence, snapshot, node)) in shards {
+                        let mut buf = Vec::new();
+                        repo.dump(&node, &mut buf).with_context(|| {
+                            format!(
+                                "snapshot {snapshot}: cannot read a shard of session `{}`",
+                                crate::id::short_session_id(&session)
+                            )
+                        })?;
+                        shard_bodies.push((sequence, buf));
+                    }
+                    let selected = if shard_policy.collapses() {
+                        let duplicates: BTreeSet<_> =
+                            crate::store::duplicate_shard_indices_sequenced(&shard_bodies)
+                                .into_iter()
+                                .collect();
+                        let observed_bodies: Vec<_> = shard_bodies
+                            .iter()
+                            .map(|(sequence, body)| {
+                                (
+                                    sequence.filter(|sequence| {
+                                        !ambiguous_sequences.contains(&(session.clone(), *sequence))
+                                    }),
+                                    body.clone(),
+                                )
+                            })
+                            .collect();
+                        let observed_sequences = crate::provenance::verified_observation_sequences(
+                            &session,
+                            observations.get(&session).map_or(&[], Vec::as_slice),
+                            &observed_bodies,
+                        );
+                        shard_bodies
+                            .into_iter()
+                            .map(|(raw_sequence, body)| {
+                                let published_sequence = raw_sequence.filter(|sequence| {
+                                    !ambiguous_sequences.contains(&(session.clone(), *sequence))
+                                });
+                                (published_sequence, body)
+                            })
+                            .enumerate()
+                            .filter_map(|(index, shard)| {
+                                let provenance_bound = shard
+                                    .0
+                                    .is_some_and(|sequence| observed_sequences.contains(&sequence));
+                                (!duplicates.contains(&index) || provenance_bound).then_some(shard)
+                            })
+                            .collect()
+                    } else {
+                        shard_bodies
+                    };
+                    visit(&session, &selected)?;
+                    out.sessions += 1;
+                }
+                Ok(out)
+            },
+        )
     }
 }
 

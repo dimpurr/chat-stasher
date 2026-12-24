@@ -840,75 +840,88 @@ pub fn read_archived_export<W: Write>(
             "`{content_sha256}` is not a lowercase sha256 content address"
         ));
     }
-    let (repo, _adoption) = archive
-        .open_indexed(mk)
-        .context("open repository for export readback")?;
-    archive.require_sound_packs(&repo)?;
-    let snaps = repo
-        .get_all_snapshots()
-        .context("list snapshots")
-        .map_err(|error| archive.explain_short_files(error))?;
-    let Some((_, host_snaps)) = crate::readback::snapshots_by_host_newest_first(snaps)
-        .into_iter()
-        .find(|(host, _)| host == machine)
-    else {
-        return Err(anyhow!(
-            "no snapshot for machine `{machine}` in this repository"
-        ));
-    };
-    let snapshots_held = host_snaps.len();
+    let backends = archive.backends()?;
+    archive.read_lazily(
+        &backends,
+        mk,
+        "open repository for export readback",
+        |repo, miss| {
+            archive.require_sound_packs(repo)?;
+            let snaps = repo
+                .get_all_snapshots()
+                .context("list snapshots")
+                .map_err(|error| archive.explain_short_files(error))?;
+            let Some((_, host_snaps)) = crate::readback::snapshots_by_host_newest_first(snaps)
+                .into_iter()
+                .find(|(host, _)| host == machine)
+            else {
+                return Err(anyhow!(
+                    "no snapshot for machine `{machine}` in this repository"
+                ));
+            };
+            let snapshots_held = host_snaps.len();
 
-    for snap in &host_snaps {
-        let snap_id = snap.id.to_hex().as_str().to_string();
-        let short = &snap_id[..8.min(snap_id.len())];
-        let root = repo
-            .node_from_snapshot_and_path(snap, "")
-            .with_context(|| format!("snapshot {short}: cannot read tree root"))?;
-        let entries = repo
-            .ls(&root, &LsOptions::default())
-            .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>())
-            .with_context(|| format!("snapshot {short}: cannot list tree"))?;
-        for (path, node) in entries {
-            if node.node_type != NodeType::File {
-                continue;
-            }
-            let Some((found_platform, found_key, found_name)) = export_object_path(&path) else {
-                continue;
-            };
-            if found_platform != platform || found_key != content_sha256 {
-                continue;
-            }
-            let mut writer = HashingWriter {
-                inner: sink,
-                hasher: Sha256::new(),
-                bytes: 0,
-            };
-            repo.dump(&node, &mut writer).with_context(|| {
+            for snap in &host_snaps {
+                let snap_id = snap.id.to_hex().as_str().to_string();
+                let short = &snap_id[..8.min(snap_id.len())];
+                let root = repo
+                    .node_from_snapshot_and_path(snap, "")
+                    .with_context(|| format!("snapshot {short}: cannot read tree root"))?;
+                let entries = repo
+                    .ls(&root, &LsOptions::default())
+                    .and_then(|iter| iter.collect::<rustic_core::RusticResult<Vec<_>>>())
+                    .with_context(|| format!("snapshot {short}: cannot list tree"))?;
+                for (path, node) in entries {
+                    if node.node_type != NodeType::File {
+                        continue;
+                    }
+                    let Some((found_platform, found_key, found_name)) = export_object_path(&path)
+                    else {
+                        continue;
+                    };
+                    if found_platform != platform || found_key != content_sha256 {
+                        continue;
+                    }
+                    // Resolve every blob first: a reader that has to adopt packs runs
+                    // again, and `sink` must not already hold part of the object.
+                    for blob in node.content.iter().flatten() {
+                        miss.watch(repo.get_index_entry(blob)).with_context(|| {
+                    format!("snapshot {short}: cannot find the archived export object's content")
+                })?;
+                    }
+                    let mut writer = HashingWriter {
+                        inner: sink,
+                        hasher: Sha256::new(),
+                        bytes: 0,
+                    };
+                    repo.dump(&node, &mut writer).with_context(|| {
                 format!("snapshot {short}: cannot read the archived export object {content_sha256}")
             })?;
-            let digest = hex_digest(&writer.hasher.clone().finalize());
-            let bytes = writer.bytes;
-            if digest != content_sha256 {
-                return Err(anyhow!(
+                    let digest = hex_digest(&writer.hasher.clone().finalize());
+                    let bytes = writer.bytes;
+                    if digest != content_sha256 {
+                        return Err(anyhow!(
                     "the archived export object for platform `{platform}` reads back as {bytes} \
                      bytes with sha256 {digest}, but its content address is {content_sha256}: the \
                      archive's copy is not the bytes its name claims"
                 ));
+                    }
+                    return Ok(ArchivedExport {
+                        machine: machine.to_string(),
+                        platform: platform.to_string(),
+                        content_sha256: content_sha256.to_string(),
+                        bytes,
+                        delivered_name: found_name,
+                        snapshot: short.to_string(),
+                    });
+                }
             }
-            return Ok(ArchivedExport {
-                machine: machine.to_string(),
-                platform: platform.to_string(),
-                content_sha256: content_sha256.to_string(),
-                bytes,
-                delivered_name: found_name,
-                snapshot: short.to_string(),
-            });
-        }
-    }
-    Err(anyhow!(
+            Err(anyhow!(
         "the export object {content_sha256} for platform `{platform}` is not archived by machine \
          `{machine}` in any of its {snapshots_held} snapshots (all of them were read)"
     ))
+        },
+    )
 }
 
 /// A `Write` that counts and hashes what passes through it.
