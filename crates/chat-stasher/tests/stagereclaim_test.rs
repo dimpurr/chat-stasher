@@ -129,6 +129,28 @@ fn isolated_command(sandbox: &Path) -> std::process::Command {
 // ------------------------------------------------------------- acceptance a
 
 /// (a) push -> reclaim-stage --apply -> body gone, summary still there.
+/// Date every sealed shard of `stage` `days` back: a reclaim leaves alone what
+/// was sealed after the last push began (ADR-067 D3).
+fn age_shards(stage: &Path, days: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+    let mut pending = vec![stage.join("sessions")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(at)
+                    .unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn apply_reclaims_body_but_keeps_summary() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -509,6 +531,7 @@ fn a_healthy_unreachable_destination_blocks_as_today() {
     // A fresh successful push on record: the same row `cmd_push` would
     // have written for the default destination, aging the classification
     // to healthy.
+    age_shards(&stage, 2);
     let state_dir = sandbox.path().join("data/chat-stasher/state");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -560,6 +583,7 @@ fn cli_dry_run_reports_reclaimable_and_exits_zero() {
     // The push record the machine's own `cmd_push` would have left: without
     // it the single destination classifies as never-pushed and the dry run
     // is the empty-proof-set refusal instead of the reclaimable report.
+    age_shards(&stage, 2);
     let state_dir = sandbox.path().join("data/chat-stasher/state");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -929,6 +953,7 @@ fn the_cli_wires_the_mirror_leg_and_refuses_as_not_mirrored() {
     // The push record the machine's own `cmd_push` would have left, so
     // the single destination classifies healthy and the proof consults
     // it and holds the session.
+    age_shards(&stage, 2);
     let state_dir = sandbox.path().join("data/chat-stasher/state");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

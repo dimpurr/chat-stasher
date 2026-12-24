@@ -231,6 +231,44 @@ fn now_unix() -> u64 {
 /// global window would lag a destination into a permanent alarm — the
 /// exact case the override exists for (a hand-pushed external disk on its
 /// own monthly rhythm).
+/// Date every sealed shard of `stage` `days` back: a reclaim leaves alone what
+/// was sealed after the last push began (ADR-067 D3).
+fn age_shards(stage: &Path, days: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+    let mut pending = vec![stage.join("sessions")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(at)
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// `reclaim-stage --apply`, then the last attempt of that stage's record.
+fn apply_and_read_record(machine: &Machine, stage: &Path) -> serde_json::Value {
+    let output = machine.run(&[
+        "reclaim-stage",
+        "--stage",
+        stage.to_str().unwrap(),
+        "--apply",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout_of(&output));
+    let id = chat_stasher::stagepolicy::stage_id(stage).unwrap();
+    let path = chat_stasher::reclaimstate::stage_record_path(&machine.state_dir(), &id);
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    record["last_attempt"].clone()
+}
+
 #[test]
 fn a_thirty_five_day_override_keeps_a_twenty_day_push_healthy_and_consulted() {
     let machine = Machine::new();
@@ -254,6 +292,7 @@ fn a_thirty_five_day_override_keeps_a_twenty_day_push_healthy_and_consulted() {
         "[reclaim]\ndegrade_after_days = 7",
         None,
     ));
+    age_shards(&stage, 30);
     let state_dir = machine.state_dir();
     fs::create_dir_all(&state_dir).unwrap();
     let now = now_unix();
@@ -294,10 +333,9 @@ fn a_thirty_five_day_override_keeps_a_twenty_day_push_healthy_and_consulted() {
         "the run reports what it would reclaim: {stdout}"
     );
 
-    // The durable record's snapshot says the same thing the report said.
-    let record: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(state_dir.join("reclaim-state.json")).unwrap())
-            .unwrap();
+    // The durable record's snapshot says the same thing the report said. A
+    // dry run records nothing, so the record is that of an applied run.
+    let record = apply_and_read_record(&machine, &stage);
     let snapshot = record["destination_health"]
         .as_array()
         .expect("the health snapshot is recorded");
@@ -340,6 +378,7 @@ fn an_override_destination_that_misses_a_candidate_blocks() {
         "[reclaim]\ndegrade_after_days = 7",
         None,
     ));
+    age_shards(&stage, 30);
     let state_dir = machine.state_dir();
     fs::create_dir_all(&state_dir).unwrap();
     let now = now_unix();
@@ -404,9 +443,14 @@ fn a_never_pushed_destination_does_not_hold_the_reclaim_hostage() {
         "good-box",
         "",
         Some("r2"),
-        "[reclaim]\ndegrade_after_days = 7",
+        // `status` reads the record of the stage the config names.
+        &format!(
+            "[reclaim]\ndegrade_after_days = 7\n[stage]\npath = '{}'",
+            stage.display()
+        ),
         None,
     ));
+    age_shards(&stage, 30);
     let state_dir = machine.state_dir();
     fs::create_dir_all(&state_dir).unwrap();
     chat_stasher::pushstate::record_success(
@@ -448,9 +492,7 @@ fn a_never_pushed_destination_does_not_hold_the_reclaim_hostage() {
 
     // The durable record: outcome ok, and the health snapshot keeps the
     // never-pushed row visible for every surface that reads the file.
-    let record: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(state_dir.join("reclaim-state.json")).unwrap())
-            .unwrap();
+    let record = apply_and_read_record(&machine, &stage);
     assert_eq!(record["outcome"], "ok");
     let snapshot = record["destination_health"]
         .as_array()

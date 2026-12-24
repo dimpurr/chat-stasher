@@ -1,0 +1,487 @@
+//! ADR-067 D2/D3/D6: the automatic step, in process, with everything it judges
+//! stated. Local repositories in temp directories, synthetic lines. Whether a
+//! repository is off the stage's disk is stated by the test: temp directories
+//! share one.
+
+use super::*;
+use chat_stasher::reclaimstate::{self, StageOutcome, StageRecord, StageRecordRead};
+use chat_stasher::stagelock::{self, LockTiming};
+use chat_stasher::stagepolicy::{stage_id, UnitActivity};
+use std::cell::Cell;
+use std::time::SystemTime;
+
+const MACHINE: &str = "m-step";
+const DAY: u64 = 86_400;
+
+struct Rig {
+    dir: tempfile::TempDir,
+    retired: Cell<usize>,
+    off_disk: Cell<bool>,
+}
+
+impl Rig {
+    /// A stage holding one pushed session, sealed an hour ago.
+    fn new() -> Rig {
+        let rig = Rig {
+            dir: tempfile::tempdir().unwrap(),
+            retired: Cell::new(0),
+            off_disk: Cell::new(true),
+        };
+        rig.seal(&rig.stage(), "s-one");
+        rig.push_to("a");
+        rig
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn stage(&self) -> PathBuf {
+        self.root().join("stage")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root().join("state")
+    }
+
+    fn id(&self) -> String {
+        stage_id(&self.stage()).unwrap()
+    }
+
+    fn seal(&self, stage: &Path, session: &str) {
+        store::write_sealed_shard(
+            store::StageWriter::Collect,
+            stage,
+            MACHINE,
+            session,
+            &[format!("{{\"line\":\"{session}\"}}")],
+        )
+        .unwrap();
+        let dir = store::session_shard_dir(stage, MACHINE, session);
+        for (_, shard) in store::sealed_shard_entries(&dir).unwrap() {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(shard)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        }
+    }
+
+    fn cfg(&self, name: &str) -> StoreConfig {
+        StoreConfig {
+            repo_root: self
+                .root()
+                .join(format!("repo-{name}"))
+                .to_string_lossy()
+                .into_owned(),
+            key_file: self.root().join(format!("key-{name}.json")),
+            connections: 1,
+            options: BTreeMap::new(),
+            cache_dir: None,
+            no_cache: true,
+        }
+    }
+
+    fn push_to(&self, name: &str) {
+        let cfg = self.cfg(name);
+        let mk = match store::load_key_file(&cfg) {
+            Ok(mk) => mk,
+            Err(_) => {
+                let mk = MasterKey::new();
+                store::persist_key_file(&cfg, &mk).unwrap();
+                mk
+            }
+        };
+        BackupStore::new(cfg, MACHINE.to_string())
+            .push(&self.stage(), &mk)
+            .unwrap();
+    }
+
+    /// The push record health and the cut-off read.
+    fn pushed_at(&self, name: &str, at: u64) {
+        chat_stasher::pushstate::record_success_started(
+            &self.state(),
+            name,
+            MACHINE,
+            1,
+            Some(at),
+            at,
+        )
+        .unwrap();
+    }
+
+    fn destination_toml(&self, name: &str) -> String {
+        let cfg = self.cfg(name);
+        format!(
+            "[destinations.{name}]\nrepo = '{}'\nkey_file = '{}'\nno_cache = true\n",
+            cfg.repo_root,
+            cfg.key_file.display()
+        )
+    }
+
+    /// `stage` is the body of the `[stage]` table after `path`.
+    fn config(&self, stage: &str) -> Config {
+        let text = format!(
+            "[stage]\npath = '{}'\n{stage}\n{}",
+            self.stage().display(),
+            self.destination_toml("a")
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    fn step_on(
+        &self,
+        config: &Config,
+        stage: &Path,
+        now: u64,
+        units: Vec<WeeklyUnit>,
+        scheduler_readable: bool,
+    ) -> String {
+        let off = |_: &StoreConfig, _: &Path| self.off_disk.get();
+        let retire = |_: &Config, _: &Path, _: &str| {
+            self.retired.set(self.retired.get() + 1);
+            Ok(())
+        };
+        stage_reclaim_step(
+            config,
+            stage,
+            &ReclaimOverrides::default(),
+            &StageStepEnv {
+                state_dir: self.state(),
+                data_root: self.root().join("data"),
+                units,
+                scheduler_readable,
+                now_unix: Some(now),
+                off_this_disk: &off,
+                timing: LockTiming {
+                    wait: Duration::from_millis(60),
+                    poll: Duration::from_millis(10),
+                },
+                retire_weekly_unit: &retire,
+            },
+        )
+    }
+
+    fn step(&self, config: &Config, now: u64) -> String {
+        self.step_on(config, &self.stage(), now, Vec::new(), true)
+    }
+
+    /// Eight days of hourly-ish passes, each with a fresh push on record.
+    fn passes(&self, config: &Config, units: &[WeeklyUnit], readable: bool) -> Vec<String> {
+        let start = unix_now_secs().unwrap();
+        (0..5u64)
+            .map(|pass| {
+                let now = start + pass * 8 * DAY;
+                self.pushed_at("a", now - 60);
+                self.step_on(config, &self.stage(), now, units.to_vec(), readable)
+            })
+            .collect()
+    }
+
+    /// A stage whose clock started long enough ago that it is due now.
+    fn make_due(&self) -> u64 {
+        let now = unix_now_secs().unwrap();
+        reclaimstate::note_first_seen(&self.state(), &self.id(), None, now - 30 * DAY).unwrap();
+        self.pushed_at("a", now - 60);
+        now
+    }
+
+    fn shards_in(&self, stage: &Path, session: &str) -> usize {
+        store::sealed_shard_entries(&store::session_shard_dir(stage, MACHINE, session))
+            .unwrap()
+            .len()
+    }
+
+    fn shards(&self) -> usize {
+        self.shards_in(&self.stage(), "s-one")
+    }
+
+    fn record(&self) -> StageRecord {
+        match reclaimstate::load_stage(&self.state(), &self.id(), None) {
+            StageRecordRead::Present(record) => record,
+            other => panic!("expected a record, got {other:?}"),
+        }
+    }
+
+    fn unit(&self, stage: &Path, activity: UnitActivity, extra: &[&str]) -> WeeklyUnit {
+        let mut tokens = vec![
+            "chat-stasher".to_string(),
+            "reclaim-stage".to_string(),
+            "--stage".to_string(),
+            stage.display().to_string(),
+            "--apply".to_string(),
+        ];
+        tokens.extend(extra.iter().map(ToString::to_string));
+        WeeklyUnit::from_command_tokens("unit", &tokens, activity)
+    }
+
+    /// The same config with no `reclaim` key: an upgraded machine.
+    fn upgraded(&self) -> Config {
+        self.config("")
+    }
+}
+
+#[test]
+fn nothing_is_deleted_on_the_day_the_policy_is_first_seen_and_it_is_when_due() {
+    let rig = Rig::new();
+    let config = rig.config("reclaim = 'auto'");
+    let start = unix_now_secs().unwrap();
+    rig.pushed_at("a", start - 60);
+    for days in [0, 3, 6] {
+        let line = rig.step(&config, start + days * DAY);
+        assert!(line.starts_with("auto, next not before "), "{line}");
+        assert_eq!(rig.shards(), 1);
+    }
+    rig.pushed_at("a", start + 8 * DAY - 60);
+    let line = rig.step(&config, start + 8 * DAY);
+    assert!(line.starts_with("reclaimed 1 session(s)"), "{line}");
+    assert_eq!(rig.shards(), 0);
+    assert_eq!(
+        rig.record().last_attempt.unwrap().outcome,
+        Some(StageOutcome::Ok)
+    );
+}
+
+/// Required by the lead under its own name (acceptance 5).
+#[test]
+fn upgraded_never_installed_the_weekly_unit_many_due_passes_delete_nothing() {
+    let rig = Rig::new();
+    for line in rig.passes(&rig.upgraded(), &[], true) {
+        assert!(line.starts_with("undecided"), "{line}");
+        assert!(line.contains("chat-stasher stage reclaim auto"), "{line}");
+    }
+    assert_eq!(rig.shards(), 1);
+    assert_eq!(
+        reclaimstate::load_stage(&rig.state(), &rig.id(), None),
+        StageRecordRead::Missing
+    );
+    // The control: the same machine deletes once the answer is `auto`.
+    rig.passes(&rig.config("reclaim = 'auto'"), &[], true);
+    assert_eq!(rig.shards(), 0);
+}
+
+#[test]
+fn upgrade_matrix_without_consent_deletes_nothing() {
+    let rig = Rig::new();
+    let other = rig.root().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let active = rig.unit(&rig.stage(), UnitActivity::Active, &[]);
+    let cases: Vec<(&str, Config, Vec<WeeklyUnit>, bool)> = vec![
+        (
+            "unit for another stage",
+            rig.upgraded(),
+            vec![rig.unit(&other, UnitActivity::Active, &[])],
+            true,
+        ),
+        (
+            "stopped job, file remains",
+            rig.upgraded(),
+            vec![rig.unit(&rig.stage(), UnitActivity::Inactive, &[])],
+            true,
+        ),
+        (
+            "probe failed",
+            rig.upgraded(),
+            vec![rig.unit(&rig.stage(), UnitActivity::Unknown, &[])],
+            true,
+        ),
+        (
+            "unreadable scheduler",
+            rig.upgraded(),
+            vec![active.clone()],
+            false,
+        ),
+        (
+            "off with a unit",
+            rig.config("reclaim = 'off'"),
+            vec![active.clone()],
+            true,
+        ),
+    ];
+    for (name, config, units, readable) in cases {
+        rig.passes(&config, &units, readable);
+        assert_eq!(rig.shards(), 1, "{name}");
+    }
+    // A typo, as the loader reports it.
+    let mut typo = rig.config("reclaim = 'auto'");
+    typo.stage_error = Some("unknown value".to_string());
+    for line in rig.passes(&typo, &[active], true) {
+        assert!(
+            line.starts_with("stopped by an error in `[stage]`"),
+            "{line}"
+        );
+    }
+    assert_eq!((rig.shards(), rig.retired.get()), (1, 0));
+}
+
+#[test]
+fn an_answer_for_one_stage_never_deletes_from_another() {
+    let rig = Rig::new();
+    let other = rig.root().join("copy");
+    rig.seal(&other, "s-one");
+    let config = rig.config("reclaim = 'auto'");
+    let now = rig.make_due();
+    let line = rig.step_on(&config, &other, now, Vec::new(), true);
+    assert!(line.starts_with("undecided"), "{line}");
+    assert_eq!(rig.shards_in(&other, "s-one"), 1);
+}
+
+#[test]
+fn an_active_weekly_unit_keeps_it_auto_and_is_retired_after_the_first_deletion() {
+    let rig = Rig::new();
+    let now = rig.make_due();
+    let units = vec![rig.unit(&rig.stage(), UnitActivity::Active, &[])];
+    let line = rig.step_on(&rig.upgraded(), &rig.stage(), now, units, true);
+    assert!(line.contains("removed the weekly reclaim job"), "{line}");
+    assert_eq!((rig.shards(), rig.retired.get()), (0, 1));
+}
+
+#[test]
+fn a_weekly_unit_with_flags_of_its_own_is_left_in_place() {
+    let rig = Rig::new();
+    let now = rig.make_due();
+    let units = vec![rig.unit(&rig.stage(), UnitActivity::Active, &["--connections", "2"])];
+    let line = rig.step_on(&rig.upgraded(), &rig.stage(), now, units, true);
+    assert!(line.contains("left in place"), "{line}");
+    assert_eq!((rig.shards(), rig.retired.get()), (0, 0));
+}
+
+#[test]
+fn a_repository_on_the_stages_own_disk_waits() {
+    let rig = Rig::new();
+    let config = rig.config("reclaim = 'auto'");
+    let now = rig.make_due();
+    rig.off_disk.set(false);
+    let line = rig.step(&config, now);
+    assert!(
+        line.starts_with("waiting: no healthy destination is off the disk"),
+        "{line}"
+    );
+    assert_eq!(rig.shards(), 1);
+    assert_eq!(rig.record().last_attempt, None);
+}
+
+#[test]
+fn what_counts_as_off_the_stages_disk() {
+    let rig = Rig::new();
+    let stage = rig.stage();
+    let with = |root: &str| StoreConfig {
+        repo_root: root.to_string(),
+        ..rig.cfg("a")
+    };
+    #[cfg(unix)]
+    assert!(!destination_is_off_the_stage_disk(&rig.cfg("a"), &stage));
+    for root in [
+        "opendal:fs",
+        "opendal:memory",
+        "rest:http://127.0.0.1:8000/r",
+        "/nowhere/at/all",
+    ] {
+        assert!(
+            !destination_is_off_the_stage_disk(&with(root), &stage),
+            "{root}"
+        );
+    }
+    let mut sftp = with("opendal:sftp");
+    assert!(destination_is_off_the_stage_disk(&sftp, &stage));
+    sftp.options
+        .insert("endpoint".to_string(), "ssh://u@localhost:22".to_string());
+    assert!(!destination_is_off_the_stage_disk(&sftp, &stage));
+}
+
+#[test]
+fn a_blocked_attempt_deletes_nothing_and_waits_a_day() {
+    let rig = Rig::new();
+    rig.seal(&rig.stage(), "s-unpushed");
+    let config = rig.config("reclaim = 'auto'");
+    let now = rig.make_due();
+    let line = rig.step(&config, now);
+    assert!(line.starts_with("blocked: a not-held"), "{line}");
+    assert_eq!(rig.shards(), 1);
+    assert_eq!(rig.record().consecutive_blocked, 1);
+    let line = rig.step(&config, now + 3600);
+    assert!(line.contains("retrying"), "{line}");
+    assert_eq!(rig.record().consecutive_blocked, 1);
+}
+
+#[test]
+fn an_unreachable_destination_deletes_nothing() {
+    let rig = Rig::new();
+    fs::remove_dir_all(rig.root().join("repo-a")).unwrap();
+    let now = rig.make_due();
+    let line = rig.step(&rig.config("reclaim = 'auto'"), now);
+    assert!(line.starts_with("blocked: a "), "{line}");
+    assert_eq!(rig.shards(), 1);
+}
+
+#[test]
+fn a_stage_in_use_is_retried_on_the_next_pass() {
+    let rig = Rig::new();
+    let config = rig.config("reclaim = 'auto'");
+    let now = rig.make_due();
+    let writer = stagelock::lock_stage_shared(&rig.state(), &rig.id()).unwrap();
+    let line = rig.step(&config, now);
+    assert!(line.starts_with("deferred: "), "{line}");
+    assert_eq!(rig.shards(), 1);
+    drop(writer);
+    let line = rig.step(&config, now + 1);
+    assert!(line.starts_with("reclaimed 1 "), "{line}");
+}
+
+#[test]
+fn a_second_pass_while_one_reclaims_leaves() {
+    let rig = Rig::new();
+    let now = rig.make_due();
+    let held = stagelock::try_reclaim_lock(&rig.state(), &rig.id())
+        .unwrap()
+        .unwrap();
+    let line = rig.step(&rig.config("reclaim = 'auto'"), now);
+    assert_eq!(line, "another reclaim of this stage is running");
+    assert_eq!(rig.shards(), 1);
+    drop(held);
+}
+
+#[test]
+fn two_stages_keep_separate_records_and_never_touch_each_other() {
+    let rig = Rig::new();
+    let second = rig.root().join("second");
+    rig.seal(&second, "s-two");
+    let now = rig.make_due();
+    rig.step(&rig.config("reclaim = 'auto'"), now);
+    assert_eq!(rig.shards(), 0);
+    assert_eq!(rig.shards_in(&second, "s-two"), 1);
+    let second_id = stage_id(&second).unwrap();
+    assert_ne!(second_id, rig.id());
+    assert_eq!(
+        reclaimstate::load_stage(&rig.state(), &second_id, None),
+        StageRecordRead::Missing
+    );
+}
+
+#[test]
+fn a_skipped_destination_stays_owed_after_it_is_pushed_again() {
+    let rig = Rig::new();
+    let text = format!(
+        "[stage]\npath = '{}'\nreclaim = 'auto'\n{}{}",
+        rig.stage().display(),
+        rig.destination_toml("a"),
+        rig.destination_toml("b")
+    );
+    let config: Config = toml::from_str(&text).unwrap();
+    let now = rig.make_due();
+    rig.step(&config, now);
+    assert_eq!(rig.shards(), 0);
+    assert!(rig.record().skipped_destinations.contains("b"));
+    rig.pushed_at("b", now);
+    rig.step(&config, now + 1);
+    assert!(rig.record().skipped_destinations.contains("b"));
+}
+
+#[test]
+fn a_stage_over_the_cap_is_named_on_the_line() {
+    let rig = Rig::new();
+    let config = rig.config("reclaim = 'off'\nwarn_over = '1B'");
+    let line = rig.step(&config, unix_now_secs().unwrap());
+    assert!(line.contains("warning: the stage holds"), "{line}");
+}

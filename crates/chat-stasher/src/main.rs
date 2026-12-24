@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use chat_stasher::activity;
-use chat_stasher::config::{self, Config};
+use chat_stasher::config::{self, Config, StageReclaimChoice};
 use chat_stasher::destinit::SourceStatus;
 use chat_stasher::identity;
 use chat_stasher::nativehost;
@@ -13,6 +13,8 @@ use chat_stasher::scanner;
 use chat_stasher::schedule;
 use chat_stasher::seal;
 use chat_stasher::sidecar;
+use chat_stasher::stagelock::SharedStageLock;
+use chat_stasher::stagepolicy::WeeklyUnit;
 use chat_stasher::stagereclaim::{self, BlockedKind, NamedStore};
 use chat_stasher::store::{self, BackupStore, StoreConfig};
 use chat_stasher::verify::{CheckSummary, ExpectationBasis, ReconcileReport, SessionOutcome};
@@ -31,6 +33,10 @@ use std::time::Duration;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
+
+#[cfg(test)]
+#[path = "stage_reclaim_step_tests.rs"]
+mod stage_reclaim_step_tests;
 
 const UNRESOLVED_MACHINE: &str = "<machine-identity-unavailable>";
 
@@ -235,6 +241,27 @@ impl BackupHarness {
 /// Subcommands. `push`/`read` are backed by the BackupStore
 /// (rustic_core); `doctor` answers one question — is a harness silently
 /// deleting your history?
+#[derive(Subcommand)]
+enum StageAction {
+    /// Whether backup runs delete staged bodies the archive is proven to hold.
+    Reclaim {
+        #[arg(value_enum)]
+        choice: StageReclaimArg,
+        /// The stage the answer is for. Defaults to `[stage] path`, then
+        /// `[native_host] stage`.
+        #[arg(long)]
+        stage: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum StageReclaimArg {
+    /// Delete every `reclaim_every_days`, only after the archive proof.
+    Auto,
+    /// Delete nothing.
+    Off,
+}
+
 /// `sources enable|disable`: the scriptable edit of `[sources]` (ADR-065 D8).
 #[derive(Subcommand)]
 enum SourcesAction {
@@ -282,6 +309,13 @@ enum Command {
     InboxPull(InboxPullArgs),
     /// Pull provider API exports through the local inbox and shared seal sink.
     Pull(chat_stasher::letta::PullArgs),
+    /// The stage's retention answer.
+    ///
+    /// Exit codes: 0 recorded · 1 the config could not be written · 2 usage.
+    Stage {
+        #[command(subcommand)]
+        action: StageAction,
+    },
     /// Walk through first-run setup: scan, then the local first save (which
     /// creates the encrypted local repository and its masterkey), then the
     /// remote destination (which is written, connected to, and — for a host
@@ -298,6 +332,10 @@ enum Command {
     /// No flag of this command takes a secret as its value: the two credential
     /// flags name the environment variables that hold one.
     Setup {
+        /// Do not let backup runs delete proven bodies from the stage: records
+        /// `[stage] reclaim = "off"`.
+        #[arg(long)]
+        no_stage_reclaim: bool,
         /// Stage directory that will hold sealed session shards. Interactive
         /// runs offer the default for this platform; this flag states it.
         #[arg(long)]
@@ -382,9 +420,10 @@ enum Command {
     /// WARN to stderr (the scheduled log's error half) naming the duration,
     /// the budget and the slowest phase.
     RunOnce {
-        /// Stage directory that holds the sealed session shard tree.
+        /// Stage directory that holds the sealed session shard tree. Defaults
+        /// to `[stage] path`, then `[native_host] stage`.
         #[arg(long)]
-        stage: PathBuf,
+        stage: Option<PathBuf>,
         /// Machine partition for the stage and snapshot host.
         #[arg(long)]
         machine: Option<String>,
@@ -1295,9 +1334,10 @@ enum Command {
     /// to hold a session, or no destination was healthy to prove at all, so
     /// nothing was deleted; 2 = usage error.
     ReclaimStage {
-        /// Stage directory that holds the sealed `sessions/` tree.
+        /// Stage directory that holds the sealed `sessions/` tree. Defaults to
+        /// `[stage] path`, then `[native_host] stage`.
         #[arg(long)]
-        stage: PathBuf,
+        stage: Option<PathBuf>,
         /// Actually delete the proven shard body. Default: dry run (report only).
         #[arg(long)]
         apply: bool,
@@ -2320,9 +2360,25 @@ fn run() -> ExitCode {
         Command::InboxInit { name, locator } => cmd_inbox_init(&name, &locator),
         Command::SendKey(args) => cmd_send_key(args),
         Command::Send(args) => cmd_send(args),
-        Command::InboxPull(args) => cmd_inbox_pull(args),
-        Command::Pull(args) => cmd_api_pull(args),
+        Command::InboxPull(args) => {
+            let _stage_lock = stage_writer_lock("inbox-pull", &args.stage);
+            cmd_inbox_pull(args)
+        }
+        Command::Pull(args) => {
+            let _stage_lock = stage_writer_lock("pull", &args.stage);
+            cmd_api_pull(args)
+        }
+        Command::Stage {
+            action: StageAction::Reclaim { choice, stage },
+        } => cmd_stage_reclaim(
+            match choice {
+                StageReclaimArg::Auto => StageReclaimChoice::Auto,
+                StageReclaimArg::Off => StageReclaimChoice::Off,
+            },
+            stage,
+        ),
         Command::Setup {
+            no_stage_reclaim,
             stage,
             destination,
             install_schedule,
@@ -2344,6 +2400,7 @@ fn run() -> ExitCode {
                 all_detected,
             },
             remote,
+            no_stage_reclaim,
         ),
         Command::Sources {
             stage,
@@ -2361,18 +2418,21 @@ fn run() -> ExitCode {
             options,
             verify,
             keep_ssh_masters,
-        } => cmd_run_once(
-            &stage,
-            machine,
-            shard_bucket_cap,
-            destination,
-            repo,
-            key_file,
-            connections,
-            &options,
-            verify,
-            keep_ssh_masters,
-        ),
+        } => match resolve_stage_argument("run-once", stage) {
+            Ok(stage) => cmd_run_once(
+                &stage,
+                machine,
+                shard_bucket_cap,
+                destination,
+                repo,
+                key_file,
+                connections,
+                &options,
+                verify,
+                keep_ssh_masters,
+            ),
+            Err(code) => code,
+        },
         Command::Schedule {
             pull,
             action,
@@ -2419,19 +2479,22 @@ fn run() -> ExitCode {
             connections,
             options,
             keep_ssh_masters,
-        } => cmd_push(
-            &stage,
-            inbox,
-            destination,
-            repo,
-            key_file,
-            machine,
-            connections,
-            &options,
-            keep_ssh_masters,
-            None,
-            None,
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("push", &stage);
+            cmd_push(
+                &stage,
+                inbox,
+                destination,
+                repo,
+                key_file,
+                machine,
+                connections,
+                &options,
+                keep_ssh_masters,
+                None,
+                None,
+            )
+        }
         Command::Status {
             sessions,
             json,
@@ -2535,15 +2598,18 @@ fn run() -> ExitCode {
             destination,
             repo,
             key_file,
-        } => cmd_audit_backfill(
-            &stage,
-            machine.as_deref(),
-            &join_key_file,
-            stage_only,
-            destination,
-            repo,
-            key_file,
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("audit-backfill", &stage);
+            cmd_audit_backfill(
+                &stage,
+                machine.as_deref(),
+                &join_key_file,
+                stage_only,
+                destination,
+                repo,
+                key_file,
+            )
+        }
         Command::Import {
             platform,
             export,
@@ -2558,24 +2624,30 @@ fn run() -> ExitCode {
             repo,
             key_file,
         } => match harness {
-            Some(harness) => cmd_import_backup(
-                harness,
-                &from,
-                &stage,
-                dry_run,
-                machine.as_deref(),
-                shard_bucket_cap,
-                destination.as_deref(),
-                repo.as_deref(),
-                key_file.as_deref(),
-            ),
-            None => cmd_import(
-                platform.expect("clap requires a platform unless --harness was given"),
-                &export.expect("clap requires an export unless --harness was given"),
-                &inbox.expect("clap requires an inbox unless --harness was given"),
-                &stage,
-                machine.as_deref(),
-            ),
+            Some(harness) => {
+                let _stage_lock = stage_writer_lock("import", &stage);
+                cmd_import_backup(
+                    harness,
+                    &from,
+                    &stage,
+                    dry_run,
+                    machine.as_deref(),
+                    shard_bucket_cap,
+                    destination.as_deref(),
+                    repo.as_deref(),
+                    key_file.as_deref(),
+                )
+            }
+            None => {
+                let _stage_lock = stage_writer_lock("import", &stage);
+                cmd_import(
+                    platform.expect("clap requires a platform unless --harness was given"),
+                    &export.expect("clap requires an export unless --harness was given"),
+                    &inbox.expect("clap requires an inbox unless --harness was given"),
+                    &stage,
+                    machine.as_deref(),
+                )
+            }
         },
         Command::Backfill {
             harness,
@@ -2587,23 +2659,29 @@ fn run() -> ExitCode {
             destination,
             repo,
             key_file,
-        } => cmd_backfill_grok_bot(
-            harness,
-            &stage,
-            i_accept_the_risk,
-            &conversations,
-            machine.as_deref(),
-            shard_bucket_cap,
-            destination.as_deref(),
-            repo.as_deref(),
-            key_file.as_deref(),
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("backfill", &stage);
+            cmd_backfill_grok_bot(
+                harness,
+                &stage,
+                i_accept_the_risk,
+                &conversations,
+                machine.as_deref(),
+                shard_bucket_cap,
+                destination.as_deref(),
+                repo.as_deref(),
+                key_file.as_deref(),
+            )
+        }
         Command::Ingest {
             inbox,
             stage,
             machine,
             shard_bucket_cap,
-        } => cmd_ingest(&inbox, &stage, machine.as_deref(), shard_bucket_cap),
+        } => {
+            let _stage_lock = stage_writer_lock("ingest", &stage);
+            cmd_ingest(&inbox, &stage, machine.as_deref(), shard_bucket_cap)
+        }
         Command::Collect {
             stage,
             machine,
@@ -2611,14 +2689,17 @@ fn run() -> ExitCode {
             destination,
             repo,
             key_file,
-        } => cmd_collect(
-            &stage,
-            machine.as_deref(),
-            shard_bucket_cap,
-            destination,
-            repo,
-            key_file,
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("collect", &stage);
+            cmd_collect(
+                &stage,
+                machine.as_deref(),
+                shard_bucket_cap,
+                destination,
+                repo,
+                key_file,
+            )
+        }
         Command::DestInit {
             destination,
             stage,
@@ -2631,19 +2712,22 @@ fn run() -> ExitCode {
             options,
             keep_ssh_masters,
             trust_host,
-        } => cmd_dest_init(
-            destination,
-            &stage,
-            machine.as_deref(),
-            shard_bucket_cap,
-            &from,
-            repo,
-            key_file,
-            connections,
-            &options,
-            keep_ssh_masters,
-            trust_host,
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("dest-init", &stage);
+            cmd_dest_init(
+                destination,
+                &stage,
+                machine.as_deref(),
+                shard_bucket_cap,
+                &from,
+                repo,
+                key_file,
+                connections,
+                &options,
+                keep_ssh_masters,
+                trust_host,
+            )
+        }
         Command::Search {
             destination,
             filters,
@@ -2717,14 +2801,17 @@ fn run() -> ExitCode {
             machine,
             session,
             shard_bucket_cap,
-        } => cmd_seal(
-            &harness,
-            &active,
-            &stage,
-            machine.as_deref(),
-            session.as_deref(),
-            shard_bucket_cap,
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("seal", &stage);
+            cmd_seal(
+                &harness,
+                &active,
+                &stage,
+                machine.as_deref(),
+                session.as_deref(),
+                shard_bucket_cap,
+            )
+        }
         Command::ReclaimStage {
             stage,
             apply,
@@ -2733,15 +2820,18 @@ fn run() -> ExitCode {
             connections,
             options,
             keep_ssh_masters,
-        } => cmd_reclaim_stage(
-            &stage,
-            apply,
-            repo,
-            key_file,
-            connections,
-            &options,
-            keep_ssh_masters,
-        ),
+        } => match resolve_stage_argument("reclaim-stage", stage) {
+            Ok(stage) => cmd_reclaim_stage(
+                &stage,
+                apply,
+                repo,
+                key_file,
+                connections,
+                &options,
+                keep_ssh_masters,
+            ),
+            Err(code) => code,
+        },
         Command::Mirror { action } => match action {
             MirrorAction::Sync {
                 budget_secs,
@@ -2804,27 +2894,38 @@ fn run() -> ExitCode {
             connections,
             options,
             keep_ssh_masters,
-        } => cmd_activity_index(
-            stage.as_deref(),
-            machine.as_deref(),
-            rebuild,
-            incremental,
-            destination,
-            repo,
-            key_file,
-            connections,
-            &options,
-            keep_ssh_masters,
-        ),
+        } => {
+            let _stage_lock = stage
+                .as_deref()
+                .and_then(|stage| stage_writer_lock("activity-index", stage));
+            cmd_activity_index(
+                stage.as_deref(),
+                machine.as_deref(),
+                rebuild,
+                incremental,
+                destination,
+                repo,
+                key_file,
+                connections,
+                &options,
+                keep_ssh_masters,
+            )
+        }
         Command::MachineDeclare {
             stage,
             display_name,
-        } => cmd_machine_declare(&stage, display_name),
+        } => {
+            let _stage_lock = stage_writer_lock("machine-declare", &stage);
+            cmd_machine_declare(&stage, display_name)
+        }
         Command::MachineLabel {
             stage,
             target,
             label,
-        } => cmd_machine_label(&stage, &target, &label),
+        } => {
+            let _stage_lock = stage_writer_lock("machine-label", &stage);
+            cmd_machine_label(&stage, &target, &label)
+        }
         Command::Overview {
             destination,
             width,
@@ -2852,30 +2953,36 @@ fn run() -> ExitCode {
             machine,
             target_machine,
             reason,
-        } => cmd_control_state(
-            "hide",
-            chat_stasher::deletion_control::ControlAction::Hide,
-            &stage,
-            &session_id,
-            machine.as_deref(),
-            target_machine.as_deref(),
-            reason.as_deref(),
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("hide", &stage);
+            cmd_control_state(
+                "hide",
+                chat_stasher::deletion_control::ControlAction::Hide,
+                &stage,
+                &session_id,
+                machine.as_deref(),
+                target_machine.as_deref(),
+                reason.as_deref(),
+            )
+        }
         Command::Unhide {
             stage,
             session_id,
             machine,
             target_machine,
             reason,
-        } => cmd_control_state(
-            "unhide",
-            chat_stasher::deletion_control::ControlAction::Unhide,
-            &stage,
-            &session_id,
-            machine.as_deref(),
-            target_machine.as_deref(),
-            reason.as_deref(),
-        ),
+        } => {
+            let _stage_lock = stage_writer_lock("unhide", &stage);
+            cmd_control_state(
+                "unhide",
+                chat_stasher::deletion_control::ControlAction::Unhide,
+                &stage,
+                &session_id,
+                machine.as_deref(),
+                target_machine.as_deref(),
+                reason.as_deref(),
+            )
+        }
         Command::Purge {
             session_id,
             machine,
@@ -3582,7 +3689,7 @@ impl ActivityIndexContext {
             .zip(bodies)
             .map(|((seq, _), body)| (*seq, body.as_slice()))
             .collect();
-        let earlier = activity::earlier_shards(
+        let mut earlier = activity::earlier_shards(
             dir,
             &present,
             match &self.retained {
@@ -8684,6 +8791,12 @@ fn cmd_dest_init(
         Ok(machine) => machine,
         Err(code) => return code,
     };
+    // ADR-067 D8: what settles the debt of a reclaim that left this
+    // destination out is a completed run against it as declared, from every
+    // other destination.
+    let settles = destination
+        .clone()
+        .filter(|_| repo.is_none() && key_file.is_none() && options.is_empty() && from.is_empty());
     let target = resolve_store_config(
         &config,
         destination.as_deref(),
@@ -9147,8 +9260,34 @@ fn cmd_dest_init(
         );
         return ExitCode::from(3);
     }
+    if let Some(name) = &settles {
+        clear_reclaim_debt(&config, stage, name);
+    }
     println!("[dest-init] result: COMPLETED exit_code=0 union=local+existing-destinations");
     ExitCode::SUCCESS
+}
+
+fn clear_reclaim_debt(config: &Config, stage: &Path, destination: &str) {
+    let cleared = chat_stasher::stagepolicy::stage_id(stage)
+        .map_err(anyhow::Error::from)
+        .and_then(|id| {
+            let (units, _) = read_weekly_units();
+            let owner = chat_stasher::stagepolicy::legacy_owner(
+                &units,
+                configured_stage_id(config).as_deref(),
+            );
+            chat_stasher::reclaimstate::clear_skipped(
+                &chat_stasher::collect::default_state_dir(),
+                &id,
+                owner.as_deref(),
+                destination,
+            )
+        });
+    if let Err(e) = cleared {
+        eprintln!(
+            "[dest-init] warning: `{destination}` is still recorded as owed a dest-init: {e:#}"
+        );
+    }
 }
 
 fn cmd_audit_backfill(
@@ -9721,6 +9860,14 @@ fn cmd_run_once(
     keep_ssh_masters: bool,
 ) -> ExitCode {
     let started = std::time::Instant::now();
+    let overrides = ReclaimOverrides {
+        repo: repo.clone(),
+        key_file: key_file.clone(),
+        connections,
+        options: options.to_vec(),
+    };
+    // Dropped before the reclaim step below, which needs the lock exclusively.
+    let writer_lock = stage_writer_lock("run-once", stage);
     let (code, state) = run_once_pass_catching_panic(|| {
         run_once_pass(
             stage,
@@ -9735,6 +9882,7 @@ fn cmd_run_once(
             keep_ssh_masters,
         )
     });
+    drop(writer_lock);
     // W1084: the three budget fields and the WARN judgment pass through
     // `finish_run_once_pass`, the one place the finished duration meets
     // the budget, so the pass-level seam tests exercise exactly what the
@@ -9771,6 +9919,12 @@ fn cmd_run_once(
     // W880: one summary line per pass, on every outcome — the
     // scheduled command's only stdout is what a timer leaves behind.
     println!("{}", state.phases.summary_line());
+    if matches!(
+        state.outcome,
+        chat_stasher::runstate::RunOutcome::Completed | chat_stasher::runstate::RunOutcome::Noop
+    ) {
+        reclaim_step_after_pass(stage, &overrides);
+    }
     code
 }
 
@@ -10964,12 +11118,9 @@ fn cmd_schedule(
         }
     }
 
-    let stage = match stage {
-        Some(stage) => absolute_path(stage),
-        None => {
-            eprintln!("schedule: --stage is required for render and install");
-            return ExitCode::from(2);
-        }
+    let stage = match stage_from_flag_or_config("schedule", stage, &config) {
+        Ok(stage) => absolute_path(&stage),
+        Err(code) => return code,
     };
     let current_exe = match std::env::current_exe() {
         Ok(path) => path,
@@ -11282,13 +11433,7 @@ fn cmd_schedule_pull(
 /// install, the uninstall and the next-run probe can never disagree about
 /// which scheduler they are addressing.
 fn scheduler_tool_path(format: schedule::Format) -> PathBuf {
-    let (variable, default) = match format {
-        schedule::Format::Launchd => ("CHAT_STASHER_LAUNCHCTL", "launchctl"),
-        schedule::Format::Systemd => ("CHAT_STASHER_SYSTEMCTL", "systemctl"),
-    };
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(default))
+    schedule::scheduler_tool(format)
 }
 
 /// The launchd domain the read-only probes ask about — [`launchd_domain`], with
@@ -11901,6 +12046,15 @@ fn stranded_push_facts(
     }
 }
 
+fn wait_for_next_second() -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let next = now.as_secs().checked_add(1)?;
+    std::thread::sleep(Duration::from_secs(next).saturating_sub(now));
+    Some(next)
+}
+
 fn cmd_push(
     stage: &PathBuf,
     inbox: Option<PathBuf>,
@@ -12143,6 +12297,10 @@ fn cmd_push(
             "ON"
         }
     );
+    // ADR-067 D3: a reclaim leaves alone whatever was sealed after this. The
+    // start is the next whole second, waited for, so that every file dated
+    // before the recorded second was there when the backup began.
+    let started_at_unix = wait_for_next_second();
     // Taken before the backup so that what gets recorded is exactly what this
     // push carried (see `metahash::record_pushed_meta_hash`).
     if let Err(e) = record_writer_version(stage, &machine) {
@@ -12282,11 +12440,12 @@ fn cmd_push(
         // branch `runstate::now_unix` documents; a wrong stamp here can only
         // make the reconciler report the push as ancient, not as fresh.
         .unwrap_or(0);
-    if let Err(e) = chat_stasher::pushstate::record_success(
+    if let Err(e) = chat_stasher::pushstate::record_success_started(
         &state_dir,
         &pushed_destination,
         &machine,
         summary.snapshots_in_repo as u64,
+        started_at_unix,
         finished_at_unix,
     ) {
         eprintln!(
@@ -14580,89 +14739,32 @@ fn cmd_reclaim_stage(
         }
     }
 
-    // ADR-060 D2/D7: classify every destination's health before the proof —
-    // through the one classifier in `destdiag`, fed by the same durable
-    // push record `status` / `doctor` / the menu bar read, so the reclaim
-    // and the surfaces can never disagree about health on the same
-    // minute. The `now` is read once here, never inside the computation
-    // (the destdiag testability rule).
     let state_dir = chat_stasher::collect::default_state_dir();
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        // reason: NOT an honest default — the same (a)-fragile
-        // pre-1970-clock branch `runstate` documents. Reached only by a
-        // clock before the epoch; a 1970 `now` ages every record by
-        // decades, so every destination would classify as lagging —
-        // the refusal direction, never the deletion-permission one.
-        .unwrap_or(0);
-    let push_records = chat_stasher::pushstate::load(&state_dir);
-    let global_degrade_after_days = config
-        .reclaim
-        .as_ref()
-        .and_then(|reclaim| reclaim.degrade_after_days);
-    let stage_cap_bytes = config
-        .reclaim
-        .as_ref()
-        .and_then(|reclaim| reclaim.stage_cap_bytes)
-        .map(chat_stasher::body_cache::CacheSize::bytes)
-        // reason: absence of the key is ADR-060 D5's documented default
-        // (10 GiB) — a configured default like the body cache's quota,
-        // never an unknown read as a number.
-        .unwrap_or(chat_stasher::destdiag::DEFAULT_STAGE_CAP_BYTES);
-
-    // One (store, its ③ fact, its effective degrade-after) per declared
-    // destination, classified at read time; the `NamedStore` handed to the
-    // proof carries the derived health with it.
-    let mut classified: Vec<(NamedStore, chat_stasher::destdiag::LastPush, u64)> = if multi {
-        config
-            .destinations
-            .keys()
-            .map(|name| {
-                let last_push = chat_stasher::destdiag::last_push_of(&push_records, name);
-                let degrade_after_days = chat_stasher::destdiag::effective_degrade_after_days(
-                    global_degrade_after_days,
-                    config.destinations[name].degrade_after_days,
-                );
-                let health = chat_stasher::destdiag::classify_destination_health(
-                    &last_push,
-                    degrade_after_days,
-                    now_unix,
-                );
-                (
-                    NamedStore {
-                        name: name.clone(),
-                        cfg: resolve_store_config(&config, Some(name), None, None, None, &[]),
-                        health,
-                    },
-                    last_push,
-                    degrade_after_days,
-                )
-            })
-            .collect()
-    } else {
-        let name = chat_stasher::pushstate::DEFAULT_DESTINATION.to_string();
-        let last_push = chat_stasher::destdiag::last_push_of(&push_records, &name);
-        let degrade_after_days =
-            chat_stasher::destdiag::effective_degrade_after_days(global_degrade_after_days, None);
-        let health = chat_stasher::destdiag::classify_destination_health(
-            &last_push,
-            degrade_after_days,
-            now_unix,
-        );
-        vec![(
-            NamedStore {
-                name,
-                cfg: store_config_from(&config, repo, key_file, connections, options),
-                health,
-            },
-            last_push,
-            degrade_after_days,
-        )]
+    // reason: NOT an honest default — the same (a)-fragile pre-1970-clock
+    // branch `runstate` documents. A 1970 `now` ages every record by decades,
+    // so every destination classifies as lagging — the refusal direction.
+    let now_unix = unix_now_secs().unwrap_or(0);
+    let plan = match reclaim_plan(
+        &config,
+        &state_dir,
+        &chat_stasher::config::default_data_root(),
+        now_unix,
+        &ReclaimOverrides {
+            repo,
+            key_file,
+            connections,
+            options: options.to_vec(),
+        },
+    ) {
+        Ok(plan) => plan,
+        Err(problem) => {
+            eprintln!("{problem}");
+            return ExitCode::from(2);
+        }
     };
-    classified.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-    let destinations: Vec<NamedStore> =
-        classified.iter().map(|(dest, _, _)| dest.clone()).collect();
+    let destinations = &plan.destinations;
+    let classified = &plan.classified;
+    let stage_cap_bytes = chat_stasher::stagepolicy::warn_over_bytes(&config);
 
     println!("[reclaim-stage] stage        : {}", stage.display());
     println!(
@@ -14684,7 +14786,7 @@ fn cmd_reclaim_stage(
     // them. The two degraded states carry the two-road advice [A2]; an
     // unreadable record carries the W1012g alarm, co-appearing with the
     // reclaim's own refusal when it produces one.
-    for (dest, last_push, degrade_after_days) in &classified {
+    for (dest, last_push, degrade_after_days) in classified {
         let age = last_push_age_words(last_push, now_unix);
         match &dest.health {
             chat_stasher::destdiag::DestinationHealth::Healthy => println!(
@@ -14751,59 +14853,58 @@ fn cmd_reclaim_stage(
         }
     }
 
-    // ADR-060 D6(ii) / 47 §5.3: a configured-and-on mirror makes the proof's
-    // snapshot part of the deletion precondition. The caller states the
-    // mirror — the declared destination, the copy's directory under the data
-    // root, and the durable completed-round record as this run read it —
-    // and the proof decides; nothing mirror-shaped is loaded inside the
-    // proof, so its fixtures can state any record. `None` is the no-mirror
-    // machine (no section, switch off): the reclaim runs exactly as it ran
-    // before mirrors existed, and a mirror whose `mirror_of` this run does
-    // not consult (degraded, not declared) binds nothing inside the proof.
-    let data_root = chat_stasher::config::default_data_root();
-    let mirror_holdback = chat_stasher::mirror::MirrorSettings::for_config(&config)
-        .filter(|settings| settings.enabled)
-        .map(|settings| chat_stasher::stagereclaim::MirrorHoldback {
-            mirror_of: settings.mirror_of.clone(),
-            mirror_root: chat_stasher::mirror::mirror_dir(&data_root, &settings.mirror_of),
-            state: chat_stasher::mirrorstate::load(&state_dir),
-        });
-
-    let report =
-        match stagereclaim::reclaim_stage(stage, &destinations, apply, mirror_holdback.as_ref()) {
-            Ok(report) => report,
-            Err(e) => {
-                let primary_cfg = destinations
-                    .iter()
-                    .find(|d| {
-                        d.cfg.repo_root.starts_with("opendal:")
-                            || d.cfg.options.contains_key("endpoint")
-                    })
-                    .map(|d| &d.cfg)
-                    .unwrap_or(&destinations[0].cfg);
-                chat_stasher::remote_err::eprint_remote_error("reclaim-stage", &e, primary_cfg);
-                // The refusal is durably recorded too (SG-1): a run that ends
-                // here is a week the stage was not reclaimed, and the
-                // consecutive-streak counter must not reset on it. The counts
-                // stay absent — this run ended before it surveyed the stage —
-                // while the health snapshot is present: the classification
-                // happened before the failure, and the record says what the
-                // run saw (ADR-060 D7).
-                record_reclaim_state(
-                    apply,
-                    chat_stasher::reclaimstate::ReclaimOutcome::Refused,
-                    Vec::new(),
-                    Some(stagereclaim::destination_states_as_state(&destinations)),
-                    None,
-                    None,
-                );
-                for dest in &destinations {
-                    reap_remote(&dest.cfg, keep_ssh_masters);
+    let configured_id = configured_stage_id(&config);
+    let (units, _) = read_weekly_units();
+    let legacy_owner = chat_stasher::stagepolicy::legacy_owner(&units, configured_id.as_deref());
+    let run = match stagereclaim::reclaim_stage_locked(stagereclaim::LockedRequest {
+        stage,
+        destinations,
+        apply,
+        mirror: plan.mirror_holdback.as_ref(),
+        state_dir: &state_dir,
+        legacy_owner: legacy_owner.as_deref(),
+        sealed_before: plan.sealed_before,
+        timing: chat_stasher::stagelock::LockTiming::default(),
+        still_due: None,
+    }) {
+        Ok(run) => run,
+        Err(refusal) => {
+            let why = match refusal {
+                stagereclaim::NotStarted::Busy => {
+                    "another reclaim of this stage is running".to_string()
                 }
-                return ExitCode::FAILURE;
+                stagereclaim::NotStarted::NotDue => "no reclaim is due".to_string(),
+                stagereclaim::NotStarted::Cannot(why) => why,
+            };
+            println!("[reclaim-stage] RESULT       : NOT STARTED — {why}; nothing was deleted");
+            return ExitCode::from(3);
+        }
+    };
+    if let Some(why) = &run.record_warning {
+        eprintln!(
+            "[reclaim-stage] warning: reclaim state not recorded, so `status` / the menu bar \
+             cannot report this run: {why}"
+        );
+    }
+    let report = match run.report {
+        Ok(report) => report,
+        Err(e) => {
+            let primary_cfg = destinations
+                .iter()
+                .find(|d| {
+                    d.cfg.repo_root.starts_with("opendal:")
+                        || d.cfg.options.contains_key("endpoint")
+                })
+                .map(|d| &d.cfg)
+                .unwrap_or(&destinations[0].cfg);
+            chat_stasher::remote_err::eprint_remote_error("reclaim-stage", &e, primary_cfg);
+            for dest in destinations {
+                reap_remote(&dest.cfg, keep_ssh_masters);
             }
-        };
-    for dest in &destinations {
+            return ExitCode::FAILURE;
+        }
+    };
+    for dest in destinations {
         reap_remote(&dest.cfg, keep_ssh_masters);
     }
 
@@ -14816,6 +14917,15 @@ fn cmd_reclaim_stage(
         println!(
             "[reclaim-stage] already reclaimed: {} session(s) (summary retained, no body)",
             report.already_reclaimed
+        );
+    }
+
+    if report.recent_sessions > 0 {
+        println!(
+            "[reclaim-stage] recent       : {} session(s) / {} sealed since the last push began \
+             — left for next time",
+            report.recent_sessions,
+            fmt_bytes(report.recent_bytes)
         );
     }
 
@@ -14856,14 +14966,6 @@ fn cmd_reclaim_stage(
         println!(
             "[reclaim-stage] RESULT       : BLOCKED — no healthy destination to prove against; \
              nothing was deleted; restoration path: fix pushes, health heals automatically"
-        );
-        record_reclaim_state(
-            apply,
-            chat_stasher::reclaimstate::ReclaimOutcome::Blocked,
-            Vec::new(),
-            Some(stagereclaim::destination_states_as_state(&destinations)),
-            Some(report.candidates.len()),
-            Some(report.candidate_bytes),
         );
         return ExitCode::FAILURE;
     }
@@ -14956,25 +15058,13 @@ fn cmd_reclaim_stage(
         println!(
             "[reclaim-stage] RESULT       : BLOCKED — nothing was deleted; fix the destination(s) above and re-run"
         );
-        record_reclaim_state(
-            apply,
-            chat_stasher::reclaimstate::ReclaimOutcome::Blocked,
-            stagereclaim::blocks_as_state(&report.blocked),
-            Some(stagereclaim::destination_states_as_state(&destinations)),
-            Some(report.candidates.len()),
-            Some(report.candidate_bytes),
-        );
         return ExitCode::FAILURE;
     }
 
-    record_reclaim_state(
-        apply,
-        chat_stasher::reclaimstate::ReclaimOutcome::Ok,
-        Vec::new(),
-        Some(stagereclaim::destination_states_as_state(&destinations)),
-        Some(report.candidates.len()),
-        Some(report.candidate_bytes),
-    );
+    if let Some(why) = &run.not_deleted {
+        println!("[reclaim-stage] RESULT       : NOT DELETED — {why}; nothing was deleted");
+        return ExitCode::from(3);
+    }
 
     if !apply {
         println!(
@@ -15013,6 +15103,605 @@ fn cmd_reclaim_stage(
         "[reclaim-stage] next         : `verify --level l3 --stage <stage>` now reconciles against the retained summaries"
     );
     println!("[reclaim-stage] RESULT       : OK");
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------- stage retention (ADR-067)
+
+fn unix_now_secs() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// The weekly reclaim units this machine has, and whether its scheduler can be
+/// read at all. The one place this file asks `schedule` about them.
+fn read_weekly_units() -> (Vec<WeeklyUnit>, bool) {
+    if !schedule::scheduler_readable_on(std::env::consts::OS) {
+        return (Vec::new(), false);
+    }
+    let format = native_scheduler_format();
+    let units = schedule::weekly_units(format, &config::home_dir(), &scheduler_tool_path(format));
+    (units, true)
+}
+
+/// The scheduler this platform's installer writes for.
+fn native_scheduler_format() -> schedule::Format {
+    if cfg!(target_os = "macos") {
+        schedule::Format::Launchd
+    } else {
+        schedule::Format::Systemd
+    }
+}
+
+/// The id of the stage the config names, when it can be computed.
+fn configured_stage_id(config: &Config) -> Option<String> {
+    chat_stasher::stagepolicy::configured_stage(config)
+        .and_then(|configured| chat_stasher::stagepolicy::stage_id(&configured.path).ok())
+}
+
+/// The stage a command works on: `--stage`, then `[stage] path`, then
+/// `[native_host] stage` (ADR-067 D1).
+fn stage_from_flag_or_config(
+    command: &str,
+    flag: Option<&Path>,
+    config: &Config,
+) -> Result<PathBuf, ExitCode> {
+    if let Some(stage) = flag {
+        return Ok(stage.to_path_buf());
+    }
+    if config.stage_path_bad {
+        eprintln!(
+            "{command}: no stage to work on — {}",
+            config
+                .stage_error
+                .as_deref()
+                // reason: `stage_path_bad` is only set beside an error.
+                .unwrap_or("`[stage] path` is unusable")
+        );
+        return Err(ExitCode::from(2));
+    }
+    match chat_stasher::stagepolicy::configured_stage(config) {
+        Some(configured) if configured.path.is_absolute() => Ok(configured.path),
+        _ => {
+            eprintln!(
+                "{command}: --stage is required (the config names no absolute `[stage] path` or \
+                 `[native_host] stage`)"
+            );
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// [`stage_from_flag_or_config`] for a command that has not loaded the config:
+/// it is read only when the flag is absent.
+fn resolve_stage_argument(command: &str, flag: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
+    if let Some(stage) = flag {
+        return Ok(stage);
+    }
+    match Config::load() {
+        Ok(config) => stage_from_flag_or_config(command, None, &config),
+        Err(e) => {
+            eprintln!("{command}: no --stage, and the config cannot be read: {e:#}");
+            Err(ExitCode::from(3))
+        }
+    }
+}
+
+/// Hold the shared stage lock while a command writes or publishes the stage
+/// (ADR-067 D5). A lock that cannot be taken is a warning: it must not stop a
+/// backup. A stage that does not exist yet has nothing to lock.
+fn stage_writer_lock(command: &str, stage: &Path) -> Option<SharedStageLock> {
+    let taken = chat_stasher::stagepolicy::stage_id(stage).and_then(|id| {
+        chat_stasher::stagelock::lock_stage_shared(&chat_stasher::collect::default_state_dir(), &id)
+    });
+    match taken {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!(
+                "[{command}] warning: the stage lock could not be taken ({e}); continuing \
+                 without it"
+            );
+            None
+        }
+    }
+}
+
+/// What a run may override about the repository it reclaims against.
+#[derive(Debug, Default, Clone)]
+struct ReclaimOverrides {
+    repo: Option<String>,
+    key_file: Option<String>,
+    connections: Option<usize>,
+    options: Vec<String>,
+}
+
+/// Who a reclaim proves against, and what narrows its candidates.
+struct ReclaimPlan {
+    /// Each destination with its push record and degrade-after days.
+    classified: Vec<(NamedStore, chat_stasher::destdiag::LastPush, u64)>,
+    destinations: Vec<NamedStore>,
+    mirror_holdback: Option<stagereclaim::MirrorHoldback>,
+    sealed_before: Option<std::time::SystemTime>,
+}
+
+fn reclaim_plan(
+    config: &Config,
+    state_dir: &Path,
+    data_root: &Path,
+    now_unix: u64,
+    overrides: &ReclaimOverrides,
+) -> Result<ReclaimPlan, ResolutionProblem> {
+    // ADR-060 D2/D7: every destination's health is classified before the
+    // proof, through the one classifier in `destdiag`, fed by the same durable
+    // push record `status` / `doctor` / the menu bar read.
+    let push_records = chat_stasher::pushstate::load(state_dir);
+    let global_degrade_after_days = config
+        .reclaim
+        .as_ref()
+        .and_then(|reclaim| reclaim.degrade_after_days);
+    let classify = |name: &str, own_days: Option<u64>| {
+        let last_push = chat_stasher::destdiag::last_push_of(&push_records, name);
+        let degrade_after_days = chat_stasher::destdiag::effective_degrade_after_days(
+            global_degrade_after_days,
+            own_days,
+        );
+        let health = chat_stasher::destdiag::classify_destination_health(
+            &last_push,
+            degrade_after_days,
+            now_unix,
+        );
+        (last_push, degrade_after_days, health)
+    };
+    let mut classified = Vec::new();
+    if config.destinations.is_empty() {
+        let name = chat_stasher::pushstate::DEFAULT_DESTINATION.to_string();
+        let (last_push, degrade_after_days, health) = classify(&name, None);
+        let cfg = store_config_from(
+            config,
+            overrides.repo.clone(),
+            overrides.key_file.clone(),
+            overrides.connections,
+            &overrides.options,
+        );
+        classified.push((
+            NamedStore { name, cfg, health },
+            last_push,
+            degrade_after_days,
+        ));
+    } else {
+        for (name, entry) in &config.destinations {
+            let (last_push, degrade_after_days, health) = classify(name, entry.degrade_after_days);
+            let cfg = resolve_store_config_checked(config, Some(name), None, None, None, &[])?;
+            let name = name.clone();
+            classified.push((
+                NamedStore { name, cfg, health },
+                last_push,
+                degrade_after_days,
+            ));
+        }
+    }
+    classified.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let destinations: Vec<NamedStore> =
+        classified.iter().map(|(dest, _, _)| dest.clone()).collect();
+    // ADR-060 D6(ii) / 47 §5.3: a configured-and-on mirror makes the proof's
+    // snapshot part of the deletion precondition. The caller states the
+    // mirror; nothing mirror-shaped is loaded inside the proof.
+    let mirror_holdback = chat_stasher::mirror::MirrorSettings::for_config(config)
+        .filter(|settings| settings.enabled)
+        .map(|settings| stagereclaim::MirrorHoldback {
+            mirror_of: settings.mirror_of.clone(),
+            mirror_root: chat_stasher::mirror::mirror_dir(data_root, &settings.mirror_of),
+            state: chat_stasher::mirrorstate::load(state_dir),
+        });
+    let sealed_before = stagereclaim::sealed_before(&destinations, &push_records);
+    Ok(ReclaimPlan {
+        classified,
+        destinations,
+        mirror_holdback,
+        sealed_before,
+    })
+}
+
+/// Whether a destination survives the loss of the disk that holds the stage
+/// (ADR-067 D3): a network backend, or a local repository on another device.
+/// Anything that cannot be shown to is `false`.
+fn destination_is_off_the_stage_disk(cfg: &StoreConfig, stage: &Path) -> bool {
+    let root = cfg.repo_root.as_str();
+    let service = root.strip_prefix("opendal:");
+    if service.is_some_and(|service| service.starts_with("fs") || service.starts_with("memory")) {
+        return false;
+    }
+    if service.is_some() || root.starts_with("rest:") || root.starts_with("rclone:") {
+        let loopback = |text: &str| {
+            ["localhost", "127.", "[::1]", "0.0.0.0"]
+                .iter()
+                .any(|name| text.contains(name))
+        };
+        return !loopback(root) && !cfg.options.get("endpoint").is_some_and(|e| loopback(e));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path = root.strip_prefix("local:").unwrap_or(root);
+        match (fs::metadata(path), fs::metadata(stage)) {
+            (Ok(repo), Ok(stage)) => repo.dev() != stage.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stage;
+        false
+    }
+}
+
+/// What the automatic step is given; tests state all of it.
+struct StageStepEnv<'a> {
+    state_dir: PathBuf,
+    data_root: PathBuf,
+    units: Vec<WeeklyUnit>,
+    scheduler_readable: bool,
+    now_unix: Option<u64>,
+    off_this_disk: &'a dyn Fn(&StoreConfig, &Path) -> bool,
+    timing: chat_stasher::stagelock::LockTiming,
+    /// Record `auto` for this stage, read it back, and remove the weekly job
+    /// it stood for. Called under the reclaim lock.
+    retire_weekly_unit: &'a dyn Fn(&Config, &Path, &str) -> Result<(), String>,
+}
+
+fn local_date(at_unix: u64) -> String {
+    i64::try_from(at_unix)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        // reason: a time outside the calendar has no date to print.
+        .unwrap_or_else(|| "an unreadable date".to_string())
+}
+
+/// The automatic reclaim of one pass's own stage (ADR-067 D3), as the text of
+/// its one output line.
+fn stage_reclaim_step(
+    config: &Config,
+    stage: &Path,
+    overrides: &ReclaimOverrides,
+    env: &StageStepEnv<'_>,
+) -> String {
+    let mut line = stage_reclaim_decide_and_run(config, stage, overrides, env);
+    let warn_over = chat_stasher::stagepolicy::warn_over_bytes(config);
+    match chat_stasher::destdiag::stage_shard_body_bytes(stage) {
+        Ok(bytes) if bytes > warn_over => line.push_str(&format!(
+            "; warning: the stage holds {} of shard body, over {}",
+            fmt_bytes(bytes),
+            fmt_bytes(warn_over)
+        )),
+        Ok(_) => {}
+        Err(e) => line.push_str(&format!("; stage size unknown: {e}")),
+    }
+    line
+}
+
+fn stage_reclaim_decide_and_run(
+    config: &Config,
+    stage: &Path,
+    overrides: &ReclaimOverrides,
+    env: &StageStepEnv<'_>,
+) -> String {
+    use chat_stasher::stagepolicy::{self, AutoSource, Due, EffectivePolicy, NotBeforeReason};
+
+    let id = match stagepolicy::stage_id(stage) {
+        Ok(id) => id,
+        Err(e) => return format!("the stage could not be identified ({e}); nothing is deleted"),
+    };
+    let policy = stagepolicy::effective(stagepolicy::PolicyInputs {
+        stage_error: config.stage_error.as_deref(),
+        choice: config.stage.as_ref().and_then(|stage| stage.reclaim),
+        covered: stagepolicy::config_covers_stage(config, &id),
+        id: &id,
+        units: &env.units,
+        scheduler_readable: env.scheduler_readable,
+    });
+    let source = match policy {
+        EffectivePolicy::Auto { source } => source,
+        EffectivePolicy::Off => return "off; nothing is deleted".to_string(),
+        EffectivePolicy::Undecided { .. } => {
+            return "undecided for this stage; nothing is deleted — answer with `chat-stasher \
+                    stage reclaim auto` or `chat-stasher stage reclaim off`"
+                .to_string()
+        }
+        EffectivePolicy::Invalid { why } => {
+            return format!("stopped by an error in `[stage]` ({why}); nothing is deleted")
+        }
+    };
+    let Some(now) = env.now_unix else {
+        return "the clock is unusable; nothing is deleted".to_string();
+    };
+    let owner = stagepolicy::legacy_owner(&env.units, configured_stage_id(config).as_deref());
+    let owner = owner.as_deref();
+    let first_seen =
+        match chat_stasher::reclaimstate::note_first_seen(&env.state_dir, &id, owner, now) {
+            Ok(first_seen) => first_seen,
+            Err(e) => return format!("waiting: {e:#}; nothing is deleted"),
+        };
+    let every = stagepolicy::reclaim_every_days(config);
+    let record = chat_stasher::reclaimstate::load_stage(&env.state_dir, &id, owner);
+    match stagepolicy::due(now, &record, Some(first_seen), every) {
+        Due::Now => {}
+        Due::NotBefore(at, reason) => {
+            let why = match reason {
+                NotBeforeReason::Interval => "since the last reclaim",
+                NotBeforeReason::FirstSeen => "counted from when this policy was first seen",
+                NotBeforeReason::Retry => "retrying after an attempt that did not finish",
+                NotBeforeReason::RecordUnreadable => "the record of this stage is unreadable",
+            };
+            return format!("auto, next not before {} ({why})", local_date(at));
+        }
+        Due::ClockUnusable => return "the clock is unusable; nothing is deleted".to_string(),
+    }
+
+    // Without declared destinations the proof is against the config's own
+    // repository. A pass pointed elsewhere for one run is not that.
+    if config.destinations.is_empty() {
+        let own = store_config_from(config, None, None, None, &[]);
+        let passed = store_config_from(
+            config,
+            overrides.repo.clone(),
+            overrides.key_file.clone(),
+            overrides.connections,
+            &overrides.options,
+        );
+        if own.repo_root != passed.repo_root || own.options != passed.options {
+            return "waiting: this pass was given a repository the config does not name; \
+                    nothing is deleted"
+                .to_string();
+        }
+    }
+    let plan = match reclaim_plan(config, &env.state_dir, &env.data_root, now, overrides) {
+        Ok(plan) => plan,
+        Err(problem) => return format!("waiting: {problem}; nothing is deleted"),
+    };
+    if !plan
+        .destinations
+        .iter()
+        .any(|dest| !dest.health.is_degraded() && (env.off_this_disk)(&dest.cfg, stage))
+    {
+        return "waiting: no healthy destination is off the disk that holds the stage; nothing \
+                is deleted"
+            .to_string();
+    }
+
+    let still_due = |record: &chat_stasher::reclaimstate::StageRecordRead| {
+        stagepolicy::due(now, record, None, every) == Due::Now
+    };
+    let run = stagereclaim::reclaim_stage_locked(stagereclaim::LockedRequest {
+        stage,
+        destinations: &plan.destinations,
+        apply: true,
+        mirror: plan.mirror_holdback.as_ref(),
+        state_dir: &env.state_dir,
+        legacy_owner: owner,
+        sealed_before: plan.sealed_before,
+        timing: env.timing,
+        still_due: Some(&still_due),
+    });
+    for dest in &plan.destinations {
+        reap_remote(&dest.cfg, false);
+    }
+    let run = match run {
+        Ok(run) => run,
+        Err(stagereclaim::NotStarted::Busy) => {
+            return "another reclaim of this stage is running".to_string()
+        }
+        Err(stagereclaim::NotStarted::NotDue) => {
+            return "not due; another run has just reclaimed".to_string()
+        }
+        Err(stagereclaim::NotStarted::Cannot(why)) => {
+            return format!("did not start: {why}; nothing was deleted")
+        }
+    };
+    let mut line = match &run.report {
+        Err(e) => format!("failed: {e:#}"),
+        Ok(report) if report.no_healthy_prover => {
+            "blocked: no healthy destination to prove against; nothing was deleted".to_string()
+        }
+        Ok(report) if report.blocked() => {
+            let held: Vec<String> = report
+                .blocked
+                .iter()
+                .map(|block| {
+                    format!(
+                        "{} {}",
+                        block.destination,
+                        stagereclaim::block_kind_word(&block.kind)
+                    )
+                })
+                .collect();
+            format!(
+                "blocked: {}; nothing was deleted (see `chat-stasher reclaim-stage`)",
+                held.join(", ")
+            )
+        }
+        Ok(report) => match &run.not_deleted {
+            Some(why) => format!("{}: {why}; nothing was deleted", run.outcome.slug()),
+            None => {
+                let mut line = format!(
+                    "reclaimed {} session(s) / {}",
+                    report.reclaimed.len(),
+                    fmt_bytes(report.candidate_bytes)
+                );
+                if report.recent_sessions > 0 {
+                    line.push_str(&format!(
+                        ", {} recent session(s) left for next time",
+                        report.recent_sessions
+                    ));
+                }
+                line
+            }
+        },
+    };
+    if let Some(why) = &run.record_warning {
+        line.push_str(&format!("; the result could not be recorded: {why}"));
+    }
+    let proven_and_deleted = run.outcome == chat_stasher::reclaimstate::StageOutcome::Ok
+        && run
+            .report
+            .as_ref()
+            .is_ok_and(|report| !report.reclaimed.is_empty());
+    if let AutoSource::WeeklyTimer { unit_has_overrides } = source {
+        if proven_and_deleted {
+            if unit_has_overrides {
+                line.push_str("; the weekly reclaim job has flags of its own and is left in place");
+            } else {
+                match (env.retire_weekly_unit)(config, stage, &id) {
+                    Ok(()) => line.push_str(
+                        "; recorded `[stage] reclaim = \"auto\"` and removed the weekly reclaim job",
+                    ),
+                    Err(why) => {
+                        line.push_str(&format!("; the weekly reclaim job is left in place: {why}"))
+                    }
+                }
+            }
+        }
+    }
+    drop(run.reclaim_lock);
+    line
+}
+
+/// Write `[stage] reclaim = "auto"` for `stage` and read it back. The weekly
+/// job may be removed only after this returns `Ok`.
+fn record_auto_for_stage(config: &Config, stage: &Path, id: &str) -> Result<(), String> {
+    if chat_stasher::stagepolicy::configured_stage(config).is_some_and(|configured| {
+        configured.source == chat_stasher::stagepolicy::StagePathSource::StageTable
+            && !chat_stasher::stagepolicy::config_covers_stage(config, id)
+    }) {
+        return Err("`[stage] path` names another directory".to_string());
+    }
+    let path = absolute_path(stage);
+    let path = path
+        .to_str()
+        .ok_or_else(|| "the stage path is not UTF-8".to_string())?;
+    Config::set_stage_policy(path, StageReclaimChoice::Auto).map_err(|e| format!("{e:#}"))?;
+    let written = Config::load().map_err(|e| format!("{e:#}"))?;
+    let reads_back = written.stage_error.is_none()
+        && written.stage.as_ref().and_then(|stage| stage.reclaim) == Some(StageReclaimChoice::Auto)
+        && chat_stasher::stagepolicy::config_covers_stage(&written, id);
+    if reads_back {
+        Ok(())
+    } else {
+        Err("the config did not read back `[stage]`".to_string())
+    }
+}
+
+/// Remove the weekly reclaim job of this platform's scheduler.
+fn remove_weekly_unit(
+    format: schedule::Format,
+    home: &Path,
+    tool: &Path,
+    domain: &str,
+) -> Result<(), String> {
+    let removed = match format {
+        schedule::Format::Launchd => schedule::uninstall_launchd_agents(
+            home,
+            &[schedule::launchd_label(schedule::Unit::ReclaimStage).to_string()],
+            tool,
+            domain,
+        ),
+        schedule::Format::Systemd => schedule::uninstall_systemd_units(
+            home,
+            &[schedule::systemd_timer_name(schedule::Unit::ReclaimStage).to_string()],
+            tool,
+        ),
+    };
+    removed.map(|_| ()).map_err(|e| format!("{e:#}"))
+}
+
+/// The automatic step after a pass that completed or had nothing to push. It
+/// prints one line and cannot change the pass's outcome or exit code.
+fn reclaim_step_after_pass(stage: &Path, overrides: &ReclaimOverrides) {
+    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let config = match Config::load() {
+            Ok(config) => config,
+            Err(e) => return format!("the config cannot be read ({e:#}); nothing is deleted"),
+        };
+        let (units, scheduler_readable) = read_weekly_units();
+        let retire = |config: &Config, stage: &Path, id: &str| {
+            record_auto_for_stage(config, stage, id)?;
+            let format = native_scheduler_format();
+            let domain = match format {
+                schedule::Format::Launchd => launchd_domain().map_err(|e| format!("{e:#}"))?,
+                schedule::Format::Systemd => String::new(),
+            };
+            remove_weekly_unit(
+                format,
+                &config::home_dir(),
+                &scheduler_tool_path(format),
+                &domain,
+            )
+        };
+        stage_reclaim_step(
+            &config,
+            stage,
+            overrides,
+            &StageStepEnv {
+                state_dir: chat_stasher::collect::default_state_dir(),
+                data_root: chat_stasher::config::default_data_root(),
+                units,
+                scheduler_readable,
+                now_unix: unix_now_secs(),
+                off_this_disk: &destination_is_off_the_stage_disk,
+                timing: chat_stasher::stagelock::LockTiming::default(),
+                retire_weekly_unit: &retire,
+            },
+        )
+    }));
+    match step {
+        Ok(line) => println!("[run-once] stage reclaim: {line}"),
+        Err(_) => println!(
+            "[run-once] stage reclaim: stopped by an unexpected panic; the pass is unaffected"
+        ),
+    }
+}
+
+/// `stage reclaim auto|off` — record the answer for one stage.
+fn cmd_stage_reclaim(choice: StageReclaimChoice, stage: Option<PathBuf>) -> ExitCode {
+    let config = match config_or_refuse("stage reclaim") {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
+    let stage = match stage_from_flag_or_config("stage reclaim", stage.as_deref(), &config) {
+        Ok(stage) => absolute_path(&stage),
+        Err(code) => return code,
+    };
+    let Some(path) = stage.to_str() else {
+        eprintln!("stage reclaim: the stage path is not UTF-8");
+        return ExitCode::from(2);
+    };
+    if let Err(e) = Config::set_stage_policy(path, choice) {
+        eprintln!("stage reclaim: nothing was recorded: {e:#}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "stage reclaim: `[stage] reclaim = \"{}\"` for {path}",
+        choice.word()
+    );
+    match choice {
+        StageReclaimChoice::Auto => println!(
+            "stage reclaim: backup runs delete staged bodies every {} day(s), only after the \
+             archive proves it holds them",
+            chat_stasher::stagepolicy::DEFAULT_RECLAIM_EVERY_DAYS
+        ),
+        StageReclaimChoice::Off => println!(
+            "stage reclaim: backup runs delete nothing from this stage (an installed weekly \
+             reclaim job still does; remove it with `chat-stasher schedule uninstall --unit \
+             reclaim-stage`)"
+        ),
+    }
     ExitCode::SUCCESS
 }
 
@@ -15293,55 +15982,6 @@ fn cmd_mirror_sync(budget_secs: Option<u64>, keep_ssh_masters: bool) -> ExitCode
             );
             ExitCode::from(3)
         }
-    }
-}
-
-/// Persist one reclaim attempt's durable record (W1012 / SG-1 C1④ + C2).
-///
-/// Erasure is the failure mode this file exists against: before it, a blocked
-/// weekly reclaim left exactly one trace — lines in a log nobody reads (46
-/// §2) — so `status`, `doctor` and the menu bar read this record instead of
-/// the log, and the menu bar counts `consecutive_blocked` here for its
-/// two-blocks-in-a-row notification.
-///
-/// A failure to write the record is a warning, never a failed reclaim: the
-/// reclaim itself already ran (or already refused) and its data decision is
-/// what must not be undone — the state file is observability, so a broken
-/// state dir degrades the *alarm*, and loudly, not the reclaim.
-fn record_reclaim_state(
-    apply: bool,
-    outcome: chat_stasher::reclaimstate::ReclaimOutcome,
-    blocks: Vec<chat_stasher::reclaimstate::ReclaimBlock>,
-    destination_health: Option<Vec<chat_stasher::reclaimstate::ReclaimDestinationHealth>>,
-    candidates: Option<usize>,
-    candidate_bytes: Option<u64>,
-) {
-    let state_dir = chat_stasher::collect::default_state_dir();
-    let finished_at_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        // reason: NOT an honest default — same (a)-fragile clock-before-1970
-        // branch `runstate::now_unix` documents. Reached only by a machine
-        // whose clock predates the epoch; the record would then claim a
-        // 1970-01-01 finish, which is wrong in the harmless direction (the
-        // staleness check reports it as ancient rather than as fresh).
-        .unwrap_or(0);
-    let attempt = chat_stasher::reclaimstate::ReclaimAttempt {
-        version: chat_stasher::reclaimstate::RECLAIM_STATE_VERSION,
-        finished_at_unix,
-        apply,
-        outcome,
-        blocked: blocks,
-        destination_health,
-        consecutive_blocked: 0,
-        candidates,
-        candidate_bytes,
-    };
-    if let Err(e) = chat_stasher::reclaimstate::record(&state_dir, &attempt) {
-        eprintln!(
-            "[reclaim-stage] warning: reclaim state not recorded, so `status` / the menu bar \
-             cannot report this run: {e:#}"
-        );
     }
 }
 
@@ -16399,6 +17039,7 @@ mod decision_surface_tests {
         assert_eq!(
             args,
             [
+                "no_stage_reclaim",
                 "stage",
                 "destination",
                 "install_schedule",
@@ -18397,6 +19038,7 @@ fn cmd_setup(
     json: bool,
     source_flags: SetupSourceFlags,
     mut remote: SetupRemoteArgs,
+    no_stage_reclaim: bool,
 ) -> ExitCode {
     let interactive = !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     // Config and scan are resolved separately rather than chained, because the
@@ -18606,6 +19248,8 @@ fn cmd_setup(
     // the run is asking the user to copy again) rather than assuming they are
     // all undeclared.
     let state_dir = chat_stasher::collect::default_state_dir();
+    // ADR-067 D6: read before anything below collects or records a run.
+    let fresh_install = setup_is_fresh(&config, stage, &state_dir);
 
     // WIZ-1, kept on the *before the first write* side (ADR-039 decision 1:
     // the non-TTY run reports missing parameters by name): in a non-interactive
@@ -18751,6 +19395,15 @@ fn cmd_setup(
                             declared: local_declared,
                         });
                         if let Some(name) = destination.as_deref() {
+                            // `dest-init` fills the stage, after which this
+                            // would no longer read as a fresh install.
+                            setup_stage_reclaim(
+                                &config,
+                                stage,
+                                fresh_install,
+                                no_stage_reclaim,
+                                interactive,
+                            );
                             let credentials = setup_remote_credentials(&remote);
                             let report = setup_remote_step(
                                 stage,
@@ -18870,6 +19523,7 @@ fn cmd_setup(
             }
         }
     }
+    setup_stage_reclaim(&config, stage, fresh_install, no_stage_reclaim, interactive);
     let local_key_existed_before = setup_local_store(&config).key_file.exists();
     let local = setup_local_first_save(&config, stage, interactive);
     let readback = setup_read_back(&config, &local);
@@ -20317,6 +20971,93 @@ fn setup_run_stamp() -> SetupRunStamp {
 /// path>` then read back.
 fn setup_local_store(config: &Config) -> StoreConfig {
     store_config_from(config, None, None, None, &[])
+}
+
+/// ADR-067 D6: no `[stage]`, no run on record, no session in the stage. What
+/// cannot be read is not fresh.
+fn setup_is_fresh(config: &Config, stage: &Path, state_dir: &Path) -> bool {
+    let empty = |dir: &Path| match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let sessions = stage.join(store::SESSIONS_DIR);
+    let no_sessions = match fs::read_dir(&sessions) {
+        Ok(machines) => machines
+            .into_iter()
+            .all(|machine| machine.is_ok_and(|machine| empty(&machine.path()))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    config.stage.is_none()
+        && config.stage_error.is_none()
+        && matches!(
+            chat_stasher::runstate::load(state_dir),
+            chat_stasher::runstate::RunStateRead::Missing
+        )
+        && no_sessions
+}
+
+/// Record the stage's retention answer for a fresh install or a declined one;
+/// otherwise say so when nobody has answered.
+fn setup_stage_reclaim(
+    config: &Config,
+    stage: &Path,
+    fresh: bool,
+    declined: bool,
+    interactive: bool,
+) {
+    // stdout carries one JSON object in a non-interactive run.
+    let say = |line: String| {
+        if interactive {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    };
+    let choice = if declined {
+        StageReclaimChoice::Off
+    } else if fresh {
+        StageReclaimChoice::Auto
+    } else {
+        let (units, scheduler_readable) = read_weekly_units();
+        let undecided = chat_stasher::stagepolicy::stage_id(stage).is_ok_and(|id| {
+            matches!(
+                chat_stasher::stagepolicy::effective(chat_stasher::stagepolicy::PolicyInputs {
+                    stage_error: config.stage_error.as_deref(),
+                    choice: config.stage.as_ref().and_then(|stage| stage.reclaim),
+                    covered: chat_stasher::stagepolicy::config_covers_stage(config, &id),
+                    id: &id,
+                    units: &units,
+                    scheduler_readable,
+                }),
+                chat_stasher::stagepolicy::EffectivePolicy::Undecided { .. }
+            )
+        });
+        if undecided {
+            say(
+                "setup: nothing is deleted from this stage until you answer: `chat-stasher \
+                 stage reclaim auto` or `chat-stasher stage reclaim off`"
+                    .to_string(),
+            );
+        }
+        return;
+    };
+    let path = absolute_path(stage);
+    let written = path
+        .to_str()
+        .context("the stage path is not UTF-8")
+        .and_then(|path| Config::set_stage_policy(path, choice));
+    match (written, choice) {
+        (Ok(_), StageReclaimChoice::Auto) => say(format!(
+            "setup: backup runs will delete staged bodies every {} days, only after the archive \
+             proves it holds them (`chat-stasher stage reclaim off` stops that)",
+            chat_stasher::stagepolicy::DEFAULT_RECLAIM_EVERY_DAYS
+        )),
+        (Ok(_), StageReclaimChoice::Off) => say(
+            "setup: backup runs delete nothing from this stage (`[stage] reclaim = \"off\"`)"
+                .to_string(),
+        ),
+        (Err(e), _) => eprintln!("setup: the stage retention answer was not recorded: {e:#}"),
+    }
 }
 
 /// Whether the local repository exists. `Err` is "could not tell", kept

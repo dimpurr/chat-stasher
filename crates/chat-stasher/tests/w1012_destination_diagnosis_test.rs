@@ -556,6 +556,7 @@ fn reclaim_stage_records_the_block_and_counts_the_streak() {
             "reclaim-stage",
             "--stage",
             stage.to_str().expect("utf-8 stage path"),
+            "--apply",
         ]);
         assert_eq!(
             output.status.code(),
@@ -565,11 +566,12 @@ fn reclaim_stage_records_the_block_and_counts_the_streak() {
         );
     }
 
-    let state = machine.state_dir().join("reclaim-state.json");
+    let id = chat_stasher::stagepolicy::stage_id(&stage).expect("stage id");
+    let state = chat_stasher::reclaimstate::stage_record_path(&machine.state_dir(), &id);
     let body = fs::read_to_string(&state).expect("the reclaim wrote its record");
     let value: serde_json::Value = serde_json::from_str(&body)
         .unwrap_or_else(|e| panic!("the record is the product's own shape: {e}\n{body}"));
-    assert_eq!(value["outcome"], "blocked");
+    assert_eq!(value["last_attempt"]["outcome"], "blocked");
     assert_eq!(
         value["consecutive_blocked"], 2,
         "two blocked runs in a row is the number the notification threshold counts"
@@ -580,7 +582,7 @@ fn reclaim_stage_records_the_block_and_counts_the_streak() {
     // refusal is the empty-proof-set shape, and the health snapshot is
     // what names both destinations (D7: a run that refuses must say who
     // it could not ask).
-    let blocked = value["blocked"]
+    let blocked = value["last_attempt"]["blocked"]
         .as_array()
         .expect("the blocked list is recorded");
     assert_eq!(
@@ -588,7 +590,7 @@ fn reclaim_stage_records_the_block_and_counts_the_streak() {
         0,
         "no destination was consulted, so no per-destination block"
     );
-    let snapshot = value["destination_health"]
+    let snapshot = value["last_attempt"]["destination_health"]
         .as_array()
         .expect("the run's health snapshot is recorded");
     assert_eq!(snapshot.len(), 2, "one row per declared destination");
@@ -598,9 +600,9 @@ fn reclaim_stage_records_the_block_and_counts_the_streak() {
     assert!(snapshot
         .iter()
         .all(|row| { row["health"] == "never-pushed" && row["role"] == "degraded-not-consulted" }));
-    // The candidates were surveyed (the dry run had real work it refused
+    // The candidates were surveyed (the run had real work it refused
     // to reclaim) and the whole candidate set was held back.
-    assert_eq!(value["candidates"], 1);
+    assert_eq!(value["last_attempt"]["candidates"], 1);
 
     // The dry-run output names the refusal for what it is — the §2
     // machine's two never-pushed destinations are now the loud
@@ -612,6 +614,7 @@ fn reclaim_stage_records_the_block_and_counts_the_streak() {
         "reclaim-stage",
         "--stage",
         stage.to_str().expect("utf-8 stage path"),
+        "--apply",
     ]);
     assert_eq!(third.status.code(), Some(1));
     let text = combined(&third);
