@@ -74,7 +74,7 @@ import { haltClassOf } from '../lib/backfill/types';
 import type { Clock } from '../lib/backfill/pace';
 
 const ORIGIN = 'https://chat.deepseek.com';
-const LIST_URL = `${ORIGIN}${DEEPSEEK_LIST_PATH}?count=100`;
+const LIST_URL = `${ORIGIN}${DEEPSEEK_LIST_PATH}?count=100&lte_cursor.pinned=false`;
 const ID = 'b7f1c2d3-e4a5-4b6c-8d7e-9f0a1b2c3d4e';
 const DETAIL_URL = `${ORIGIN}${DEEPSEEK_DETAIL_PATH}?chat_session_id=${encodeURIComponent(ID)}`;
 const PAGE_URL = `${ORIGIN}/a/chat/s/${ID}`;

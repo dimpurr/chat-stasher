@@ -1142,6 +1142,13 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   let newDebts = 0;
   let skippedAlreadyArchived = 0;
   let skippedAlreadyPending = 0;
+  // A cursor an older build saved for cursor paging (a `seq_id` number, or a stop
+  // for want of one) cannot be translated, so the listing restarts from the top.
+  // Ids already owed or archived are not owed twice.
+  if (plannedPlan?.listCursorUrl !== undefined && state.enumCursor.scheme !== 'lte'
+    && (typeof state.enumCursor.cursor === 'number' || state.enumCursor.truncated === 'cursor-missing')) {
+    state.enumCursor = { offset: 0, complete: false };
+  }
   let enumTruncated: EnumTruncation | null = state.enumCursor.truncated ?? null;
   const detailOutcomes = state.detailOutcomes ?? (state.detailOutcomes = []);
   /**
@@ -2057,7 +2064,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   //
   // 🔴 C26: two paging schemes exist here, and **the plan decides**, not the
   // response content on the fly:
-  //   · listCursorUrl declared     ⇒ cursor paging (DeepSeek: count + before_seq_id);
+  //   · listCursorUrl declared     ⇒ cursor paging (DeepSeek: count + lte_cursor.*);
   //   · listCursorUrl not declared ⇒ offset paging (ChatGPT, byte-identical to C22).
   const cursorMode = plan.listCursorUrl !== undefined;
   /**
@@ -2177,7 +2184,8 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         ? plan.listTokenUrl(opts.origin, listToken, listLimit)
         : plan.listUrl(opts.origin, state.enumCursor.offset, listLimit)
       : cursorMode
-        ? plan.listCursorUrl!(opts.origin, state.enumCursor.cursor ?? null, listLimit)
+        ? plan.listCursorUrl!(
+          opts.origin, typeof state.enumCursor.cursor === 'string' ? state.enumCursor.cursor : null, listLimit)
         : plan.listUrl(opts.origin, state.enumCursor.offset, listLimit);
     /**
      * 🔴 W31 · **The one place a scope reaches a request URL.** A plan that
@@ -2437,9 +2445,22 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     // even when this page is short or empty, the persisted value keeps that request
     // stride. Under cursor mode `offset` remains only a count of how many have been
     // enumerated.
+    // Cursor paging repeats rows (the cursor is inclusive, and `updated_at` ties or
+    // moves), so its count is of ids this pass had not seen.
+    const seenBefore = new Set(state.enumCursor.seen ?? []);
+    const unseen: string[] = [];
+    if (cursorMode) {
+      for (const id of parsed.page.ids) {
+        const hash = (await listPageFingerprint([id])).slice(0, 16);
+        if (seenBefore.has(hash)) continue;
+        seenBefore.add(hash);
+        unseen.push(hash);
+      }
+      state.enumCursor.scheme = 'lte';
+    }
     state.enumCursor.offset += plan.platform === 'perplexity'
       ? listLimit
-      : parsed.page.ids.length;
+      : cursorMode ? unseen.length : parsed.page.ids.length;
 
     /**
      * 🔴 W10 · **Disproving the total by measurement.**
@@ -2470,7 +2491,35 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       );
     }
 
-    if (parsed.page.ids.length === 0) {
+    if (cursorMode) {
+      // 🔴 Cursor paging's termination test **recognises has_more only**.
+      //    Never infer it from "this page has fewer than count ⇒ that is the end" —
+      //    that would be treating an unknown as known.
+      if (parsed.page.hasMore === undefined) {
+        // The response carries no such boolean ⇒ we **do not know** whether more
+        // follow. Stop, and leave a named trace.
+        stopEnumerating('has-more-missing');
+      } else if (parsed.page.hasMore === false) {
+        state.enumCursor.complete = true;
+        delete state.enumCursor.seen;
+      } else if (unseen.length === 0) {
+        // More is claimed and nothing new arrived: a tie filling the page, or a
+        // cursor the server ignores. Asking again would loop; "complete" would lie.
+        return halt(
+          'shape-changed',
+          `${listWhere()}: the page brought no conversation this pass had not listed, while has_more is true`,
+        );
+      } else if (parsed.page.nextCursor === null || parsed.page.nextCursor === undefined) {
+        // The API says there is another page, but this page could not supply a
+        // cursor ⇒ it cannot page on.
+        // 🔴 Only this page was backfilled, and that has to be said; never pretend
+        // the whole thing was captured.
+        stopEnumerating('cursor-missing');
+      } else {
+        state.enumCursor.cursor = parsed.page.nextCursor;
+        state.enumCursor.seen = [...(state.enumCursor.seen ?? []), ...unseen];
+      }
+    } else if (parsed.page.ids.length === 0) {
       if (plan.platform === 'perplexity') {
         // 🔴 Perplexity has no known termination field such as has_more / total /
         // count. An empty page only means "nothing more was read this time", not the
@@ -2507,25 +2556,6 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
         state.enumCursor.complete = true;
       } else {
         state.enumCursor.token = token;
-      }
-    } else if (cursorMode) {
-      // 🔴 Cursor paging's termination test **recognises has_more only**.
-      //    Never infer it from "this page has fewer than count ⇒ that is the end" —
-      //    that would be treating an unknown as known.
-      if (parsed.page.hasMore === undefined) {
-        // The response carries no such boolean ⇒ we **do not know** whether more
-        // follow. Stop, and leave a named trace.
-        stopEnumerating('has-more-missing');
-      } else if (parsed.page.hasMore === false) {
-        state.enumCursor.complete = true;
-      } else if (parsed.page.nextCursor === null || parsed.page.nextCursor === undefined) {
-        // The API says there is another page, but this page could not supply a
-        // cursor ⇒ it cannot page on.
-        // 🔴 Only this page was backfilled, and that has to be said; never pretend
-        // the whole thing was captured.
-        stopEnumerating('cursor-missing');
-      } else {
-        state.enumCursor.cursor = parsed.page.nextCursor;
       }
     } else if (
       parsed.page.ids.length < listLimit

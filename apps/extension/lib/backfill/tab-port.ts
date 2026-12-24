@@ -120,6 +120,7 @@ import { accountFingerprintFor } from '../account-fingerprint';
 import type { OrgResolution } from './claude-org';
 import { fingerprintedChatGptWorkspace, type ChatGptWorkspaceResolution, type FingerprintedChatGptIdentity, type FingerprintedChatGptWorkspace } from './chatgpt-workspace';
 import {
+  DEFAULT_LIST_LIMIT,
   backfillPlanFor,
   auxListPathMatches,
   detailPathMatches,
@@ -543,6 +544,15 @@ export function checkBackfillRequest(
   }
 
   const post = postSpecFor(plan, segment);
+
+  // A cursor-paged list URL must be exactly what the plan builds: no other key, value or order.
+  if (segment === 'list' && plan.listCursorUrl && plan.listCursorFromUrl) {
+    const cursor = plan.listCursorFromUrl(u);
+    if (cursor === undefined
+      || spec.url !== plan.listCursorUrl(pageOrigin, cursor, plan.listPageSize ?? DEFAULT_LIST_LIMIT)) {
+      return refuseUrl('list url is not one this plan builds');
+    }
+  }
 
   if (auxList) {
     if (u.hash !== '') return refuseUrl('list url carries a fragment');

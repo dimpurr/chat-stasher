@@ -52,7 +52,7 @@ describe('EXT-3 native-host coordination', () => {
         requests.push({ url: `${origin}${path}${query ? `?${query}` : ''}`, segment: 'enumerate' });
       }
       if (plan.listCursorUrl) {
-        requests.push({ url: materializeScope(plan.listCursorUrl(origin, 0, 20)), segment: 'enumerate' });
+        requests.push({ url: materializeScope(plan.listCursorUrl(origin, null, 20)), segment: 'enumerate' });
       }
       if (plan.listTokenUrl) {
         requests.push({ url: materializeScope(plan.listTokenUrl(origin, 'opaque-token', 20)), segment: 'enumerate' });

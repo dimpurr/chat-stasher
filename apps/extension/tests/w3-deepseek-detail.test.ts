@@ -268,7 +268,7 @@ describe('W8-3 · a listed conversation really is carried through to the sink no
     });
 
     // 🔴 Two requests: the list, then exactly one body. The body one is the plan's own URL, character for character.
-    expect(be.calls.map((c) => c.url)).toEqual([`${ORIGIN}${DEEPSEEK_LIST_PATH}?count=100`, BUILT]);
+    expect(be.calls.map((c) => c.url)).toEqual([`${ORIGIN}${DEEPSEEK_LIST_PATH}?count=100&lte_cursor.pinned=false`, BUILT]);
     // 🔴 It is a GET and carries no init at all — the engine's back-compat path, unchanged by W8.
     expect(be.calls[1]!.init).toBeUndefined();
 

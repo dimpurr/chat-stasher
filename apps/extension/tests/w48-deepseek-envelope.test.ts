@@ -80,7 +80,7 @@ function fakeClock(): Clock {
 
 /** One synthetic list row in the reverse-engineered shape. `over` is how a drifted row is built. */
 function session(n: number, over: Record<string, unknown> = {}): Record<string, unknown> {
-  return { id: `ds-00${String(n).padStart(2, '0')}-aaaaaaaa`, seq_id: 1000 - n, updated_at: 1_755_000_000 + n, ...over };
+  return { id: `ds-00${String(n).padStart(2, '0')}-aaaaaaaa`, pinned: false, updated_at: 1_755_000_000 + n, ...over };
 }
 
 /** One synthetic message in the measured tree shape: a numeric `message_id`, `parent_id` null at a root. */
@@ -297,7 +297,7 @@ describe('W48-4 · a well-formed response is untouched', () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error('the well-formed page must parse');
     expect(parsed.page.ids).toEqual(['ds-0001-aaaaaaaa']);
-    expect(parsed.page.nextCursor).toBe(999);
+    expect(parsed.page.nextCursor).toBe('false|1755000001');
     expect(parsed.page.hasMore).toBe(false);
     // 🔴 Nothing was appended to a successful parse: the marker is only on a refusal.
     expect(parsed).not.toHaveProperty('detail');

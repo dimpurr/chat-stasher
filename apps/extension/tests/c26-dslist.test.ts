@@ -13,7 +13,7 @@
  *   1. two normal pages ⇒ the second really carries before_seq_id = the first page's smallest seq_id, and it stops after has_more:false;
  *   2. 🔴 no chat_sessions in the response ⇒ halt('shape-changed'),
  *      **and that must be a distinguishable path from "this user has no conversations"** (this file pins that sentence with a control);
- *   3. no seq_id in a record ⇒ only the first page is fetched, reported by name as 'cursor-missing', never pretending the whole thing was captured;
+ *   3. no pinned flag in a record ⇒ only the first page is fetched, reported by name as 'cursor-missing', never pretending the whole thing was captured;
  *   4. updated_at is handled as a **number** (not an ISO string, and never new Date(string));
  *   5. ~~the body segment has no source ⇒ halt('detail-unsupported') before the first body is fetched, with the
  *      debts untouched.~~ 🔴 **Superseded by W8 (2026-09-14), and the fact is deliberately changed, not the
@@ -58,7 +58,7 @@ function fakeClock(): Clock {
 
 interface FixtureSession {
   id: string;
-  seq_id?: number;
+  pinned?: boolean;
   updated_at?: unknown;
   title?: string;
 }
@@ -73,7 +73,7 @@ function pageBody(sessions: FixtureSession[], hasMore: boolean, opts: { omitHasM
 function session(n: number, over: Partial<FixtureSession> = {}): FixtureSession {
   return {
     id: `ds-${String(n).padStart(4, '0')}-aaaaaaaa`,
-    seq_id: 1000 - n,
+    pinned: false,
     // 🔴 A numeric timestamp (seconds), not an ISO string. All three sources agree.
     updated_at: 1_755_000_000 + n,
     title: 'synthetic-fixture',
@@ -112,7 +112,7 @@ function deepSeekBody(id: string): string {
 }
 
 /**
- * A synthetic backend: it decides which page to return from the before_seq_id in the URL.
+ * A synthetic backend: it answers the pages in the order they are asked for.
  * `calls` records every requested URL — "the second page really carried a cursor" and "not one body was sent" are both proven with it.
  *
  * 🔴 W8: `opts.body` is **absent by default**, and that default is the strict one — any
@@ -167,10 +167,10 @@ async function run(
 // 1 · Two normal pages: the cursor really is used, and it stops after has_more:false
 // ---------------------------------------------------------------------------
 describe('C26-1 · cursor paging', () => {
-  it('the second page carries before_seq_id = the first page\'s smallest seq_id, and it stops after has_more:false', async () => {
+  it('the second page carries the first page\'s last row as the cursor, and it stops after has_more:false', async () => {
     const store = memoryStore();
-    const first = [session(1), session(2), session(3)];   // seq_id 999 / 998 / 997
-    const second = [session(4), session(5)];              // seq_id 996 / 995
+    const first = [session(1), session(2), session(3)];
+    const second = [session(4), session(5)];
     const be = backend([pageBody(first, true), pageBody(second, false)]);
 
     // 🔴 W10 · Two pages are now two **ticks** (DeepSeek has a body segment, so a
@@ -181,10 +181,10 @@ describe('C26-1 · cursor paging', () => {
     const tick1 = await run(store, be.http, 'acct-two-pages');
     const report = await run(store, be.http, 'acct-two-pages');
 
-    // 🔴 The first page carries no cursor; the second page's cursor = the **smallest** seq_id on the first page (997), not the first and not the largest.
+    // The first page carries no updated_at; the second carries the **last** row's, not the newest.
     expect(be.calls).toEqual([
-      `${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}`,
-      `${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}&before_seq_id=997`,
+      `${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}&lte_cursor.pinned=false`,
+      `${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}&lte_cursor.pinned=false&lte_cursor.updated_at=1755000003`,
     ]);
     // One page per tick, and the cursor survived the tick boundary — which is what
     // makes the second request the *continuation* rather than a first page again.
@@ -224,12 +224,12 @@ describe('C26-1 · cursor paging', () => {
       shouldAbort: () => steps++ >= 1,
     });
     expect(report1.stopped).toBe('aborted');
-    expect(report1.state.enumCursor.cursor).toBe(998);
+    expect(report1.state.enumCursor.cursor).toBe('false|1755000002');
 
     // Second run: the new run reads the persisted cursor back, and its very first request must carry it.
     const be2 = backend([pageBody([session(3)], false)]);
     const report2 = await run(store, be2.http, 'acct-resume');
-    expect(be2.calls[0]).toBe(`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}&before_seq_id=998`);
+    expect(be2.calls[0]).toBe(`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}&lte_cursor.pinned=false&lte_cursor.updated_at=1755000002`);
     expect(report2.state.pending).toEqual(['ds-0001-aaaaaaaa', 'ds-0002-aaaaaaaa', 'ds-0003-aaaaaaaa']);
   });
 });
@@ -293,19 +293,19 @@ describe('C26-2 · an unknown must not be treated as empty', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3 · 🔴 no seq_id readable ⇒ only the first page is fetched, and it is **reported faithfully**
+// 3 · 🔴 no cursor readable ⇒ only the first page is fetched, and it is **reported faithfully**
 // ---------------------------------------------------------------------------
 describe('C26-3 · if it cannot page, it says it cannot page', () => {
-  it('no seq_id in a record ⇒ exactly one request is sent, enumTruncated=cursor-missing', async () => {
+  it('no pinned flag in a record ⇒ exactly one request is sent, enumTruncated=cursor-missing', async () => {
     const store = memoryStore();
-    const noSeq = [session(1, { seq_id: undefined }), session(2, { seq_id: undefined })];
+    const noSeq = [session(1, { pinned: undefined }), session(2, { pinned: undefined })];
     // has_more says there is another page — but we cannot page to it.
     const be = backend([pageBody(noSeq, true), pageBody([session(9)], false)]);
 
     const report = await run(store, be.http, 'acct-no-seq');
 
     // 🔴 Only the first page was fetched: the second page's request never went out at all.
-    expect(be.calls).toEqual([`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}`]);
+    expect(be.calls).toEqual([`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=${LIMIT}&lte_cursor.pinned=false`]);
     expect(report.enumeratedPages).toBe(1);
     expect(report.newDebts).toBe(2);
     // 🔴 Reported faithfully, and both **named** and **persisted**:
@@ -320,9 +320,9 @@ describe('C26-3 · if it cannot page, it says it cannot page', () => {
     expect(report.state.enumCursor.complete).toBe(true);
   });
 
-  it('one unreadable seq_id on a page makes the whole page\'s cursor unusable (stop rather than page wrongly)', () => {
+  it('an unreadable last row leaves the page without a cursor (stop rather than page wrongly)', () => {
     const parsed = parseDeepSeekListPage(
-      pageBody([session(1), session(2, { seq_id: undefined }), session(3)], true),
+      pageBody([session(1), session(2), session(3, { pinned: undefined })], true),
     );
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
@@ -454,9 +454,9 @@ describe('C26-5 · being able to list conversations ≠ being able to backfill h
     expect(plan!.listPath).toBe('/api/v0/chat_session/fetch_page');
     expect(plan!.listCursorUrl).toBeTypeOf('function');
     expect(plan!.listCursorUrl!(DEEPSEEK_ORIGIN, null, 30))
-      .toBe(`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=30`);
-    expect(plan!.listCursorUrl!(DEEPSEEK_ORIGIN, 42, 30))
-      .toBe(`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=30&before_seq_id=42`);
+      .toBe(`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=30&lte_cursor.pinned=false`);
+    expect(plan!.listCursorUrl!(DEEPSEEK_ORIGIN, 'false|42.5', 30))
+      .toBe(`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=30&lte_cursor.pinned=false&lte_cursor.updated_at=42.5`);
     // 🔴 W8: previously asserted toBeNull(). Changed because the fact changed — the body segment now has
     //    evidence (a real logged-in browser session on 2026-09-13 + several independent implementations).
     expect(plan!.detailPath).toBe(DEEPSEEK_DETAIL_PATH);
@@ -470,7 +470,7 @@ describe('C26-5 · being able to list conversations ≠ being able to backfill h
     );
     expect(plan!.detailQueryKey).toBe(DEEPSEEK_DETAIL_QUERY_KEY);
     // Provenance is **mandatory**, and it must say "multi-source cross-check, not official documentation, at risk of staleness" — the conclusion alone is not enough.
-    expect(plan!.provenance).toContain('before_seq_id');
+    expect(plan!.provenance).toContain('lte_cursor.updated_at');
     expect(plan!.provenance).toContain('2025-12');
     // 🔴 W8: which body route, on what evidence, and — just as load-bearing — **what was not verified**.
     //    An unknown may not be dropped from the provenance to make the plan read as finished.
@@ -479,8 +479,8 @@ describe('C26-5 · being able to list conversations ≠ being able to backfill h
     expect(plan!.provenance).toMatch(/unverified|Unverified/i);
     expect(plan!.provenance).toMatch(/paging|page|truncat/i);
     // 🔴 A parameter name that appeared in none of the five sources may not enter the URL.
-    for (const banned of ['offset=', 'page=', 'page_size=', 'limit=', 'cursor=']) {
-      expect(plan!.listCursorUrl!(DEEPSEEK_ORIGIN, 42, 30)).not.toContain(banned);
+    for (const banned of ['offset=', 'page=', 'page_size=', 'limit=', 'before_seq_id=']) {
+      expect(plan!.listCursorUrl!(DEEPSEEK_ORIGIN, 'false|42.5', 30)).not.toContain(banned);
     }
     // 🔴 And the body URL may not quietly grow one either: W8 added no paging parameter.
     for (const banned of ['offset=', 'page=', 'page_size=', 'limit=', 'cursor=', 'count=']) {
@@ -494,9 +494,10 @@ describe('C26-5 · being able to list conversations ≠ being able to backfill h
 // ---------------------------------------------------------------------------
 describe('C26-6 · the content script\'s allowlist', () => {
   it('the list path is allowed; an adjacent path and cross-origin are refused', () => {
-    expect(isAllowedBackfillUrl(`${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=100`, DEEPSEEK_ORIGIN)).toBe(true);
     expect(isAllowedBackfillUrl(
-      `${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=100&before_seq_id=997`, DEEPSEEK_ORIGIN)).toBe(true);
+      `${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=100&lte_cursor.pinned=false`, DEEPSEEK_ORIGIN)).toBe(true);
+    expect(isAllowedBackfillUrl(
+      `${DEEPSEEK_ORIGIN}${DEEPSEEK_LIST_PATH}?count=100&before_seq_id=997`, DEEPSEEK_ORIGIN)).toBe(false);
     // 🔴 It did not become a prefix wildcard: a lookalike that is not equal byte for byte is still refused.
     expect(isAllowedBackfillUrl(`${DEEPSEEK_ORIGIN}/api/v0/chat_session/fetch_page2`, DEEPSEEK_ORIGIN)).toBe(false);
     expect(isAllowedBackfillUrl(`${DEEPSEEK_ORIGIN}/api/v0/chat_session/`, DEEPSEEK_ORIGIN)).toBe(false);

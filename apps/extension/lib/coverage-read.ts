@@ -96,7 +96,8 @@ function hasReadableCoverageShape(header: BackfillHeader): boolean {
   if (!record(cursor)
     || !nonNegativeInteger(cursor.offset)
     || typeof cursor.complete !== 'boolean'
-    || (cursor.cursor !== undefined && cursor.cursor !== null && !Number.isFinite(cursor.cursor))
+    || (cursor.cursor !== undefined && cursor.cursor !== null && !(typeof cursor.cursor === 'string' && /^(true|false)\|\d+(\.\d+)?$/.test(cursor.cursor))
+      && !Number.isFinite(cursor.cursor))
     || (cursor.token !== undefined && cursor.token !== null && typeof cursor.token !== 'string')
     || (cursor.truncated !== undefined && !['cursor-missing', 'has-more-missing', 'empty-page-inferred', 'short-page-inferred'].includes(String(cursor.truncated)))
     || (cursor.pageFingerprints !== undefined && (!Array.isArray(cursor.pageFingerprints)

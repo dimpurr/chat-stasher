@@ -356,7 +356,7 @@ export type DetailOutcomeRecord =
  * Stopping is fine; pretending the listing is complete is not.
  */
 export type EnumTruncation =
-  /** The record has no cursor field (DeepSeek's seq_id) ⇒ only the current page was enumerated. */
+  /** The record has no cursor field (DeepSeek's pinned/updated_at) ⇒ only the current page was enumerated. */
   | 'cursor-missing'
   /** The response carries no "is there another page" boolean ⇒ we do not know, so stop. */
   | 'has-more-missing'
@@ -1511,7 +1511,8 @@ export interface BackfillState {
    *
    * 🔴 C26 added two **optional** fields (old sets read back as undefined ⇒
    * behaviour byte-identical to C22):
-   *  · cursor    the next page's cursor for cursor paging (DeepSeek's before_seq_id).
+   *  · cursor    the next page's cursor for cursor paging (DeepSeek: "<pinned>|<updated_at>";
+   *              a number is a `seq_id` cursor saved by an older build).
    *              null / undefined = no cursor yet = request the first page.
    *              Offset paging (ChatGPT) never writes it.
    *  · truncated 🔴 **whether enumeration "finished reading" or "could not read any
@@ -1526,7 +1527,11 @@ export interface BackfillState {
   enumCursor: {
     offset: number;
     complete: boolean;
-    cursor?: number | null;
+    cursor?: number | string | null;
+    /** Set once this cursor was written by `lte_cursor` paging; absent = an older build's. */
+    scheme?: 'lte';
+    /** Short hashes of the ids this pass has listed (cursor paging); dropped when the pass completes. */
+    seen?: string[];
     /**
      * 🔴 W21 · **The opaque page token**, for a platform whose cursor is not a
      * number (Grok's `nextPageToken`, which the sources describe as an echo of
@@ -1923,7 +1928,7 @@ export interface BackfillHeader {
   /** Independent ChatGPT source cursors for this workspace, optional for older headers. */
   chatgptEnumeration?: ChatGptEnumerationState;
   /** W124b · Same meaning and same compatibility rule as `BackfillState.enumCursor.pageFingerprints`. */
-  enumCursor: { offset: number; complete: boolean; cursor?: number | null; token?: string | null; truncated?: EnumTruncation; pageFingerprints?: string[] };
+  enumCursor: { offset: number; complete: boolean; cursor?: number | string | null; scheme?: 'lte'; seen?: string[]; token?: string | null; truncated?: EnumTruncation; pageFingerprints?: string[] };
   /** How many debts were still owed when this header was written. */
   pendingCount: number;
   /** How many conversations had been settled when this header was written. */

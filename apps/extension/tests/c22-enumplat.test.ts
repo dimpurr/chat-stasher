@@ -239,7 +239,7 @@ describe('C22-3 · "we cannot read your history yet" and "you have no history" m
     //    checks (same origin + platform table + has a plan + path equality), with no bypass and no
     //    loosening into a prefix wildcard —
     //    the two counter-examples below are the evidence for that sentence.
-    expect(isAllowedBackfillUrl(`${DEEPSEEK_ORIGIN}/api/v0/chat_session/fetch_page`, DEEPSEEK_ORIGIN)).toBe(true);
+    expect(isAllowedBackfillUrl(`${DEEPSEEK_ORIGIN}/api/v0/chat_session/fetch_page?count=100&lte_cursor.pinned=false`, DEEPSEEK_ORIGIN)).toBe(true);
     // 🔴 W8 · **This line went from false to true, and the fact is what changed, not the criterion.**
     //    Under C26 DeepSeek's body segment was null (no source for a single conversation's route), so
     //    checkBackfillRequest's path rule let no body URL through. W8 filled that segment in from two

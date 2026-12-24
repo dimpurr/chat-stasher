@@ -283,7 +283,7 @@ export interface EnumPage {
    * `undefined` = this platform does not page by cursor at all (ChatGPT), and
    * the engine does not look at this field.
    */
-  nextCursor?: number | null;
+  nextCursor?: string | null;
   /**
    * 🔴 W21 · For **opaque-token** paging (Grok, Kimi): the cursor of the next
    * page, exactly as the API handed it over.
@@ -1017,7 +1017,7 @@ export interface BackfillEnumPlan {
    *
    * Declaring it means this platform does **not** page by offset: the next page
    * needs a cursor read out of the previous page's content (for DeepSeek that is
-   * `before_seq_id` = the smallest `seq_id` on the previous page). The engine then
+   * `lte_cursor.*`, the last row's `pinned` and `updated_at`). The engine then
    * takes the cursor branch, and on that branch listUrl is **never called** — but
    * the interface still requires it, because it is simultaneously the written
    * record of "what this platform looks like under offset semantics" and the
@@ -1025,7 +1025,14 @@ export interface BackfillEnumPlan {
    *
    * cursor === null ⇒ the first page (no cursor yet).
    */
-  listCursorUrl?(origin: string, cursor: number | null, limit: number): string;
+  listCursorUrl?(origin: string, cursor: string | null, limit: number): string;
+  /**
+   * The inverse of `listCursorUrl`, for the page-side allowlist: the cursor a list
+   * URL carries (null = first page), or `undefined` when the query does not carry a
+   * well-formed one. The allowlist then requires the URL to be byte-identical to
+   * what `listCursorUrl` builds from it.
+   */
+  listCursorFromUrl?(url: URL): string | null | undefined;
   /**
    * 🔴 W21 · **Opaque-token paging.**
    *
@@ -1037,8 +1044,8 @@ export interface BackfillEnumPlan {
    * the first page.
    *
    * 🔴 Deliberately not folded into `listCursorUrl`: that one takes a `number`,
-   *    and its callers may reason about the value (DeepSeek's is a minimum of
-   *    `seq_id`s). Nothing here may reason about this one — a plan that declares
+   *    and its cursor paging ends on `has_more` rather than on the token's
+   *    absence. Nothing here may reason about this one — a plan that declares
    *    `listTokenUrl` must not parse, compare, sort or reformat the token, and
    *    the engine never does either. The two modes are also mutually exclusive in
    *    one plan; the engine reads token mode first if a plan ever declares both.
@@ -1860,9 +1867,10 @@ export function deepSeekEnvelopeRefusal(text: string): DeepSeekEnvelopeRefusal |
  *    quietly announce it had finished.
  *    "The API changed" and "you have no history" are completely different
  *    sentences to a user.
- *  · cannot read `seq_id` ⇒ the shape is still recognised, it simply **cannot
- *    page** ⇒ nextCursor=null, the engine stops at this page and records
- *    truncated='cursor-missing' (≠ enumeration finished).
+ *  · the last row lacks a boolean `pinned` or a numeric `updated_at` ⇒ the shape
+ *    is still recognised, it simply **cannot page** ⇒ nextCursor=null, the engine
+ *    stops at this page and records truncated='cursor-missing'
+ *    (≠ enumeration finished).
  *  · cannot read `has_more` ⇒ hasMore=undefined, the engine records
  *    'has-more-missing' and stops, likewise **never** treating it as "no next page".
  *
@@ -1924,8 +1932,7 @@ export function parseDeepSeekListPage(text: string): ParseResult {
   }
 
   const ids: string[] = [];
-  let minSeqId: number | null = null;
-  let seqIdMissing = false;
+  let nextCursor: string | null = null;
   let newestUpdatedAt: number | null = null;
   /**
    * 🔴 W113 · The same `updated_at` read for the page maximum is also kept **per conversation**, because
@@ -1961,14 +1968,12 @@ export function parseDeepSeekListPage(text: string): ParseResult {
     }
     ids.push(id);
 
-    const seqId = record.seq_id;
-    if (typeof seqId === 'number' && Number.isFinite(seqId)) {
-      minSeqId = minSeqId === null ? seqId : Math.min(minSeqId, seqId);
-    } else {
-      // 🔴 One unreadable cursor makes the whole page's cursor untrustworthy:
-      //    better to stop than to page wrong and skip conversations.
-      seqIdMissing = true;
-    }
+    // The cursor is the last row's, so every row overwrites it and an unusable
+    // last row leaves it null.
+    nextCursor = typeof record.pinned === 'boolean'
+      && typeof record.updated_at === 'number' && Number.isFinite(record.updated_at)
+      ? `${record.pinned}|${record.updated_at}`
+      : null;
 
     const updatedAt = record.updated_at;
     if (updatedAt !== undefined && updatedAt !== null) {
@@ -1996,7 +2001,7 @@ export function parseDeepSeekListPage(text: string): ParseResult {
       //    ⇒ total is always null ⇒ progress takes the "total unknown" branch and
       //    never shows a percentage. ids.length must not be passed off as a denominator.
       total: null,
-      nextCursor: seqIdMissing ? null : minSeqId,
+      nextCursor,
       hasMore: typeof rawHasMore === 'boolean' ? rawHasMore : undefined,
       newestUpdatedAt,
     },
@@ -2967,6 +2972,21 @@ export const DEEPSEEK_DETAIL_PATH = '/api/v0/chat/history_messages';
 export const DEEPSEEK_DETAIL_QUERY_KEY = 'chat_session_id';
 
 /**
+ * The list URL, in the shape the site's own page sends (measured 2026-12-24).
+ * The first page is `lte_cursor.pinned=false`; a later page adds the `pinned` and
+ * `updated_at` of the previous page's **last** row. The cursor is **inclusive**, so
+ * the next page repeats that row. `cursor` is `"<pinned>|<updated_at>"`.
+ * Not measured: a cursor with `pinned=true` (only a page ending on a pinned row
+ * would send one).
+ */
+function deepSeekListUrl(origin: string, cursor: string | null, limit: number): string {
+  const base = `${origin}${DEEPSEEK_LIST_PATH}?count=${limit}&lte_cursor.pinned=`;
+  if (cursor === null) return `${base}false`;
+  const [pinned, updatedAt] = cursor.split('|');
+  return `${base}${pinned}&lte_cursor.updated_at=${updatedAt}`;
+}
+
+/**
  * 🔴 C26 + W8 · DeepSeek's conversation list **and** its single-conversation body.
  * C26 wrote the list segment only and left the body segment null; W8 (2026-09-14)
  * filled the body segment in — see "## W8 · the body segment" below for what
@@ -2980,14 +3000,14 @@ export const DEEPSEEK_DETAIL_QUERY_KEY = 'chat_session_id';
  *
  *   list endpoint   GET https://chat.deepseek.com/api/v0/chat_session/fetch_page  · 4 sources
  *   page size       count                                                        · 2 sources
- *   page cursor     before_seq_id, value = the **smallest** seq_id on the previous page · 2 sources (same derivation)
+ *   page cursor     lte_cursor.pinned + lte_cursor.updated_at of the last row, inclusive · measured 2026-12-24
+ *                   (replaces R25's `before_seq_id`: list rows carry no `seq_id`)
  *   response env.   data.biz_data                                                · 5 sources
  *   list array      biz_data.chat_sessions                                       · 4 sources
  *   has next page   biz_data.has_more (boolean, sibling of the array)            · 3 sources
  *   record · id     id                                                           · 3 sources
  *   record · title  title                                                        · 2 sources
  *   record · time   updated_at 🔴 a numeric timestamp, not an ISO string          · 3 sources
- *   record · cursor seq_id (numeric)                                             · 2 sources
  *
  * The route among these corroborates the from-source evidence already registered
  * at lib/contract.ts:90-96 (a reference implementation, read 2026-08-14).
@@ -3000,12 +3020,10 @@ export const DEEPSEEK_DETAIL_QUERY_KEY = 'chat_session_id';
  *  · The complete response field list — no public complete JSON sample exists ⇒
  *    the parser recognises only the keys it needs, and extra keys are ignored
  *    (not treated as a shape change).
- *  · pinned / inserted_at / title_type / model_type — single source or defensive
+ *  · inserted_at / title_type / model_type — single source or defensive
  *    spelling ⇒ not read.
  *  · Whether the top-level business code is called code or biz_code — two sources
  *    conflict ⇒ **not depended on** (parseDeepSeekListPage never reads it once).
- *  · lte_cursor.updated_at / lte_cursor.pinned — one source and contradicting the
- *    other two ⇒ excluded.
  *  · page / offset / cursor / limit / page_size — absent from all five sources ⇒ excluded.
  *
  * ## W8 · the body segment: why it is no longer null, and what is still unknown
@@ -3074,11 +3092,15 @@ export const DEEPSEEK_PLAN: BackfillEnumPlan = {
   //    ⇒ cursor paging) and listUrl is never called.
   //    It only fetches the first page — so if someone misuses it in future, what
   //    they get is the safe thing ("the first page"), not an invented offset parameter.
-  listUrl: (origin, _offset, limit) => `${origin}${DEEPSEEK_LIST_PATH}?count=${limit}`,
-  listCursorUrl: (origin, cursor, limit) =>
-    cursor === null
-      ? `${origin}${DEEPSEEK_LIST_PATH}?count=${limit}`
-      : `${origin}${DEEPSEEK_LIST_PATH}?count=${limit}&before_seq_id=${cursor}`,
+  listUrl: (origin, _offset, limit) => deepSeekListUrl(origin, null, limit),
+  listCursorUrl: deepSeekListUrl,
+  listCursorFromUrl: (url) => {
+    const pinned = url.searchParams.get('lte_cursor.pinned');
+    const updatedAt = url.searchParams.get('lte_cursor.updated_at');
+    if (pinned !== 'true' && pinned !== 'false') return undefined;
+    if (updatedAt === null) return null;
+    return /^\d+(\.\d+)?$/.test(updatedAt) ? `${pinned}|${updatedAt}` : undefined;
+  },
   parseListPage: parseDeepSeekListPage,
   // 🔴 W8 · The body segment: the id is not a path segment, so the route is one
   //    fixed endpoint (no trailing '/', ⇒ compared in full) and the id travels in
@@ -3103,10 +3125,11 @@ export const DEEPSEEK_PLAN: BackfillEnumPlan = {
   provenance:
     'cross-source reverse-engineering (research ticket R25, 2026-08-17; four mutually '
     + 'independent open-source implementations agreeing) · '
-    + 'GET /api/v0/chat_session/fetch_page?count=&before_seq_id= · 4 sources; '
-    + 'count 2 sources; before_seq_id (= smallest seq_id on the previous page) 2 sources; '
+    + 'GET /api/v0/chat_session/fetch_page · 4 sources; count 2 sources; '
+    + 'paging by lte_cursor.pinned + lte_cursor.updated_at of the last row, inclusive: measured '
+    + '2026-12-24 in a logged-in session (list rows carry no seq_id); a pinned=true cursor is unmeasured; '
     + 'data.biz_data 5 sources; chat_sessions 4 sources; has_more 3 sources; id 3 sources; '
-    + 'seq_id 2 sources; updated_at (numeric) 3 sources. '
+    + 'updated_at (numeric) 3 sources. '
     + 'The route corroborates the from-source evidence at lib/contract.ts:90-96 '
     + '(a reference implementation, read 2026-08-14). '
     + '🔴 Not official documentation; the newest measured evidence for the paging '
