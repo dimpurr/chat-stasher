@@ -153,15 +153,39 @@ fn two_installs_interleaved_are_ordered_by_capture_time_not_by_revision() {
     assert_eq!(current(&lines), ["newest"]);
 }
 
-/// The stated rule, pinned with its cost: capture time decides, so a delivery
-/// stamped by a clock that was moved back does not replace an earlier one.
 #[test]
-fn a_clock_moved_back_leaves_the_version_with_the_later_stamp_current() {
+fn a_clock_moved_back_does_not_hide_a_newer_revision_of_the_same_install() {
     let lines = [
         captured("a", Some(60), &one(1, "stamped later")),
         captured("a", Some(30), &one(2, "stamped earlier")),
     ];
-    assert_eq!(current(&lines), ["stamped later"]);
+    assert_eq!(current(&lines), ["stamped earlier"]);
+}
+
+/// Each install's own newest revision first (A: r2 at t5, B: r1 at t7), then
+/// the later capture of those two: B's. A's r1 at t10 is not a candidate.
+#[test]
+fn installs_are_compared_only_by_their_own_newest_revisions() {
+    let lines = [
+        captured("a", Some(10), &one(1, "a r1")),
+        captured("a", Some(5), &one(2, "a r2")),
+        captured("b", Some(7), &one(1, "b r1")),
+    ];
+    assert_eq!(current(&lines), ["b r1"]);
+}
+
+#[test]
+fn a_revision_that_restarts_under_the_same_install_id_is_a_new_series() {
+    let mut lines = vec![
+        captured("a", Some(10), &one(1, "first")),
+        captured("a", Some(20), &one(3, "third")),
+        captured("a", Some(30), &one(1, "after reset")),
+    ];
+    assert_eq!(current(&lines), ["after reset"]);
+    // Within the new series the revision counts again.
+    lines.push(captured("a", Some(1), &one(2, "after reset, edited")));
+    lines.push(captured("a", Some(40), &one(3, "edited twice")));
+    assert_eq!(current(&lines), ["edited twice"]);
 }
 
 #[test]

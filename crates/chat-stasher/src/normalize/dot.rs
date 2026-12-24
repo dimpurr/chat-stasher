@@ -17,9 +17,8 @@ pub(crate) fn is_delivery(payload: &Value) -> bool {
     payload.get("schema").and_then(Value::as_str) == Some(SCHEMA)
 }
 
-/// Which of two copies of a thing is current: the later capture. A `revision`
-/// counts within one install only (it restarts on a reinstall, and each browser
-/// counts for itself), so it settles nothing between lines.
+/// When a copy of a thing was captured, for choosing between copies that no
+/// revision orders: those of different installs, and room blocks.
 #[derive(Clone, Copy)]
 struct Seen {
     /// The line's `captured_at`, in microseconds; `None` when it has none that
@@ -51,6 +50,48 @@ fn micros(text: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(text)
         .ok()
         .map(|time| time.timestamp_micros())
+}
+
+/// One unbroken run of a message's revisions from one install. `revision` counts
+/// within an install only: each browser counts for itself, and a reinstall (or a
+/// lost state under the same install id) starts again from 1.
+struct Series {
+    install: Option<String>,
+    revision: u64,
+    seen: Seen,
+    record: Value,
+}
+
+/// Take a record into its message's series. A later line with a lower revision
+/// than its install's series has reached starts a new one.
+fn take(series: &mut Vec<Series>, copy: Series) {
+    let open = series
+        .iter_mut()
+        .rev()
+        .find(|held| held.install == copy.install);
+    match open {
+        Some(held) if copy.revision >= held.revision => *held = copy,
+        // Within one delivery the higher revision is simply the newer one.
+        Some(held) if held.seen.line == copy.seen.line => {}
+        _ => series.push(copy),
+    }
+}
+
+/// The current copy among the newest of every series: the latest capture, in
+/// archive order where times do not decide. Comparing only these winners, and
+/// only after revisions have been settled, keeps the order from going in a circle.
+fn current(mut series: Vec<Series>) -> Option<Value> {
+    series.sort_by_key(|held| held.seen.line);
+    series
+        .into_iter()
+        .reduce(|held, copy| {
+            if copy.seen.replaces(held.seen) {
+                copy
+            } else {
+                held
+            }
+        })
+        .map(|held| held.record)
 }
 
 /// One room's archived body, folded to the source's latest state.
@@ -85,7 +126,7 @@ pub(crate) fn fold<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<D
         unrendered: 0,
         unrecognized: 0,
     };
-    let mut latest: BTreeMap<String, (Seen, u64, Value)> = BTreeMap::new();
+    let mut latest: BTreeMap<String, Vec<Series>> = BTreeMap::new();
     let mut room: Option<(Seen, Value)> = None;
     let mut saw_dot = false;
     for (index, line) in lines.filter(|line| !line.trim().is_empty()).enumerate() {
@@ -118,15 +159,16 @@ pub(crate) fn fold<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<D
                 session.unrendered += 1;
                 continue;
             };
-            let current = match latest.get(id) {
-                // One delivery is one install's, so here the revision counts.
-                Some((held, newest, _)) if held.line == index => revision >= *newest,
-                Some((held, _, _)) => seen.replaces(*held),
-                None => true,
+            let copy = Series {
+                install: value
+                    .get("install_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                revision,
+                seen,
+                record: record.clone(),
             };
-            if current {
-                latest.insert(id.to_string(), (seen, revision, record.clone()));
-            }
+            take(latest.entry(id.to_string()).or_default(), copy);
         }
     }
     if !saw_dot {
@@ -135,7 +177,7 @@ pub(crate) fn fold<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<D
     // `latest` iterates by id, and the sort below is stable.
     let mut messages: Vec<DotMessage> = latest
         .into_values()
-        .map(|(_, _, record)| record)
+        .filter_map(current)
         .filter(|record| matches!(record.get("deleted_at"), None | Some(Value::Null)))
         .map(|record| DotMessage {
             role: sender(&record, room.as_ref().map(|(_, block)| block)),
