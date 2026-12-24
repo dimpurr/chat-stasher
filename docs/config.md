@@ -97,7 +97,7 @@ codex = ["~/path/to/another-codex-home"]
 - Each entry is the home directory itself, what the tool's home variable would name. A Codex entry brings its `sessions/` and `archived_sessions/`, and moving a thread between the two behaves as in the default home.
 - The default store, `[harness_roots]` and `CODEX_HOME` keep working as before. An exported `CODEX_HOME` moves the default home only, never a home listed here.
 - A listed home that is missing, unreadable or holds neither directory makes that tool's count **unknown** (shown as a lower bound beside the other roots), never `0`.
-- The same rollout in two places is one session when the copies are identical or one is a shorter beginning of the other. Copies that have diverged are two sessions: one keeps the rollout's id, the other is archived as `<id>-fork-<8 hex>`. Neither is appended to the other.
+- The same rollout in two places is one session when the copies are identical or one is a shorter beginning of the other. Copies that have diverged are separate sessions: a copy is appended to an archived session only when it provably continues the bytes already archived there, and any other branch gets its own id, `<id>-fork-<8 hex>`. A copy whose place cannot be proven is reported as unread and nothing is archived from it; that pass ends as incomplete.
 - Entries must be absolute or start with `~/`.
 - The list does not turn a tool on: it still needs `"on"` under `[sources]` (or a `[harness_roots]` path).
 - Supported for tools whose registry entry names a home variable and keeps one file per session (Codex is the tested case). For any other tool the entry is reported as unknown, not ignored.
