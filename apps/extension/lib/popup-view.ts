@@ -31,6 +31,7 @@ import {
 } from './native-host';
 import { formatProgress, progressOfHeader } from './backfill/progress';
 import { dotSummaries, type DotSummary } from './backfill/dot';
+import { siteStops, type PlatformStop } from './backfill/site-stop';
 import { haltNote } from './halt-note';
 import {
   describeFailureReason,
@@ -203,6 +204,8 @@ export interface PopupModel {
   state: BackfillHeader | null;
   /** The account's Dots; absent or null when there is nothing to say. */
   dot?: DotSummary | null;
+  /** Platforms that are asked nothing until a given time. */
+  siteStops?: PlatformStop[];
   /** Which platform / which account this progress belongs to. null when it cannot be told. */
   target: { platform: string; scope: string } | null;
   /**
@@ -838,7 +841,7 @@ export function renderPopup(model: PopupModel): PopupView {
   const channel = channelLine(model);
   const running = runningLine(model);
   const missing = missingLine(model) || null;
-  const progress = progressLine(model) + dotLine(model);
+  const progress = progressLine(model) + dotLine(model) + siteStopLine(model);
   const hasFailures = model.failures.entries.length > 0 || model.failures.dropped > 0;
   const box = model.outbox ?? null;
   const hasUndelivered = box !== null && (box.pending > 0 || box.rejected > 0);
@@ -1211,6 +1214,14 @@ export function describeTickReason(reason: string): string {
       // 🔴 An unrecognised outcome is reported verbatim; never swallow one we have not seen.
       return t('tick.reason.unknown', { reason });
   }
+}
+
+function siteStopLine(model: PopupModel): string {
+  return (model.siteStops ?? []).map(({ platform, why, until }) => t('progress.siteStop', {
+    platform,
+    reason: t(`siteStop.${why}`),
+    time: new Date(until).toLocaleString(),
+  })).join('');
 }
 
 function callLine(calls: DotSummary['calls']): string {
@@ -2102,6 +2113,10 @@ export function backfillStateEntries(
   return out;
 }
 
+
+export function collectSiteStops(snapshot: Record<string, unknown> | null, now: number): PlatformStop[] {
+  return siteStops(Object.entries(snapshot ?? {}), now);
+}
 
 /** Every account's Dots in the snapshot, summed. */
 export function collectDots(snapshot: Record<string, unknown> | null): DotSummary | null {

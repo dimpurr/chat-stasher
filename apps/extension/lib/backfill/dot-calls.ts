@@ -81,6 +81,7 @@ export async function runDotCalls(env: DotSyncEnv, state: DotState): Promise<voi
       answer = await readTranscript(room, reply.text);
     }
     if (answer === null) {
+      if (reply.kind === 'ok') await env.bad();
       backOff(call, reply.kind === 'failed' ? reply.why : 'a call transcript has an unknown shape', env.now());
       await save();
       continue;

@@ -626,6 +626,7 @@ progress:
   dot: " · Dot：已捕获 {captured} 个，未走完 {pending} 个"
   dotPaused: "（暂停：{reason}）"
   dotCalls: " · 通话转写：已存 {stored}，等待中 {waiting}，网站上没有 {unavailable}"
+  siteStop: " · {platform}：已停止请求（{reason}），下次尝试 {time}"
   retryPrefix: "[等待重试：{reason}（第 {attempts} 次，约 {minutes} 分钟后）] "
   # 🔴 D6（EXT-10）· 这三句是本浏览器自己的回溯记录确认的数字，所以用扩展这一侧的说法
   #    「这个浏览器已捕获」开头，永远不说「已归档」——那是归档层的话，两边不许互串。
@@ -862,3 +863,8 @@ coverage:
       但它确实是这里唯一一个对平台要求更高的设置，所以它不是默认。
     failed: "速度设置没能保存（{detail}），所以什么都没有变。"
     what: "每天最多 {cap} 条，每次唤醒 {tick} 条"
+siteStop:
+  rate-limited: 被限流
+  login-refused: 登录被拒
+  needs-a-person: 需要本人处理
+  failures: 连续失败

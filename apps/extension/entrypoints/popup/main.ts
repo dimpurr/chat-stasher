@@ -49,6 +49,7 @@ import {
   openDashboardTab,
   pickBackfillState,
   collectDots,
+  collectSiteStops,
   renderPopup,
   summarizeOutbox,
   POPUP_START_BACKFILL_MESSAGE,
@@ -205,6 +206,7 @@ async function collect(): Promise<PopupModel> {
     //    empty list (at that point we genuinely know nothing).
     failures: collectFailures(snapshot),
     dot: collectDots(snapshot),
+    siteStops: collectSiteStops(snapshot, Date.now()),
     // 🔴 W43 · Read from the same snapshot as the failures above, and with the
     //    same rule for an unreadable one (see PopupModel.hookStatus). 🔴 W53 · A
     //    record whose current observation has not been re-reported for

@@ -63,7 +63,7 @@ function scenario(failing: (id: string) => 'throw' | number | null) {
   };
   const store = memoryStore();
   const tick = async () => {
-    t += 3 * 60 * 60_000;   // past any backoff
+    t += 13 * 60 * 60_000;  // past any backoff, the platform breaker's 12 h cap included
     return runBackfill({
       platform: 'deepseek', origin: ORIGIN, scope: 'acct', store, http, clock,
       sink: async (captured) => ({ saved: true, sessionId: captured.sessionId }),

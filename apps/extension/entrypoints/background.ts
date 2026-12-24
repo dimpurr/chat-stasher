@@ -116,6 +116,10 @@ import { isFingerprintedChatGptScope, chatGptUnresolvedScope, chatGptWorkspaceSc
 import { dotStatusRows } from '../lib/backfill/dot';
 import { systemClock } from '../lib/backfill/pace';
 import { runDotJob } from '../lib/backfill/dot-run';
+import {
+  applyVerdict, askSite, guardSite, SITE_ANSWER_MESSAGE, siteStop, siteStops, siteVerdictFrom, withSiteStops,
+  type SiteVerdict,
+} from '../lib/backfill/site-stop';
 import { dailyReserve, readDaily } from '../lib/backfill/daily-budget';
 import { ledgerStanding, noteChatGptAccount, readChatGptAccounts } from '../lib/backfill/chatgpt-account-ledgers';
 import { migrateChatGptWorkspaceScopes } from '../lib/backfill/chatgpt-scope-migration';
@@ -1068,6 +1072,9 @@ async function reportPlatformRateLimit(
   retryAfter?: string,
 ): Promise<boolean> {
   if (daySlowTriggeredBy(status)) {
+    // The platform's stop first (a port that saw this answer already set it), then the slower day.
+    const store = browserLocalStore();
+    if (store) await applyVerdict(store, lease.platform, { kind: 'rate', retryAfter }, tickNow());
     try {
       await recordPlatformRateLimit(browserLocalStore(), lease.platform, tickNow());
     } catch (err) {
@@ -1145,6 +1152,9 @@ async function coordinatedTick(
   if (!lease) return { ran: false, reason: 'host-paused', report: null };
   const workspaceScoped = platform === 'chatgpt' && accountId !== undefined
     && isChatGptScope(accountId) && !isUnresolvedChatGptScope(accountId);
+  // The stop sits innermost, around the one call that reaches the site.
+  const store = browserLocalStore();
+  const guarded = store ? guardSite(http, store, platform, tickNow) : http;
   const coordinatedHttp: HttpPort = async (url, init) => {
     if (workspaceScoped && http.chatgptWorkspace) {
       const workspace = await http.chatgptWorkspace();
@@ -1154,7 +1164,7 @@ async function coordinatedTick(
       if (fingerprintedChatGptScope(workspace.identity.value) !== accountId) throw new Error('scope-mismatch');
     }
     const segment = coordinationSegmentForRequest(platform, url);
-    const response = await lease.request(segment, () => http(url, init));
+    const response = await lease.request(segment, () => guarded(url, init));
     /**
      * 🔴 W296 · **A 429 seen by any request arms the same brake, from the one report.**
      *
@@ -1186,8 +1196,9 @@ async function coordinatedTick(
   // the machine-wide request-budget wrapper. The identity is already keyed by
   // tabHttpPort; this forwarding does not carry the raw page value.
   if (platform === 'chatgpt' && http.chatgptAccountIdentity) {
-    coordinatedHttp.chatgptAccountIdentity = () => http.chatgptAccountIdentity!();
+    coordinatedHttp.chatgptAccountIdentity = () => guarded.chatgptAccountIdentity!();
   }
+  if (guarded.site) coordinatedHttp.site = guarded.site;
   if (workspaceScoped && http.chatgptWorkspace) {
     coordinatedHttp.chatgptWorkspace = async () => {
       const observed = await http.chatgptWorkspace!();
@@ -2075,6 +2086,7 @@ export async function registerBackfillTargetHere(): Promise<
   if (!live.wired) return { ok: false, reason: 'no-live-transport' };
   if (!live.target) return { ok: false, reason: 'origin-not-a-platform' };
   const { platform, origin } = live.target;
+  if (await siteStop(store, platform, tickNow())) return { ok: false, reason: 'transport-error' };
   let scope = platform === 'chatgpt' ? chatGptUnresolvedScope('workspace-unresolved') : UNRESOLVED_SCOPE;
   if (platform === 'chatgpt') {
     const tabs = tabsApi();
@@ -2100,7 +2112,10 @@ export async function registerBackfillTargetHere(): Promise<
     const lease = await acquireBackfillLease(platform);
     if (lease === null) return { ok: false, reason: 'coordination-unavailable' };
     try {
-      const resolved = (await lease.request('enumerate', () => resolver(live.tabId, origin))).resolved;
+      const asked = await askSite(store, platform, tickNow,
+        () => lease.request('enumerate', () => resolver(live.tabId, origin)), organizationVerdict);
+      if (asked === null) return { ok: false, reason: 'transport-error' };
+      const resolved = asked.resolved;
       if (!resolved.ok && resolved.rateLimitStatus !== undefined) {
         await reportClaudeOrganizationRateLimit(lease, resolved.rateLimitStatus, resolved.retryAfter);
       }
@@ -2423,6 +2438,16 @@ function scopeRequestSpend(answer: ScopeAnswer): ScopeRequest {
   return reachedPage ? 'possible' : 'none';
 }
 
+/** What an organization answer says about the site; null = nothing was asked of it. */
+function organizationVerdict(answer: ScopeAnswer): SiteVerdict | null {
+  const { resolved } = answer;
+  if (!resolved.ok && resolved.rateLimitStatus === 429) return { kind: 'rate', retryAfter: resolved.retryAfter };
+  if (!resolved.ok && resolved.rateLimitStatus === 403) return { kind: 'failure' };
+  const spent = scopeRequestSpend(answer);
+  if (spent === 'none') return null;
+  return spent === 'possible' ? { kind: 'failure' } : { kind: 'ok' };
+}
+
 async function resolveScopeForTick(
   store: ReturnType<typeof browserLocalStore>,
   target: { platform: string; origin: string; scope: string },
@@ -2498,7 +2523,10 @@ async function resolveScopeForTick(
   let answer: ScopeAnswer;
   let rateLimitShared = true;
   try {
-    answer = await lease.request('enumerate', () => resolver(null, target.origin));
+    const asked = await askSite(store, target.platform, tickNow,
+      () => lease.request('enumerate', () => resolver(null, target.origin)), organizationVerdict);
+    if (asked === null) return { scope: UNRESOLVED_SCOPE, request: 'none' };
+    answer = asked;
     const resolved = answer.resolved;
     if (!resolved.ok && resolved.rateLimitStatus !== undefined) {
       rateLimitShared = await reportClaudeOrganizationRateLimit(lease, resolved.rateLimitStatus, resolved.retryAfter);
@@ -2563,6 +2591,7 @@ async function runDotTick(store: ReturnType<typeof browserLocalStore>): Promise<
   try {
     if (!store || !(await isBackfillEnabled(store)) || await isBackfillHostPaused(store)
       || await productionOutboxNearFull()) return false;
+    if (await siteStop(store, 'chatgpt', tickNow())) return false;
     for (const origin of PLATFORMS.find((row) => row.id === 'chatgpt')?.origins ?? []) {
       const tabs = tabsApi();
       const live = backfillTransport || !tabs ? null : await peekLiveTab(store, origin, (id) =>
@@ -2799,6 +2828,11 @@ async function runAlarmTickBody(): Promise<TickResult> {
     //    reason to serve nothing, not a reason to lose the whole tick.
     const target = targets[idx];
     if (!target) continue;
+    // A stopped platform costs no request, identity reads included, and no turn.
+    if (await siteStop(store, target.platform, tickNow())) {
+      schedule.skipped.push({ platform: target.platform, reason: 'waiting-retry' });
+      continue;
+    }
     const scopeResolution = await resolveScopeForTick(store, target, async () => {
       // Claude's organization fallback is a platform request too. Take the same
       // host lease and an enumeration permit before asking the page to issue it.
@@ -3257,7 +3291,9 @@ async function recordAlarmTick(
     if (typeof version !== 'string' || version.length === 0) throw new Error('extension version unavailable');
     await reportInstallStatus({
       install_id: identity.install_id, browser: identity.browser, profile_label: identity.profile_label,
-      extension_version: version, reported_at: new Date().toISOString(), platforms: [...grouped.values(), ...dots],
+      extension_version: version, reported_at: new Date().toISOString(),
+      platforms: withSiteStops([...grouped.values(), ...dots],
+        siteStops(Object.entries(await browserLocalSnapshot() ?? {}), tickNow())),
       // W913 (c4) · The tick outcome, written from the same derivations the
       // durable local trace above uses, so the archived record and
       // `cs_last_backfill_tick` are two copies of one fact rather than two
@@ -3418,6 +3454,16 @@ export default defineBackground(() => {
           (message as { accountId?: unknown }).accountId, browserLocalStore(),
         ).then((identity) => sendResponse(identity ? { ok: true, identity } : { ok: false }))
           .catch(() => sendResponse({ ok: false }));
+        return true;
+      }
+      // A page's own extra read answered: it counts toward the platform's stop.
+      if (message?.type === SITE_ANSWER_MESSAGE) {
+        let platform: string | undefined;
+        try { platform = getPlatformByOrigin(new URL(sender.url ?? '').origin)?.id; } catch { /* invalid sender URL */ }
+        const verdict = siteVerdictFrom((message as { verdict?: unknown }).verdict);
+        const store = browserLocalStore();
+        if (platform && verdict && store) void applyVerdict(store, platform, verdict, tickNow());
+        sendResponse({ ok: true });
         return true;
       }
       // C18: the popup asks, when it opens, "is the fetch channel connected".

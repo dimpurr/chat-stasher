@@ -46,6 +46,7 @@ import { recordDebtListings, recordDebtTimes } from './debt-store';
 import { dailyReserve, readDaily, sharedPace, updateDaily } from './daily-budget';
 import { idsHeldElsewhere, legacyStillListing } from './chatgpt-account-ledgers';
 import { REFUSED_URL_REASON } from './tab-port';
+import { guardSite, type SiteGuard } from './site-stop';
 import { dropDebt, enqueueDebts, settleDebt, unavailableBlocked,
 } from './debts';
 import { recordFailure, type FailureEntry, type FailureReason } from './failures';
@@ -155,6 +156,8 @@ export type HttpPort = ((url: string, init?: BackfillRequestInit) => Promise<Htt
   chatgptWorkspace?: () => Promise<import('./chatgpt-workspace').ChatGptWorkspaceResolution>;
   chatgptAccountIdentity?: () => Promise<AccountIdentity | null>;
   claudeAccountIdentity?: (captureUrl: string) => Promise<ClaudeAccountReading>;
+  /** Present once the port obeys the platform's stop (lib/backfill/site-stop.ts). */
+  site?: SiteGuard;
 };
 
 /** 🔴 GET with no body ⇒ fall back to the old call `http(url)`, byte for byte. This line is the back-compat landing point. */
@@ -950,7 +953,9 @@ export async function listPageFingerprint(ids: readonly string[]): Promise<strin
 export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   const clock = opts.clock ?? systemClock;
   const pace = opts.pace ?? DEFAULT_PACE;
-  const http = opts.http ?? notWiredHttp;
+  const http = opts.http && opts.store
+    ? guardSite(opts.http, opts.store, opts.platform, () => clock.now())
+    : opts.http ?? notWiredHttp;
   // 🔴 W16 · One draw source for the whole run, so "which number came from
   //    where" is answerable and a test can swap all of it with one function.
   const random = opts.random ?? systemRandom;
@@ -1386,6 +1391,10 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
       retryAfterMs?: number | null;
     } = {},
   ): Promise<RunReport> => {
+    // The platform's stop refused the request: nothing was asked, nothing is judged.
+    if (detail.includes('site-stopped')) return finish('waiting-retry');
+    // A 2xx that could not be understood is a failure for the platform's breaker.
+    if (reason === 'shape-changed' || reason === 'auth-refused') await http.site?.bad();
     const at = clock.now();
     /**
      * 🔴 W44 · A capability-class record carries what it was a judgement about;
@@ -1535,6 +1544,9 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     }
     return report(stopped);
   };
+
+  // A stopped platform is asked nothing, the starting identity included.
+  if (await http.site?.stopped()) return finish('waiting-retry');
 
   /**
    * 🔴 W199 · **Take the run's account lease, before anything is fetched.**

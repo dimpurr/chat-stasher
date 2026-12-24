@@ -217,8 +217,9 @@ describe('W13-1 · a transient stop waits, then resumes on its own, from the sam
       expect(run.archivedThisRun).toEqual([]);
       expect(run.state.archived).toEqual([]);
       expect(run.state.pending.length).toBe(1);
-      // Move exactly to the moment the record says we may try again.
-      clock.at(run.halted!.retryAt!);
+      // Move to the moment both the record and the platform's breaker allow a try.
+      const stop = await store.load('cs_site_stop_v1:chatgpt') as { until?: number } | undefined;
+      clock.at(Math.max(run.halted!.retryAt!, stop?.until ?? 0));
     }
 
     // Strictly increasing while below the cap, then flat at it.
@@ -227,7 +228,8 @@ describe('W13-1 · a transient stop waits, then resumes on its own, from the sam
 
     // And the moment the channel heals, the very next due round delivers.
     backend.heal();
-    clock.at(clock.now() + TRANSIENT_RETRY_MAX_MS['transport-error']);
+    const stop = await store.load('cs_site_stop_v1:chatgpt') as { until: number };
+    clock.at(Math.max(clock.now() + TRANSIENT_RETRY_MAX_MS['transport-error'], stop.until));
     const recovered = await runBackfill({ ...opts(store, backend.http, clock), scope: 'w13-streak', maxDetails: 1 });
     expect(recovered.halted).toBeNull();
     expect(recovered.archivedThisRun).toEqual(ids(1));

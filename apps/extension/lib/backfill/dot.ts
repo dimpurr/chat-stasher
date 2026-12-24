@@ -340,6 +340,8 @@ export interface DotSyncEnv {
   now(): number;
   /** `fresh` = a request for new messages, which the daily cap serves first. */
   get(url: string, sessionId: string, fresh: boolean): Promise<DotReply>;
+  /** The last answer could not be understood (the platform's breaker counts it). */
+  bad(): Promise<void>;
   /** Anything but 'stored' moves nothing. */
   deliver(captured: CapturedFetch): Promise<Delivery>;
 }
@@ -532,6 +534,7 @@ export async function runDotSync(env: DotSyncEnv, state: DotState): Promise<void
       const items = parse(reply.text)?.items;
       if (!Array.isArray(items) || !items.every((m): m is Json => isObject(m) && !!text(m.id))
         || (items.length > 0 && items[0]!.id === position)) {
+        await env.bad();
         room.failed = failure(room.failed, 'the message page has an unknown shape or did not advance', env.now());
         await save();
         break;
@@ -693,6 +696,7 @@ async function readMembers(env: DotSyncEnv, roomId: string, room: DotRoomState):
   }
   const body = parse(reply.text);
   if (!body || !Array.isArray(body.members)) {
+    await env.bad();
     room.failed = failure(room.failed, 'the room has an unknown shape', env.now());
     return 'failed';
   }
@@ -724,7 +728,10 @@ async function listDots(env: DotSyncEnv, state: DotState, save: () => Promise<vo
     if (reply.kind === 'end') return 'end';
     if (reply.kind === 'failed') return fail(reply.why);
     const body = parse(reply.text);
-    if (!body || !Array.isArray(body.items)) return fail('the Dot list has an unknown shape');
+    if (!body || !Array.isArray(body.items)) {
+      await env.bad();
+      return fail('the Dot list has an unknown shape');
+    }
     for (const item of body.items) {
       if (!isObject(item) || !text(item.id)) return fail('a Dot list row has no id');
       const roomId = text(item.messaging_room_id);

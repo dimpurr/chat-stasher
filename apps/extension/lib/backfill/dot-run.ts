@@ -16,15 +16,15 @@ import {
 } from './dot';
 import { runDotCalls } from './dot-calls';
 import type { HttpPort, HttpResponse, SinkOutcome } from './engine';
+import { guardSite, SITE_LIMIT_BASE_MS, SITE_WAIT_MAX_MS, SiteStopped } from './site-stop';
 import { dailyReserve, sharedPace, updateDaily } from './daily-budget';
 import { drawDailyCap, Pacer, type Clock, type PacePlan } from './pace';
 import { systemRandom, type RandomFn } from './random';
 import type { BackfillStore } from './store';
 import { dayKeyOf, parseRetryAfterMs, type AccountIdentity } from './types';
 
-/** How long a refused login or an unproven account pauses Dot requests. */
-export const DOT_LOGIN_PAUSE_MS = 30 * 60_000;
-export const DOT_RATE_PAUSE_MS = 15 * 60_000;
+/** How long an unproven account pauses Dot requests the first time. */
+export const DOT_UNPROVEN_PAUSE_MS = 30 * 60_000;
 
 export interface DotJob {
   origin: string;
@@ -57,12 +57,17 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
   const state = await loadDotState(store, key);
   if (state === null) return 'paused';
   if (state.blocked && clock.now() < state.blocked.retryAt) return 'paused';
+  const http = guardSite(job.http, store, 'chatgpt', () => clock.now());
+  if (await http.site!.stopped()) return 'paused';
 
   const pacer = new Pacer(job.pace, clock, 'detail', state.lastAt ?? null, job.random ?? systemRandom,
     sharedPace(store, 'chatgpt', 'dot', () => dayKeyOf(clock.now())));
   let result: DotJobResult = 'ran';
-  const block = async (why: string, pauseMs: number): Promise<DotReply> => {
-    state.blocked = { at: clock.now(), count: (state.blocked?.count ?? 0) + 1, why, retryAt: clock.now() + pauseMs };
+  /** `base` doubles with each pause in a row, up to the cap; a longer `asked` wins. */
+  const block = async (why: string, base: number, asked = 0): Promise<DotReply> => {
+    const count = (state.blocked?.count ?? 0) + 1;
+    const pauseMs = Math.max(asked, Math.min(base * 2 ** (count - 1), SITE_WAIT_MAX_MS));
+    state.blocked = { at: clock.now(), count, why, retryAt: clock.now() + pauseMs };
     await store.save(key, state);
     console.warn(`[chat-stasher] Dot requests paused: ${why}`);
     result = 'paused';
@@ -92,8 +97,12 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     await store.save(key, state);
     let res: HttpResponse;
     try {
-      res = await job.http(url, { method: 'GET' });
+      res = await http(url, { method: 'GET' });
     } catch (error) {
+      if (error instanceof SiteStopped) {
+        result = 'paused';
+        return { kind: 'end' };
+      }
       if (IDENTITY_MISS.has((error as Error).message)) {
         result = await wait();
         return { kind: 'end' };
@@ -102,14 +111,14 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     }
     // A 403 here may only mean that this account has no access to Dots.
     if (res.status === 403) return { kind: 'failed', why: 'HTTP 403', status: 403 };
-    if (res.status === 401) return block('HTTP 401: the login was refused', DOT_LOGIN_PAUSE_MS);
+    if (res.status === 401) return block('HTTP 401: the login was refused', SITE_LIMIT_BASE_MS);
     // Nothing is stored unless the request is proven to have gone out as this account.
     const sent = res.chatgptAccountIdentity;
     if (!sent || sent.value !== identity.value || sent.saltId !== identity.saltId) {
-      return block('the response was not proven to be for this account', DOT_LOGIN_PAUSE_MS);
+      return block('the response was not proven to be for this account', DOT_UNPROVEN_PAUSE_MS);
     }
     if (res.status === 429) {
-      return block('HTTP 429', parseRetryAfterMs(res.retryAfter, clock.now()) ?? DOT_RATE_PAUSE_MS);
+      return block('HTTP 429', SITE_LIMIT_BASE_MS, parseRetryAfterMs(res.retryAfter, clock.now()) ?? 0);
     }
     if (res.status < 200 || res.status > 299) return { kind: 'failed', why: `HTTP ${res.status}`, status: res.status };
     delete state.blocked;
@@ -123,6 +132,7 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     store,
     now: () => clock.now(),
     get,
+    bad: () => http.site!.bad(),
     deliver: async (captured): Promise<Delivery> => {
       const outcome = await job.sink(captured);
       if (!outcome || (outcome.retryLater !== true && outcome.saved === true

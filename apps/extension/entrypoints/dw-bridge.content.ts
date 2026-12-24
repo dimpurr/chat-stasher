@@ -31,6 +31,7 @@ import { installTabHello } from '../lib/backfill/tab-hello';
 import { isBackfillEnabled } from '../lib/backfill/schedule';
 import { browserLocalStore } from '../lib/backfill/store';
 import { applyScope, backfillPlanFor } from '../lib/backfill/enumerate';
+import { guardedPageRead, SITE_ANSWER_MESSAGE, siteStop, type SiteVerdict } from '../lib/backfill/site-stop';
 import { createClaudeLiveCapture, isClaudeRpcSeenMessage } from '../lib/claude-live';
 import type { FingerprintedChatGptIdentity } from '../lib/backfill/chatgpt-workspace';
 import { createChatGptAccountTracker } from '../lib/chatgpt-account';
@@ -117,6 +118,7 @@ export default defineContentScript({
       // the tab request anything.
       readSessionAccountId: async () => (findPlatformForUrl(pageOrigin)?.id === 'chatgpt'
         && await isBackfillEnabled(browserLocalStore())
+        && !await siteHeld()
         ? readChatGptSessionAccountId(pageOrigin, (url, init) => fetch(url, init))
         : null),
     });
@@ -150,6 +152,25 @@ export default defineContentScript({
       const environmentOrigin = typeof window.origin === 'string' ? window.origin : '';
       return environmentOrigin.length > 0 ? environmentOrigin : window.location.origin;
     })();
+    // The platform's stop holds for every request this script makes on its own.
+    // The user's own requests are only observed, so live capture goes on.
+    const sitePlatform = findPlatformForUrl(pageOrigin)?.id;
+    const siteHeld = async (): Promise<boolean> => {
+      if (!sitePlatform) return false;
+      try {
+        return await siteStop(browserLocalStore(), sitePlatform, Date.now()) !== null;
+      } catch {
+        return false;
+      }
+    };
+    const siteAnswered = (verdict: SiteVerdict): void => {
+      if (verdict.kind === 'neutral') return;
+      try {
+        void Promise.resolve(browser.runtime.sendMessage({ type: SITE_ANSWER_MESSAGE, verdict })).catch(warnStaleLink);
+      } catch (err) {
+        warnStaleLink(err);
+      }
+    };
 
     /**
      * 🔴 W43 · **One page's word about its own capture hook, on its way to storage.**
@@ -379,20 +400,24 @@ export default defineContentScript({
         //    request is explicitly cache-disabled; only if it has no current-user
         //    id does the reader try user_settings for this capture's organization.
         //    Raw identity travels only to the worker's fingerprint boundary.
-        const reading = await readClaudeAccountId(payload.url, pageOrigin, async (url, init) => {
-          const response = await window.fetch(url, init);
-          return { status: response.status, text: () => response.text() };
-        });
+        const reading = await siteHeld()
+          ? { kind: 'unknown' as const, reason: 'account-id-unreadable' as const }
+          : await readClaudeAccountId(payload.url, pageOrigin, async (url, init) => {
+            const response = await window.fetch(url, init);
+            if (response.status === 429) siteAnswered({ kind: 'rate', retryAfter: response.headers?.get('retry-after') });
+            if (response.status === 401) siteAnswered({ kind: 'login' });
+            return { status: response.status, text: () => response.text() };
+          });
         outgoing = withClaudeAccountReading(payload, reading);
       }
       if (findPlatformForUrl(payload.url)?.id === 'gemini' && isGeminiDetailRequest(payload.url)) {
         const completed = await completeGeminiLiveCapture(payload, {
           pageOrigin,
-          fetchPage: (url, init) => serveBackfillFetch(
+          fetchPage: (url, init) => guardedPageRead(siteHeld, siteAnswered, url, () => serveBackfillFetch(
             { url, method: init.method, body: init.body, contentType: init.contentType },
             pageOrigin,
             pageFetch,
-          ),
+          )),
           sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
           random: Math.random,
         });
@@ -696,9 +721,12 @@ export default defineContentScript({
     const claudePlan = findPlatformForUrl(pageOrigin)?.id === 'claude' ? backfillPlanFor('claude') : null;
     const claudeLive = claudePlan?.detailUrl ? createClaudeLiveCapture({
       getPath: () => window.location.pathname,
-      resolveOrg: () => claudePage.resolveOrg(),
+      resolveOrg: async () => (await siteHeld()
+        ? { ok: false as const, halt: 'transport-error' as const, detail: 'site-stopped' }
+        : claudePage.resolveOrg()),
       detailUrl: (org, id) => applyScope(claudePlan, claudePlan.detailUrl!(pageOrigin, id), org)!,
-      fetchDetail: (url, org) => serveBackfillFetch(url, pageOrigin, pageFetch, backfillPlanFor, org),
+      fetchDetail: (url, org) => guardedPageRead(siteHeld, siteAnswered, url,
+        () => serveBackfillFetch(url, pageOrigin, pageFetch, backfillPlanFor, org)),
       deliver: (url, status, text) => {
         void deliverCapture({
           url, method: 'GET', status, text, pageUrl: window.location.href, capturedAt: Date.now(),
@@ -712,7 +740,8 @@ export default defineContentScript({
     const seenGate = createSeenGate(15_000);
     async function refetchFullConversation(id: string): Promise<void> {
       const url = chatgptDetailUrlFor(pageOrigin, id);
-      const reply = await serveBackfillFetch(url, pageOrigin, pageFetch);
+      const reply = await guardedPageRead(siteHeld, siteAnswered, url,
+        () => serveBackfillFetch(url, pageOrigin, pageFetch));
       if (!reply.ok || reply.status < 200 || reply.status > 299) {
         // Metadata only: the HTTP status or the technical refusal reason —
         // never the URL, id, token, or body.
@@ -777,6 +806,7 @@ export default defineContentScript({
             return false;
           }
           void readClaudeAccountId(url, pageOrigin, async (identityUrl, init) => {
+            if (await siteHeld()) throw new Error('site-stopped');
             const response = await window.fetch(identityUrl, init);
             return { status: response.status, text: () => response.text() };
           }).then(sendResponse).catch(() => sendResponse({ kind: 'unknown', reason: 'account-id-unreadable' }));

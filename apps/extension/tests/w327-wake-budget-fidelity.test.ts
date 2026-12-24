@@ -280,6 +280,12 @@ describe('W327 · wake budget fidelity on the real tick path', () => {
     // doubled 20–45 s pacing observable: the next request must start 90 s after
     // the resumed request began.
     alarmRandomValue = 0;
+    // The 429 stops the platform for at least 15 min: every wake until then is silent.
+    const stop = stored['cs_site_stop_v1:chatgpt'] as { until: number };
+    expect(stop.until).toBe(requestEvents.at(-1)!.end + 15 * 60_000);
+    const sent = requestEvents.length;
+    while (alarmBook.get(BACKFILL_ALARM_NAME)!.dueAt < stop.until) await fireTick(secondWorker);
+    expect(requestEvents).toHaveLength(sent);
     await fireTick(secondWorker);
     const afterLimit = requestEvents.filter((event) => event.kind === 'detail');
     expect(afterLimit.at(-1)).toMatchObject({ status: 200 });
