@@ -291,19 +291,19 @@ chat-stasher init
 `init` writes a commented default config only when the config does **not**
 already exist; it is non-destructive (`crates/chat-stasher/src/main.rs:257-258`).
 The config file lives at `~/.config/chat-stasher/config.toml`, or under
-`XDG_CONFIG_HOME` if you have set it (`crates/chat-stasher/src/config.rs:22-24,1780-1801`).
+`XDG_CONFIG_HOME` if you have set it (`crates/chat-stasher/src/config.rs:22-24,1817-1838`).
 
 🔴 **A config file that exists has to be valid, and the tool will not pretend
 otherwise.** If it does not parse, if a value has the wrong type, or if a path in
 it cannot be resolved, every command that reads it stops with **exit code `3`**
 and prints the file, the position and the reason
-(`crates/chat-stasher/src/config.rs:591-607,1245-1252`). It does **not** warn
+(`crates/chat-stasher/src/config.rs:597-613,1282-1289`). It does **not** warn
 and continue on the built-in defaults: those defaults declare no destination, so a
 scheduled `push` would then run exactly as if you had never declared one, and the
 archive would quietly stop being copied anywhere
-(`crates/chat-stasher/src/config.rs:217-226`, and the refusal that stops every
+(`crates/chat-stasher/src/config.rs:223-232`, and the refusal that stops every
 command that reads the config rather than falling back to those defaults,
-`crates/chat-stasher/src/main.rs:17852-17903`).
+`crates/chat-stasher/src/main.rs:17898-17949`).
 
 Two exceptions, and only two. `doctor` is the one command that keeps going — it
 reports the error and lists the checks it therefore could not perform, so "no
@@ -312,7 +312,7 @@ When the error is an unexpandable `rustic_cache_dir`, it also names that cache
 path check as unavailable and says to fix the value and run doctor again
 (`crates/chat-stasher/src/doctor.rs:2838-2941`). And an **absent** config file is a
 different state altogether, not an error: that is the normal first run, and it
-does use the defaults (`crates/chat-stasher/src/config.rs:591-600`). If you want
+does use the defaults (`crates/chat-stasher/src/config.rs:597-606`). If you want
 the defaults back, move the file aside rather than leaving a broken one in place.
 
 ---
@@ -598,15 +598,15 @@ read the repository and key file you select in config or arguments
 🔴 **A key file is the only key to the repository it opens. Lose it and that
 repository can never be read again; there is no way to recover it.** The
 source's own words are "The masterkey is the repository's only key — losing it
-means the repo is unreadable forever" (`crates/chat-stasher/src/store.rs:3283-3285`).
+means the repo is unreadable forever" (`crates/chat-stasher/src/store.rs:3353-3355`).
 The key file is written with owner-only-readable permissions, on platforms that
-can express them (`crates/chat-stasher/src/store.rs:3325-3332`).
+can express them (`crates/chat-stasher/src/store.rs:3395-3402`).
 
 🔴 **And there is one key file per repository, not one per machine.** The local
 archive uses `rustic_key_file` (default `~/.local/share/chat-stasher/masterkey.json`);
 each declared destination has its own, defaulting to
 `~/.local/share/chat-stasher/masterkey-<destination>.json` and settable with that
-destination's `key_file` (`crates/chat-stasher/src/config.rs:469-498`, and the
+destination's `key_file` (`crates/chat-stasher/src/config.rs:475-504`, and the
 per-destination default that synthesises that path rather than reusing the local
 one, `crates/chat-stasher/src/main.rs:11335-11338`). A second
 machine reads a destination with **that destination's** key and does not use the
@@ -626,8 +626,8 @@ does not exist yet — so a headless run that owes nothing but
 (`steps.local_save` is `not_attempted`) creates every key it will ask about,
 reports them in `masterkey.keys` (`masterkey.path` is the local one), and stops
 before the local archive pass and the timer
-(`crates/chat-stasher/src/main.rs:18377-18378`; the refusal's own wording is
-`crates/chat-stasher/src/main.rs:18749-18763`). Nothing is archived on that run,
+(`crates/chat-stasher/src/main.rs:18423-18424`; the refusal's own wording is
+`crates/chat-stasher/src/main.rs:18795-18809`). Nothing is archived on that run,
 and every other missing parameter still refuses before the first write.
 
 The `steps.local_save` half is what tells that bootstrap apart from a run that
@@ -647,8 +647,8 @@ that destination's own key — a second machine reads that copy with
 Skip this if your archive lives on a local path. It applies when `repo` names a
 remote backend such as `opendal:sftp` — the options you write under
 `[destinations.<name>.options]` are forwarded verbatim to the backend
-(`crates/chat-stasher/src/store.rs:168-171`, `:543-548`, `:3471-3476`; the config
-field itself is `crates/chat-stasher/src/config.rs:483-484`).
+(`crates/chat-stasher/src/store.rs:168-171`, `:549-554`, `:3541-3546`; the config
+field itself is `crates/chat-stasher/src/config.rs:489-490`).
 
 **Why this step exists.** A remote destination is reached by running the system
 `ssh` client. The first time it meets a host it has no record of, it refuses:
@@ -737,8 +737,8 @@ warning is about.
 Skip this if your destination is a local path or an SSH host (§4.4). It applies
 when `repo` names an S3 backend, spelled `opendal:s3`. The options you write
 under `[destinations.<name>.options]` are forwarded verbatim to the backend
-(`crates/chat-stasher/src/store.rs:168-171`, `:3471-3476`; the field itself is
-`crates/chat-stasher/src/config.rs:483-484`), so the option names below belong
+(`crates/chat-stasher/src/store.rs:168-171`, `:3541-3546`; the field itself is
+`crates/chat-stasher/src/config.rs:489-490`), so the option names below belong
 to the backend, not to this tool.
 
 **What was tested, and where that stops.** The configuration below was exercised
@@ -820,11 +820,11 @@ owner-only-readable (`chmod 600`). That is the shape most S3 clients document,
 and nothing about it is wrong — it is a secret on a disk.
 
 A value spelled `env:NAME` is instead resolved at config load, out of the
-process environment (`crates/chat-stasher/src/config.rs:1383`). The four ways
+process environment (`crates/chat-stasher/src/config.rs:1420`). The four ways
 that can fail — the name is not a legal variable name, the variable is set but
 empty, it is set to a value that is not valid Unicode, it is not set at all —
 are four different messages, and none of them quotes the value
-(`crates/chat-stasher/src/config.rs:1302-1319`; today the failures are
+(`crates/chat-stasher/src/config.rs:1339-1356`; today the failures are
 collected silently, and the destination's availability is reported where it
 belongs instead). A reference that cannot be resolved **removes that option**
 rather than substituting an empty string, so the failure is a credential
@@ -1025,7 +1025,7 @@ chat-stasher status
 
 `status` is read-only. The source states its output boundary as: only ids,
 paths, sizes, mtimes, and flags go to standard output; conversation content
-does not (`crates/chat-stasher/src/main.rs:23149-23150`). This is the
+does not (`crates/chat-stasher/src/main.rs:23195-23196`). This is the
 source's self-description; we have not exhaustively verified every output path.
 
 Its timer and scan output has two parts. **The first line** is the timer health conclusion,
@@ -1061,7 +1061,7 @@ verdict this section documents above.
 
 **The second part** is the scan result. By default it is a fixed summary of a
 few lines and does not flood the screen
-(`crates/chat-stasher/src/main.rs:23140-23144`, the *fixed-size* rule):
+(`crates/chat-stasher/src/main.rs:23186-23190`, the *fixed-size* rule):
 
 - When there are sessions: `[scan] N session(s) (N compressed): <source> N · <source> N`
 - When none are found: `[scan] No sessions were found on this machine.`
@@ -1074,7 +1074,7 @@ To see the per-session detail, add `--sessions`; that will be hundreds of lines
 
 **🔴 A common pitfall:** `status` exits with a **non-zero code** when it judges
 the timer "unhealthy", **it exits with a non-zero code**
-(`crates/chat-stasher/src/main.rs:22550-22557`, the `0`/`1`/`3` decision).
+(`crates/chat-stasher/src/main.rs:22596-22603`, the `0`/`1`/`3` decision).
 So "the command errored"
 does not necessarily mean the command is broken; it may well be telling you the
 timer has stopped. Please read that first line.
@@ -1085,7 +1085,7 @@ finished, but the timer is judged unhealthy (including **never having run**) ·
 or a requested destination; unavailable counts remain unknown) · `2` = usage
 error. A config file it could not read is the same case, not a fifth one: nothing
 was scanned, so nothing is claimed
-(`crates/chat-stasher/src/main.rs:17852-17863`, the shared refusal that stops
+(`crates/chat-stasher/src/main.rs:17898-17909`, the shared refusal that stops
 every command that reads the config rather than falling back to defaults).
 **Note:** the human-readable report goes to **stderr**, so a pipeline like
 `chat-stasher status 2>&1 | head` gives you `head`'s exit code of 0, not its.
@@ -1125,7 +1125,7 @@ reports the machines whose archived activity index was written by an older
 (`crates/chat-stasher/src/doctor.rs:2221-2328`).
 It creates nothing, so a destination it reports as "not there yet" is still not
 created by running `doctor`. D10 also checks each destination's local FTS index
-without connecting to it (`crates/chat-stasher/src/doctor.rs:3527-3528,4355-4417`).
+without connecting to it (`crates/chat-stasher/src/doctor.rs:3527-3528,4345-4407`).
 The destination probes are the one check that touches the network; see section
 4.4 if it reports a host it cannot trust (`crates/chat-stasher/src/doctor.rs:2084-2099,2326-2359,2520-2639`).
 
@@ -1186,7 +1186,7 @@ confirmed in the code, not a temporary disclaimer.
   opens.** There is no recovery process, no recovery code, no customer service.
   There is one file per repository, so losing one loses that copy and no other;
   back up every one of them (section 4.3). The source's own
-  words are in section 4.3 (`crates/chat-stasher/src/store.rs:3283-3285`).
+  words are in section 4.3 (`crates/chat-stasher/src/store.rs:3353-3355`).
 
 - **History backfill takes days, not minutes, and never runs on a fixed beat.**
   Content is fetched under a **daily cap drawn once per local day**, and the cap

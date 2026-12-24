@@ -49,9 +49,18 @@ deliberately planned single-writer action. Options 2 and 3 are therefore not rea
 code path without weakening a recorded decision, and option 2's index rewrite is
 the wrong shape for a scheduled run in any case.
 
-## What this project does: adopt on open
+## What this project does: adopt what verifies
 
-On an open with unindexed packs, this project verifies each candidate header and
+**When.** A push adopts as it opens, because it deduplicates against those packs
+and then names them. A reader walks the plain index first and adopts only after a
+tree or blob it needs is not found there, so a read that needs none of them
+downloads none of them (`crates/chat-stasher/src/store.rs:674-691`). A few paths
+that only count or list still adopt as they open: the activity-index rebuild, the
+destination snapshot listing, `setup`'s snapshot count and `doctor`'s reclaim
+check. `verify` does not adopt for its own sake; it names how many unindexed packs
+it did not examine.
+
+When it adopts, this project verifies each candidate header and
 all its blobs, then constructs rustic `IndexPack` entries from the headers it
 just verified. It also captures entries from the existing index files in the
 same survey. It passes both sets to the pinned rustic API
@@ -62,7 +71,7 @@ of them.
 **A header is not a pack, so a header read is not a verification.** This project
 reads the header of every pack the index does not name *and every blob that
 header declares* (`crates/chat-stasher/src/packcheck.rs:136`, called from
-`crates/chat-stasher/src/orphans.rs:405`): the header has to decrypt with the
+`crates/chat-stasher/src/orphans.rs:406`): the header has to decrypt with the
 repository key, every blob has to decrypt and decompress to the length its
 header gives, and every blob's plaintext has to hash to the id the header names.
 The pack's bytes must also hash to the id it is stored under. That catches damage
@@ -91,11 +100,11 @@ over a stranded 1 045 700 B repository — a second full copy — while the adop
 retry adds only its snapshot, index and tree pack
 (`crates/chat-stasher/tests/w245_interrupted_push_test.rs:639-650`).
 
-Implementation: `crates/chat-stasher/src/orphans.rs:744`. Every read path reaches
-it through `crates/chat-stasher/src/store.rs:631`, which is the whole point of
-routing reads through it — after an adopting push, the snapshot's tree and its
-shards exist **only** in packs no index file names, so a read that reads only
-index files fails with "cannot ls tree" and exit 3.
+Implementation: `crates/chat-stasher/src/orphans.rs:870`. Readers reach it
+through `crates/chat-stasher/src/store.rs:674-691`, which is the whole point of
+routing reads through it — after an adopting push that did not persist, the
+snapshot's tree and its shards exist **only** in packs no index file names, so a
+read that reads only index files would fail with "cannot ls tree" and exit 3.
 
 The dedup entry point is rustic's file archiver, whose test is a plain
 `index.has_data` on the blob id — it never consults a parent snapshot, which is
@@ -104,8 +113,9 @@ why an in-memory index entry is enough to stop the upload without one.
 ## W1066: the adoption survives the push that made it
 
 Adoption as described above is per-open: it re-reads every stranded pack on
-every later open. A killed push that leaves one complete stranded pack makes
-every subsequent `push`, `read`, `mirror` and `doctor` pay for the re-read,
+every later open that adopts. A killed push that leaves one complete stranded pack makes
+every subsequent `push`, `doctor` reclaim check and read that needs the pack pay
+for the re-read,
 forever — measured live in the k100 fixture, where a complete stranded pack was
 re-verified 38 times in a row and nothing on disk ever recorded the adoption.
 
@@ -206,9 +216,9 @@ age gate would have to outlast the slowest concurrent upload (minutes for a larg
 pack) and would then refuse to reuse our own just-killed push's packs, which is
 the entire point of the change. Completeness is also the stronger guard: it is a
 property of the bytes, not a guess about who is writing them.
-`crates/chat-stasher/src/orphans.rs:904-906` is where every non-torn failure to
+`crates/chat-stasher/src/orphans.rs:1040-1042` is where every non-torn failure to
 validate sends the open back to the plain index, and
-`crates/chat-stasher/src/orphans.rs:916-927` where a pack set that changed under
+`crates/chat-stasher/src/orphans.rs:1052-1063` where a pack set that changed under
 the open does — the same fallback for both refusers, because neither is a state
 the index should be rebuilt from.
 
@@ -238,9 +248,9 @@ index file, reported with the one interrupted-push sentence, and removed only
 by the deliberately planned one-off action ADR-016 reserves.
 
 **Adoption is fenced by a survey, so a healthy repository is untouched.**
-`crates/chat-stasher/src/orphans.rs:340-378` diffs the backend's pack listing against
+`crates/chat-stasher/src/orphans.rs:341-379` diffs the backend's pack listing against
 the packs the index files name, and
-`crates/chat-stasher/src/orphans.rs:883-897` refuses to adopt when the index names a
+`crates/chat-stasher/src/orphans.rs:1019-1033` refuses to adopt when the index names a
 pack the backend no longer has. That case matters: adopting from existing index
 files plus only newly verified packs would otherwise drop that entry — and an
 entry for a missing pack is one the local metadata cache can still serve, a documented
@@ -264,9 +274,10 @@ which is what the tool did before this change).
   so every later open skips the survey-to-adoption work for them and `verify
   --level l1` stops reporting them as `pack {id} not referenced in index`
   (rustic's own wording, which already says "can be a parallel backup job").
-  A repository with no push left — read-only use only — keeps paying per open,
-  which is the pre-W1066 behaviour exactly.
-* Every open pays one survey: a pack listing plus one pass over the index files.
+  A repository with no push left — read-only use only — keeps paying on each
+  read that needs one of those packs.
+* Every adopting open pays one survey: a pack listing plus one pass over the
+  index files. A reader pays it only after a miss.
   With rustic's local metadata cache on (the default) that pass is served
   locally.
 * When the survey finds packs no index file names, that open verifies all of
@@ -277,8 +288,8 @@ which is what the tool did before this change).
   because no pack is a candidate. Torn debris stops its own probe closer than
   that: the verifier refuses those bytes at the header (the length field or
   the decrypt check), so it never reads the rest of a half-written pack. An
-  archive that never pushes keeps paying the full read on every open for its
-  complete stranded packs — with a push, the one adoption plus naming closes
+  archive that never pushes keeps paying the full read, each time something needs
+  them, for its complete stranded packs — with a push, the one adoption plus naming closes
   the account permanently.
 * A push whose adoption is refused because the pack set changed while it ran says
   so in the same place and the same shape: `NOT adopted (the packs no index file
@@ -319,7 +330,7 @@ chat-stasher prune-orphans --destination <name> [--dry-run | --apply] [--json]
 read-only inventory. `--json` writes one JSON object to stdout, with the same
 counts and byte totals plus each candidate's full id and status — torn
 (interrupted-push debris, with the probe's reason), stranded (verified, with
-the next open's verdict) or unknown (with the verifier's reason).
+what the next push would do) or unknown (with the verifier's reason).
 
 It opens the repository read-only — no index is built, and nothing is adopted —
 lists the backend once, reads the index files, and then verifies each unindexed
@@ -481,10 +492,10 @@ published namespace, so deleting it needs none of the reachability arguments
 above.
 
 **The window is a fixture, not a race.** `CHAT_STASHER_TEST_HOLD_OPEN_AFTER_SURVEY`
-parks an open between those two listings (`crates/chat-stasher/src/orphans.rs:462-491`),
+parks an open between those two listings (`crates/chat-stasher/src/orphans.rs:483-512`),
 which is how the injected-index and injected-pack tests put something there at
 all: without it, a test can only inject on a timer and assert the properties that
-hold whichever phase saw the file. The variable is read on every open and does
+hold whichever phase saw the file. The variable is read on every adopting open and does
 nothing when unset — no directory, no file, no wait — so the hold costs a real
 run one environment lookup.
 

@@ -9,7 +9,7 @@
 | Channel | stable |
 | Capture credibility | from-source |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-09-24 (extension 0.1.0.18): live acceptance: real conversations archived end to end on a real machine (main e71eb33) |
+| Last verified end to end | needs re-check (2026-09-24) (extension 0.1.0.18): live acceptance: real conversations archived end to end on a real machine (main e71eb33) |
 
 OS availability comes from the browser registration table, not from this row: see the browser grid in [the support tables](../support.md).
 <!-- END GENERATED -->

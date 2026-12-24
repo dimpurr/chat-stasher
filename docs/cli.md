@@ -248,6 +248,10 @@ collapse is a read decision, never a deletion, and it is reversible per run:
 `CHAT_STASHER_NO_COLLAPSE` (see [`read`](#read), [`export`](#export) and
 [`index`](#index)).
 
+A push that is still running, or was cut off, leaves packs that no index file
+names. `verify` says how many it did not examine and how large they are; that
+does not fail the run.
+
 Each report also names the shape, because the shapes are not equally suspicious.
 The repeat is either the whole body sealed before it — the shape a re-seal
 leaves, whether that body took one shard or several — or a block that recurs
@@ -343,8 +347,8 @@ index file, so a pack can be the only copy of archived content.
 
 Every pack it reports is classified the way the shared interrupted-push
 classification does: a pack whose bytes verify complete is **stranded** — a
-later open adopts it, the report says so, and the push that adopts it names it
-in a new index file so later opens stop re-reading it; a pack that cannot be
+later push, or a read that needs it, adopts it, the report says so, and the push
+that adopts it names it in a new index file so it is not re-read after that; a pack that cannot be
 pack at all (its length field declares a header the file cannot hold, or the
 header will not decrypt) is **torn debris** from an interrupted push — it
 belongs to no backup and can be ignored, and it makes the survey neither

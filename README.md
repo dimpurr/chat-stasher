@@ -188,11 +188,11 @@ These tables are generated from the registry that ships inside the CLI and from 
 | Agent platform | CodeBuddy | supported | - |
 | Web | DeepSeek | verified end-to-end | 2026-11-06 |
 | Web | Perplexity | experimental | - |
-| Web | ChatGPT | verified end-to-end | 2026-09-24 |
-| Web | Gemini | verified end-to-end | 2026-09-24 |
-| Web | Claude | verified end-to-end | 2026-09-24 |
+| Web | ChatGPT | verified end-to-end | needs re-check (2026-09-24) |
+| Web | Gemini | verified end-to-end | needs re-check (2026-09-24) |
+| Web | Claude | verified end-to-end | needs re-check (2026-09-24) |
 | Web | Kimi | experimental | - |
-| Web | Grok | verified end-to-end | 2026-09-24 |
+| Web | Grok | verified end-to-end | needs re-check (2026-09-24) |
 
 Verified means a maintainer archived a real session end to end on their own machine. Formats change, so a date is recorded instead of a permanent check; a date older than 90 days is shown as needs re-check (DATE).
 

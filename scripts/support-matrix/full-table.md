@@ -123,11 +123,11 @@
 | Agent platform | CodeBuddy | - | normal | the transcript event core is shared with the WorkBuddy desktop app and read by that same reader, so the no-official-schema caveat is shared too: every read censuses the top-level event types, and version drift between the two surfaces' builds is named as census drift, never silently folded away |
 | Web | DeepSeek | 2026-11-06 | normal | an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) |
 | Web | Perplexity | - | low | an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) |
-| Web | ChatGPT | 2026-09-24 | high | a workspace switch is not yet pinned to the run scope: the new workspace list ids can land in the old scope (see issue #4) |
-| Web | Gemini | 2026-09-24 | normal | a conversation needing more than 20 detail pages is refused and not archived in part (see docs-dev/privacy.md); an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) |
-| Web | Claude | 2026-09-24 | normal | two accounts inside one organization are not yet distinguished by the organization check (see issue #4) |
+| Web | ChatGPT | needs re-check (2026-09-24) | high | a workspace switch is not yet pinned to the run scope: the new workspace list ids can land in the old scope (see issue #4) |
+| Web | Gemini | needs re-check (2026-09-24) | normal | a conversation needing more than 20 detail pages is refused and not archived in part (see docs-dev/privacy.md); an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) |
+| Web | Claude | needs re-check (2026-09-24) | normal | two accounts inside one organization are not yet distinguished by the organization check (see issue #4) |
 | Web | Kimi | - | low | an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) |
-| Web | Grok | 2026-09-24 | normal | the body endpoint is not paged; whether a long conversation comes back complete is unverified (see docs-dev/threat-model.md); an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) |
+| Web | Grok | needs re-check (2026-09-24) | normal | the body endpoint is not paged; whether a long conversation comes back complete is unverified (see docs-dev/threat-model.md); an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) |
 
 ### Browsers (native messaging host registration)
 
