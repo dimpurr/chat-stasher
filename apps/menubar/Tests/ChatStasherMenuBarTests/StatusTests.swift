@@ -763,6 +763,21 @@ final class StatusTests: XCTestCase {
         XCTAssertNil(reclaimNotificationPayload(reclaim: ReclaimState(kind: "missing", state: nil, consecutiveBlocked: nil, finishedAtUnix: nil, heldBackSessions: nil, heldBackBytes: nil, blocked: nil, unitInstalled: true, why: nil, blockedStreakAlarm: 2), notifiedStreak: 0, blockedStreakAlarm: 2))
     }
 
+    /// ADR-067 D7: the policy object is additive. A document without it
+    /// still decodes, and one that says `off` raises no blocked notification.
+    func testReclaimPolicyIsOptionalAndOffNeverNotifies() throws {
+        func decode(_ json: String) throws -> ReclaimState {
+            try JSONDecoder().decode(ReclaimState.self, from: Data(json.utf8))
+        }
+        let base = #""kind":"known","state":"blocked","consecutive_blocked":2"#
+        let older = try decode("{\(base)}")
+        XCTAssertNil(older.policy)
+        XCTAssertNotNil(reclaimNotificationPayload(reclaim: older, notifiedStreak: 0, blockedStreakAlarm: 2))
+        let off = try decode("{\(base),\"policy\":{\"kind\":\"stage\",\"policy\":\"off\",\"line\":\"[stage] off\"}}")
+        XCTAssertEqual(off.policy?.line, "[stage] off")
+        XCTAssertNil(reclaimNotificationPayload(reclaim: off, notifiedStreak: 0, blockedStreakAlarm: 2))
+    }
+
     /// M2 · A refusal never surveyed the stage, so the hold-back is
     /// unknown (the record and the `--json` document keep the counts
     /// absent, or an older CLI reports summed-to-nothing zeros): the

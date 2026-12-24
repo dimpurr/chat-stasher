@@ -305,8 +305,15 @@ struct DestAlertRow: Decodable, Identifiable {
     var isError: Bool { severity == "red" }
 }
 
+/// The retention policy of the stage, as the CLI words it (ADR-067 D7).
+/// Every field is optional: an older CLI sends no such object.
+struct ReclaimPolicyDoc: Decodable {
+    let policy: String?
+    let line: String?
+}
+
 /// W1012 / SG-1 C2's counter: what the durable reclaim record says about the
-/// weekly stage clean-up. The tri-state discipline travels through: a
+/// stage clean-up. The tri-state discipline travels through: a
 /// missing record (`kind: "missing"`) on a machine whose timer never
 /// installed is not an unknown, and an unreadable one says so rather than
 /// counting as anything.
@@ -338,8 +345,11 @@ struct ReclaimState: Decodable {
     /// drift: the number is owned by Rust, and this is the only way the
     /// app learns it).
     let blockedStreakAlarm: Int?
+    /// Absent from a CLI that predates it.
+    var policy: ReclaimPolicyDoc? = nil
 
     enum CodingKeys: String, CodingKey {
+        case policy
         case kind, state, why, blocked
         case consecutiveBlocked = "consecutive_blocked"
         case finishedAtUnix = "finished_at_unix"
@@ -919,6 +929,8 @@ struct ReclaimNotification {
 /// about a destination that is healthy.
 func reclaimNotificationPayload(reclaim: ReclaimState?, notifiedStreak: Int?, blockedStreakAlarm: Int?) -> ReclaimNotification? {
     guard let reclaim, reclaim.kind == "known", reclaim.state != "ok",
+          // Switched off on purpose: an earlier blocked attempt is not news.
+          reclaim.policy?.policy != "off",
           let consecutive = reclaim.consecutiveBlocked,
           let threshold = blockedStreakAlarm, consecutive >= threshold else { return nil }
     // Re-notifying while the same streak grows keeps the user's attention
@@ -936,7 +948,7 @@ func reclaimNotificationPayload(reclaim: ReclaimState?, notifiedStreak: Int?, bl
     let mirrorHeld = blocks.filter { $0.kind == "not-mirrored" }
         .map { $0.sessions ?? 0 }
         .reduce(0, +)
-    var body = "The weekly stage clean-up has been blocked \(consecutive) times in a row"
+    var body = "The stage clean-up has been blocked \(consecutive) times in a row"
     if let sessions = reclaim.heldBackSessions, sessions > 0 {
         body += "; \(sessions.formatted()) conversation file\(sessions == 1 ? "" : "s") still held on this machine"
     }
@@ -1227,7 +1239,7 @@ private final class ArchiveModel: ObservableObject {
                 waitingToUpload: 0, scheduleInstalled: true, lastRunFailed: false, reason: nil,
                 cliVersion: "0.5.0", cliNeedsUpdate: false,
                 destAlerts: [
-                    DestAlertRow(severity: "red", sentence: "[reclaim] the weekly stage clean-up is blocked 4 times in a row — 9,869 session(s) / 12.0 GiB held back for r2; nothing was deleted and the stage keeps every byte it archives", fix: "'chat-stasher reclaim-stage --stage <stage>'   # dry run: names the destination and the reason in its output"),
+                    DestAlertRow(severity: "red", sentence: "[reclaim] the stage clean-up is blocked 4 times in a row — 9,869 session(s) / 12.0 GiB held back for r2; nothing was deleted and the stage keeps every byte it archives", fix: "'chat-stasher reclaim-stage --stage <stage>'   # dry run: names the destination and the reason in its output"),
                     DestAlertRow(severity: "yellow", sentence: "[dest] r2: declared, but no installed launchd agent (~/Library/LaunchAgents) pushes it — a push reaches it only when a command names it by hand; the weekly stage clean-up consults every declared destination, so the stage keeps growing until `r2` holds a copy or the declaration is removed", fix: "chat-stasher schedule install --destination r2 --stage <stage>"),
                     DestAlertRow(severity: "yellow", sentence: "[dest] r2: credentials are shell-only (CHAT_STASHER_R2_ACCESS_KEY_ID) — the timer file(s) com.chat-stasher.reclaim-stage.plist declare none of them, and a launchd / systemd job does not inherit your shell, so a scheduled run cannot authenticate to `r2`; write the same credentials in a form that resolves without a shell (`file:PATH`, `env-file:PATH:NAME`, on macOS `keychain:ACCOUNT`)", fix: nil),
                 ],
@@ -1805,6 +1817,7 @@ private struct ArchivePopover: View {
                 machineList(snapshot)
                 attention(snapshot)
                 machineryAlerts
+                stagePolicyLine
                 mirrorRows()
             } else if model.status.explanation == nil {
                 Text("Reading archive overview…").font(.system(size: 13)).foregroundStyle(.secondary)
@@ -2049,6 +2062,18 @@ private struct ArchivePopover: View {
                 }
             }
             .accessibilityElement(children: .combine)
+        }
+    }
+
+    /// The CLI's one sentence about what may be removed from the stage, and
+    /// when. Hidden when the CLI sends none.
+    @ViewBuilder private var stagePolicyLine: some View {
+        if let line = model.localSnapshot?.reclaim?.policy?.line {
+            Divider()
+            Text(line)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
