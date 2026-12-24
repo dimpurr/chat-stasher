@@ -327,7 +327,7 @@ fn status_names_the_destination_the_timers_do_not_push() {
         );
     }
     assert!(
-        text.contains("[reclaim] the weekly stage clean-up is blocked 2 times in a row"),
+        text.contains("[reclaim] the stage clean-up is blocked 2 times in a row"),
         "the recorded streak is reported, not just the log's: {text}"
     );
     assert!(
