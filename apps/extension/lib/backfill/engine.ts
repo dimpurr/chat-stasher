@@ -1451,7 +1451,8 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     if (opts2.verdict !== false) state.haltRetried = undefined;
     redecting = false;
     // A failure that belongs to one conversation must not hold the whole queue.
-    if (currentDetailId !== null && (reason === 'transport-error' || reason === 'auth-refused')) {
+    if (currentDetailId !== null && (reason === 'transport-error' || reason === 'auth-refused')
+      && !detail.includes('machine-wide backfill')) {
       const count = state.detailStall?.id === currentDetailId ? state.detailStall.count + 1 : 1;
       if (count < DETAIL_STALL_LIMIT) {
         state.detailStall = { id: currentDetailId, count };

@@ -961,11 +961,13 @@ export interface CoordinationResult {
   olderHost?: boolean;
 }
 
-/** Host mutations may wait behind another short SQLite transaction. */
-export const COORDINATION_TIMEOUT_MS = 10_000;
+/**
+ * The host answers in milliseconds, but each request starts a host process, and
+ * on a heavily loaded or just-woken machine that start can take many seconds.
+ */
+export const COORDINATION_TIMEOUT_MS = 30_000;
 
-/** EXT-3 host arbiter. An older host's unknown-type nack is explicit unavailability. */
-export async function coordinate(input: {
+type CoordinationInput = {
   mode: 'claim' | 'token' | 'release' | 'rate_limit';
   platform: string;
   installId: string;
@@ -973,7 +975,19 @@ export async function coordinate(input: {
   status?: 403 | 429;
   retryAfterMs?: number;
   accountId?: string;
-}): Promise<CoordinationResult> {
+};
+
+/**
+ * EXT-3 host arbiter. An older host's unknown-type nack is explicit unavailability.
+ * A timeout is asked once more: every mode is safe to repeat (a second token
+ * request after a lost grant is answered with a wait).
+ */
+export async function coordinate(input: CoordinationInput): Promise<CoordinationResult> {
+  const first = await coordinateOnce(input);
+  return !first.ok && first.reason === 'timeout' ? coordinateOnce(input) : first;
+}
+
+async function coordinateOnce(input: CoordinationInput): Promise<CoordinationResult> {
   const requestId = newRequestId();
   if (!requestId) return { ok: false, granted: false, activeInstalls: 0, gentle: false, cooldownUntil: 0, waitMs: 0, reason: 'crypto-unavailable' };
   const outcome = await sendOnce(getRuntime(), {
