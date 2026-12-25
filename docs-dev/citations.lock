@@ -675,17 +675,17 @@ crates/chat-stasher/Cargo.toml:31-32  4a5b59a2acb8  lines=2
   <- docs-dev/threat-model.md:67, docs-dev/threat-model.md:85, docs-dev/threat-model.md:1093  :: rustic_core = { version = "=0.12.0" }
 crates/chat-stasher/Cargo.toml:38  f6c7a40dd8b1  lines=1
   <- docs-dev/threat-model.md:1093  :: rusqlite = { version = "=0.32.1", features = ["bundled"] }
-crates/chat-stasher/src/activity.rs:133-214  251d5fb340ee  lines=82
+crates/chat-stasher/src/activity.rs:133-279  3b03988392c7  lines=147
   <- docs-dev/privacy.md:612  :: /// Privacy-safe provenance captured from a source path dur…
-crates/chat-stasher/src/activity.rs:2424-2713  5d37fe12431e  lines=290
+crates/chat-stasher/src/activity.rs:2510-2799  5d37fe12431e  lines=290
   <- docs-dev/privacy.md:624  :: /// The 4D dimensions this session's own records state, rea…
-crates/chat-stasher/src/activity.rs:2970-3001  ba166e62341a  lines=32
+crates/chat-stasher/src/activity.rs:3056-3087  ba166e62341a  lines=32
   <- docs-dev/privacy.md:713  :: /// A DeepSeek Harness rollout states exactly one dimension…
-crates/chat-stasher/src/activity.rs:3003-3063  30cc16a9f861  lines=61
+crates/chat-stasher/src/activity.rs:3089-3149  30cc16a9f861  lines=61
   <- docs-dev/privacy.md:735  :: /// WorkBuddy's sessions answer their dimensions from two h…
-crates/chat-stasher/src/activity.rs:3065-3089  d02a136d2457  lines=25
+crates/chat-stasher/src/activity.rs:3151-3175  d02a136d2457  lines=25
   <- docs-dev/privacy.md:729  :: /// The WorkBuddy desktop app and the CodeBuddy CLI build t…
-crates/chat-stasher/src/activity.rs:3741-3790  065dfc706d54  lines=50
+crates/chat-stasher/src/activity.rs:3827-3876  065dfc706d54  lines=50
   <- docs-dev/privacy.md:570  :: fn project_provenance(lines: &[&str]) -> Option<ProjectProv…
 crates/chat-stasher/src/codebuff.rs:37-39  b460a03e1b0f  lines=3
   <- docs-dev/privacy.md:1357  :: /// The only `CapturedStart::source` value this build write…
@@ -693,19 +693,19 @@ crates/chat-stasher/src/codebuff.rs:59-115  317668d09130  lines=57
   <- docs-dev/privacy.md:1357  :: #[derive(Debug, Clone, Serialize, Deserialize)]
 crates/chat-stasher/src/collect.rs:25-34  583ebca50758  lines=10
   <- docs-dev/openclaw-scanner.md:46  :: //! The same rule binds a `.jsonl.zst` source, whose decode…
-crates/chat-stasher/src/collect.rs:3101-3112  3369985c763c  lines=12
-  <- docs-dev/privacy.md:613  :: crate::activity::record_session_provenance(
-crates/chat-stasher/src/collect.rs:3869-3876  c70a2797398c  lines=8
+crates/chat-stasher/src/collect.rs:3110-3117  9bf6d254d476  lines=8
+  <- docs-dev/privacy.md:613  :: self.provenance_rows
+crates/chat-stasher/src/collect.rs:3868-3875  c70a2797398c  lines=8
   <- docs-dev/privacy.md:703  :: let mut dimensions = crate::provenance::SessionProvenance::…
-crates/chat-stasher/src/collect.rs:6046-6209  13ba4e49b34d  lines=164
+crates/chat-stasher/src/collect.rs:6045-6208  13ba4e49b34d  lines=164
   <- docs-dev/privacy.md:1357  :: /// The codebuff whole-file arm (ADR-054 D2/D5/D6/D9). Dist…
-crates/chat-stasher/src/collect.rs:6217-6272  e659775e292e  lines=56
+crates/chat-stasher/src/collect.rs:6216-6271  e659775e292e  lines=56
   <- docs-dev/privacy.md:1357  :: fn seal_codebuff_sidecars(
-crates/chat-stasher/src/collect.rs:6284-6375  dcf4efa9a36a  lines=92
+crates/chat-stasher/src/collect.rs:6283-6374  dcf4efa9a36a  lines=92
   <- docs-dev/privacy.md:1357  :: fn process_whole_file(
-crates/chat-stasher/src/collect.rs:6418-6433  ce321087167f  lines=16
+crates/chat-stasher/src/collect.rs:6417-6432  ce321087167f  lines=16
   <- docs-dev/openclaw-scanner.md:46  :: let state = OffsetEntry {
-crates/chat-stasher/src/collect.rs:6513-6581  64f66fa20e9d  lines=69
+crates/chat-stasher/src/collect.rs:6512-6580  64f66fa20e9d  lines=69
   <- docs-dev/openclaw-scanner.md:46  :: reset: false,
 crates/chat-stasher/src/config.rs:22-24  c438bae30d5f  lines=3
   <- docs-dev/install.md:294  :: /// Directory + filename of the config relative to the user…

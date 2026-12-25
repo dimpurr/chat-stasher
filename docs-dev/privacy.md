@@ -567,7 +567,7 @@ different facts and stay different. A later observation may add a **supplement**
 beside that record: the project a source reported, the source's name, and the
 time it was observed; it never replaces what the capture recorded, so the archive
 shows both what was known then and what was learned afterwards
-(`contracts/inbox.schema.json:194-206`; `crates/chat-stasher/src/activity.rs:3741-3790`). A project name is a label from
+(`contracts/inbox.schema.json:194-206`; `crates/chat-stasher/src/activity.rs:3827-3876`). A project name is a label from
 the platform rather than conversation text, but it is still **yours** and still
 plaintext: it sits in the bundle, in the staged shards and in the activity index
 beside everything else this section describes. A page cannot author either field
@@ -609,8 +609,8 @@ not store the source path, and collection leaves the session's raw bytes alone.
 The activity index carries these fields into the archive, and `search --json`
 returns them with each matched or unplaced session that has a provenance row;
 older archives without one omit the field
-(`crates/chat-stasher/src/activity.rs:133-214`,
-`crates/chat-stasher/src/collect.rs:3101-3112`,
+(`crates/chat-stasher/src/activity.rs:133-279`,
+`crates/chat-stasher/src/collect.rs:3110-3117`,
 `crates/chat-stasher/src/main.rs:3565-3578`,
 `crates/chat-stasher/src/search.rs:769-815`). The parent id is still session
 metadata in plaintext in the stage and inside the encrypted archive; it can link
@@ -621,7 +621,7 @@ which is a different fact from where the archive found them. A Claude Code
 transcript names the working directory it ran in and the organization that
 authored it — the account, where there is no organization — and both land on the
 session's row beside the collection-time provenance
-(`crates/chat-stasher/src/activity.rs:2424-2713`,
+(`crates/chat-stasher/src/activity.rs:2510-2799`,
 `crates/chat-stasher/src/provenance.rs:22-55`). Two things about that are worth
 stating plainly. A working directory is a **path, not a repository**: it says
 where the harness ran, never which project or repository the work belonged to,
@@ -700,7 +700,7 @@ beside Claude Code's organization and account ids. The `<agent uuid>` the key en
 and the name the app's own roster gives that agent — is the agent the whole
 replica belongs to, recorded as the session's container
 (`crates/chat-stasher/src/grok_bot.rs:232-240`,
-`crates/chat-stasher/src/collect.rs:3869-3876`). A state key without an
+`crates/chat-stasher/src/collect.rs:3868-3875`). A state key without an
 `account.<ref>` segment states no tenancy, so none is recorded — never a
 placeholder — while the agent the key does name still arrives. The sealed
 replica rows did not gain a byte; what is new is that the two facts now also
@@ -710,7 +710,7 @@ paths and ids above.
 A DeepSeek Harness session states one fact of its own: the working
 directory its header frame opens with, measured on every session file this
 build has seen — a non-empty absolute path, and the only authoritative cwd the
-harness records (`crates/chat-stasher/src/activity.rs:2970-3001`). It lands on
+harness records (`crates/chat-stasher/src/activity.rs:3056-3087`). It lands on
 the session's row as its `cwd` under the same path rule as Claude Code's. The
 append records after the header carry no directory, and the lossy `<slug-of-cwd>`
 segment of the source path is forbidden by the registry's own notes, so a
@@ -726,13 +726,13 @@ core, and the index now reads what each half states plainly. The event records
 of that core — the message, reasoning and call records of both harnesses,
 measured on their installed builds — carry the session's working directory
 beside their payload, and it is recorded the way Claude Code's per-line
-directory is (`crates/chat-stasher/src/activity.rs:3065-3089`). A WorkBuddy
+directory is (`crates/chat-stasher/src/activity.rs:3151-3175`). A WorkBuddy
 session adds the store row the desktop app keeps a sealed copy of: beside the
 same directory, the `user_id` of the account the app scoped the row to — a
 namespace one account's many sessions share, the same reading Hermes Agent's
 gateway peer and Claude Code's organization id get — and the `project_id` the
 row can name, an opaque project key the harness recorded and a path can never
-replace (`crates/chat-stasher/src/activity.rs:3003-3063`). The row's `status`
+replace (`crates/chat-stasher/src/activity.rs:3089-3149`). The row's `status`
 column is deliberately not read: measured as `Pending` then `completed`, it is
 the state of a generation run, not a session lifecycle, and a soft-deleted row
 exports a bare tombstone that carries no row payload and no dimension at all
@@ -1354,7 +1354,7 @@ Retention on **your** machine is under your control:
 | Staged session increment maps (`<stage>/meta/<machine>/opencode-session-maps/`) | Retained across stage reclaims as durable baselines for record-increment sources, and pushed to repository backup snapshots under the stage root | Delete the stage directory you chose, or remove `<stage>/meta/<machine>/opencode-session-maps/` |
 | A directory you exported to | **Until you delete it.** `export --out` writes the selected sessions there decrypted, and nothing — not `push`, not `ingest` — moves them on (`crates/chat-stasher/src/main.rs:945-1049`). | Delete the directory you named. `--out` must be empty or absent unless `--force` is given, and the command deletes nothing, so nothing of yours is lost by pointing it at a directory you later remove. |
 | The optional full-text index | Until you run `chat-stasher index clear` or remove the OS cache directory. It stores indexed titles and user/assistant text in a local SQLite database. | Run `chat-stasher index clear --destination <name>` or use the explicit `--repo` used to select the index. |
-| Your archive repository | **Indefinitely, by design.** This is a backup tool: it exists so that history a platform deleted still survives. Grok CLI usage sidecars are retained as a separate shard linked by session id; the original `usage.json` bytes are kept intact, including each model's `modelUsage` object and all counters such as `inputTokens`, `cachedReadTokens`, `outputTokens`, `totalTokens`, and any additional fields the source contains (`crates/chat-stasher/src/scanner.rs:4675-4735`; `crates/chat-stasher/src/collect.rs:6284-6375`). The Grok CLI native transcript, `chat_history.jsonl`, is retained from every session directory on disk — including sessions the search store has no `session_docs` row for — with its typed records (system, user and assistant turns, tool calls and their results, and the `encrypted_content` reasoning ciphertext kept raw) sealed into the session's own body next to the legacy export line, so the raw archive keeps both observations while reading a session that renders native turns does not repeat the legacy plain-text summary (`crates/chat-stasher/src/scanner.rs:4737-4798`, `crates/chat-stasher/src/normalize/grok_cli.rs:24-66`). The CLI also reads local Codebuff / Freebuff sessions: from the harness's own config root (`~/.config/manicode/`, plus the `-dev` and `-staging` build channels, or wherever `FREEBUFF_CONFIG_DIR` points), the `chat-messages.json` transcript of every chat is sealed whole, byte for byte, as body tier — one full generation per pass that saw the file change — and beside it, when present, the `chat-meta.json` sidecar whose `firstPrompt` is a truncated copy of your typed text, so it is body tier too (`crates/chat-stasher/data/harness-registry-v1.json`; `crates/chat-stasher/src/collect.rs:6046-6209`, `:6217-6272`). Nothing else in a chat directory is read: the multi-megabyte run state, the debug log and half-written temp files are excluded by a two-file whitelist. A transcript that cannot be read whole and validated that pass is skipped — nothing is sealed for it, not partial bytes — and the only record it leaves is a bounded, content-free count (a registry root id, the session's directory-name identity, a byte size and a closed-enum reason) while the run reports exit code 3 so an incomplete scan cannot look complete (`crates/chat-stasher/src/codebuff.rs:59-115`; `crates/chat-stasher/src/main.rs`). Per-message times stay unknown (the harness's own display strings carry no date); when a chat's directory name itself states the session's start time, that instant is recorded with its source named and is never re-read out of the archive id (`crates/chat-stasher/src/codebuff.rs:37-39, 148-204`). | Delete the repository directory or remote bucket yourself. **There is no `delete` subcommand and no command that restores sessions into a harness's own directories in this version** — the subcommand list now includes `index` and has no restore command (`crates/chat-stasher/src/main.rs:283-2038`). Selective per-conversation deletion inside an archive is not implemented. |
+| Your archive repository | **Indefinitely, by design.** This is a backup tool: it exists so that history a platform deleted still survives. Grok CLI usage sidecars are retained as a separate shard linked by session id; the original `usage.json` bytes are kept intact, including each model's `modelUsage` object and all counters such as `inputTokens`, `cachedReadTokens`, `outputTokens`, `totalTokens`, and any additional fields the source contains (`crates/chat-stasher/src/scanner.rs:4675-4735`; `crates/chat-stasher/src/collect.rs:6283-6374`). The Grok CLI native transcript, `chat_history.jsonl`, is retained from every session directory on disk — including sessions the search store has no `session_docs` row for — with its typed records (system, user and assistant turns, tool calls and their results, and the `encrypted_content` reasoning ciphertext kept raw) sealed into the session's own body next to the legacy export line, so the raw archive keeps both observations while reading a session that renders native turns does not repeat the legacy plain-text summary (`crates/chat-stasher/src/scanner.rs:4737-4798`, `crates/chat-stasher/src/normalize/grok_cli.rs:24-66`). The CLI also reads local Codebuff / Freebuff sessions: from the harness's own config root (`~/.config/manicode/`, plus the `-dev` and `-staging` build channels, or wherever `FREEBUFF_CONFIG_DIR` points), the `chat-messages.json` transcript of every chat is sealed whole, byte for byte, as body tier — one full generation per pass that saw the file change — and beside it, when present, the `chat-meta.json` sidecar whose `firstPrompt` is a truncated copy of your typed text, so it is body tier too (`crates/chat-stasher/data/harness-registry-v1.json`; `crates/chat-stasher/src/collect.rs:6045-6208`, `:6216-6271`). Nothing else in a chat directory is read: the multi-megabyte run state, the debug log and half-written temp files are excluded by a two-file whitelist. A transcript that cannot be read whole and validated that pass is skipped — nothing is sealed for it, not partial bytes — and the only record it leaves is a bounded, content-free count (a registry root id, the session's directory-name identity, a byte size and a closed-enum reason) while the run reports exit code 3 so an incomplete scan cannot look complete (`crates/chat-stasher/src/codebuff.rs:59-115`; `crates/chat-stasher/src/main.rs`). Per-message times stay unknown (the harness's own display strings carry no date); when a chat's directory name itself states the session's start time, that instant is recorded with its source named and is never re-read out of the archive id (`crates/chat-stasher/src/codebuff.rs:37-39, 148-204`). | Delete the repository directory or remote bucket yourself. **There is no `delete` subcommand and no command that restores sessions into a harness's own directories in this version** — the subcommand list now includes `index` and has no restore command (`crates/chat-stasher/src/main.rs:283-2038`). Selective per-conversation deletion inside an archive is not implemented. |
 | A local mirror copy, if `[mirror]` is enabled | **Until you delete the directory.** A mirror is a second, complete copy of the mirrored destination's repository on this machine's own volume — ciphertext only, never decrypted, but it includes the destination's `keys/` directory, so the encrypted master key and the bytes it opens sit on the same disk (`crates/chat-stasher/src/mirror.rs:1-16`). The records a mirror keeps in the state directory carry ids, counts, times and the declared destination name only — no paths, and no raw error chains (`crates/chat-stasher/src/mirrorstate.rs:30-31`, `crates/chat-stasher/src/mirror.rs:48-50`, `:1958-1961`). | Delete the mirror's directory under the data directory (`mirror/<name>/`); nothing else depends on it and the next sync round refills it. Turning `[mirror]` off stops the copying and deletes nothing. |
 **Uninstalling the extension in one profile stops capture in that profile
 immediately** and removes that profile's local storage, which is where its outbox
