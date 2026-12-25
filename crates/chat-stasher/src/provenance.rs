@@ -183,97 +183,160 @@ pub fn append_scan_observation(
     body_shard_count: usize,
     body_sha256: &str,
 ) -> anyhow::Result<()> {
-    if is_empty(dimensions) {
-        return Ok(());
-    }
-    if !dimensions.is_valid() {
-        anyhow::bail!("provenance dimensions are malformed");
-    }
-    if body_shard_count == 0 {
-        return Ok(());
-    }
-    let path = observations_path(stage, machine);
-    let session_dir = crate::store::session_shard_dir(stage, machine, session_id);
-    let mut shard_entries = crate::store::sealed_shard_entries(&session_dir)?;
-    shard_entries.sort_by_key(|(sequence, _)| *sequence);
-    if shard_entries.len() != body_shard_count {
-        anyhow::bail!(
-            "provenance shard count does not match stage for `{}`",
-            crate::id::short_session_id(session_id)
-        );
-    }
-    if shard_entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-        anyhow::bail!("provenance shard sequences are not unique and ordered");
-    }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    for (_, shard_path) in &shard_entries {
-        let mut shard = fs::File::open(shard_path)?;
-        loop {
-            let count = shard.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-    }
-    let observed_sha256 = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    if observed_sha256 != body_sha256 {
-        anyhow::bail!(
-            "provenance body SHA-256 does not match stage for `{}`",
-            crate::id::short_session_id(session_id)
-        );
-    }
-    let body_shard_sequences: Vec<u64> = shard_entries
-        .iter()
-        .map(|(sequence, _)| *sequence)
-        .collect();
-    let parent = path.parent().expect("provenance path has parent");
-    fs::create_dir_all(parent)?;
-    let mut seen = BTreeSet::new();
-    match fs::File::open(&path) {
-        Ok(file) => {
-            for line in BufReader::new(file).lines() {
-                let line = line?;
-                let row: ProvenanceObservation = serde_json::from_str(&line)?;
-                seen.insert((
-                    row.session_id,
-                    serde_json::to_string(&row.dimensions)?,
-                    row.body_shard_count,
-                    row.body_sha256,
-                    row.body_shard_sequences,
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let dimensions_json = serde_json::to_string(dimensions)?;
-    if seen.contains(&(
-        session_id.to_string(),
-        dimensions_json.clone(),
+    ObservationIndex::default().append(
+        stage,
+        machine,
+        session_id,
+        dimensions,
         body_shard_count,
-        body_sha256.to_string(),
-        body_shard_sequences.clone(),
-    )) {
-        return Ok(());
+        body_sha256,
+    )
+}
+
+type ObservationKey = (String, String, usize, String, Vec<u64>);
+
+/// The facts one machine's observation file holds, kept by a writer with many
+/// sessions so that the file is not read whole for each. It is read again
+/// whenever its size or modification time is not what this index last saw.
+#[derive(Debug, Default)]
+pub struct ObservationIndex {
+    stamp: Option<(u64, std::time::SystemTime)>,
+    seen: BTreeSet<ObservationKey>,
+    #[cfg(test)]
+    pub(crate) loads: usize,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl ObservationIndex {
+    fn refresh(&mut self, path: &Path) -> anyhow::Result<()> {
+        let stamp = file_stamp(path);
+        if stamp.is_some() && stamp == self.stamp {
+            return Ok(());
+        }
+        self.stamp = None;
+        self.seen.clear();
+        match fs::File::open(path) {
+            Ok(file) => {
+                #[cfg(test)]
+                {
+                    self.loads += 1;
+                }
+                for line in BufReader::new(file).lines() {
+                    let line = line?;
+                    let row: ProvenanceObservation = serde_json::from_str(&line)?;
+                    self.seen.insert((
+                        row.session_id,
+                        serde_json::to_string(&row.dimensions)?,
+                        row.body_shard_count,
+                        row.body_sha256,
+                        row.body_shard_sequences,
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.stamp = stamp;
+        Ok(())
     }
-    let row = ProvenanceObservation {
-        session_id: session_id.to_string(),
-        dimensions: dimensions.clone(),
-        body_shard_count,
-        body_sha256: body_sha256.to_string(),
-        body_shard_sequences,
-    };
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    serde_json::to_writer(&mut file, &row)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(())
+
+    /// [`append_scan_observation`] against this index.
+    pub fn append(
+        &mut self,
+        stage: &Path,
+        machine: &str,
+        session_id: &str,
+        dimensions: &SessionProvenance,
+        body_shard_count: usize,
+        body_sha256: &str,
+    ) -> anyhow::Result<()> {
+        if is_empty(dimensions) {
+            return Ok(());
+        }
+        if !dimensions.is_valid() {
+            anyhow::bail!("provenance dimensions are malformed");
+        }
+        if body_shard_count == 0 {
+            return Ok(());
+        }
+        let path = observations_path(stage, machine);
+        let session_dir = crate::store::session_shard_dir(stage, machine, session_id);
+        let mut shard_entries = crate::store::sealed_shard_entries(&session_dir)?;
+        shard_entries.sort_by_key(|(sequence, _)| *sequence);
+        if shard_entries.len() != body_shard_count {
+            anyhow::bail!(
+                "provenance shard count does not match stage for `{}`",
+                crate::id::short_session_id(session_id)
+            );
+        }
+        if shard_entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            anyhow::bail!("provenance shard sequences are not unique and ordered");
+        }
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        for (_, shard_path) in &shard_entries {
+            let mut shard = fs::File::open(shard_path)?;
+            loop {
+                let count = shard.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+            }
+        }
+        let observed_sha256 = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        if observed_sha256 != body_sha256 {
+            anyhow::bail!(
+                "provenance body SHA-256 does not match stage for `{}`",
+                crate::id::short_session_id(session_id)
+            );
+        }
+        let body_shard_sequences: Vec<u64> = shard_entries
+            .iter()
+            .map(|(sequence, _)| *sequence)
+            .collect();
+        let parent = path.parent().expect("provenance path has parent");
+        fs::create_dir_all(parent)?;
+        self.refresh(&path)?;
+        let dimensions_json = serde_json::to_string(dimensions)?;
+        let key = (
+            session_id.to_string(),
+            dimensions_json,
+            body_shard_count,
+            body_sha256.to_string(),
+            body_shard_sequences.clone(),
+        );
+        if self.seen.contains(&key) {
+            return Ok(());
+        }
+        let row = ProvenanceObservation {
+            session_id: session_id.to_string(),
+            dimensions: dimensions.clone(),
+            body_shard_count,
+            body_sha256: body_sha256.to_string(),
+            body_shard_sequences,
+        };
+        let mut bytes = serde_json::to_vec(&row)?;
+        bytes.push(b'\n');
+        let before = file_stamp(&path).map(|(len, _)| len);
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        self.seen.insert(key);
+        // Kept only if the file grew by exactly this row; otherwise read again.
+        // reason: a file that did not exist had length zero
+        let expected = before.unwrap_or_default() + bytes.len() as u64;
+        self.stamp = file_stamp(&path).filter(|(len, _)| *len == expected);
+        Ok(())
+    }
 }
 
 /// Read all complete observations for one machine. A corrupt row is an error,

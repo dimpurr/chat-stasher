@@ -741,6 +741,7 @@ under its own heading below.
 
 #### Fixed
 
+- **Collect no longer re-reads the session-provenance file for every session.** The file grows with the number of sessions and was read and parsed once per scanned session, which dominated the collect pass on a large machine. A pass now reads it once and writes it once.
 - **A browser save no longer re-reads the whole stage.** The check that refuses two browsers, or two named profiles, under one extension install id read and parsed every sealed shard on each save, so its time and memory grew with the stage. It now keeps a small record per install id in the stage and scans once when there is none.
 - **Antigravity transcripts are archived in full** where `transcript_full.jsonl` exists; the short file is used only when the full one is absent.
 - **Antigravity tool calls show their arguments** instead of "no input recorded".

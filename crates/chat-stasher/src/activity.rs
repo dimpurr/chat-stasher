@@ -147,8 +147,9 @@ struct StoredSessionProvenance {
     provenance: SessionProvenance,
 }
 
-/// Record privacy-safe source-path provenance at collection time. The source
-/// path itself is reduced to a layout class and is never written.
+/// Record one session's source-path provenance and write it out. A caller with
+/// many sessions holds a [`SessionProvenanceBatch`] instead: the sidecar grows
+/// with the machine, so reading it once per session does not scale.
 pub fn record_session_provenance(
     stage: &std::path::Path,
     machine: &str,
@@ -156,61 +157,147 @@ pub fn record_session_provenance(
     source: crate::models::HarnessSource,
     source_path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    use std::path::Component;
+    let mut batch = SessionProvenanceBatch::new(stage, machine);
+    batch.record(session_id, source, source_path)?;
+    batch.flush()
+}
 
-    let components: Vec<String> = source_path
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    let subagents = (source == crate::models::HarnessSource::ClaudeCode)
-        .then(|| components.iter().position(|part| part == "subagents"))
-        .flatten();
-    let provenance = SessionProvenance {
-        source_path_class: if subagents.is_some() {
-            "subagents"
-        } else {
-            "main"
+/// The provenance sidecar as one pass holds it: read at the first session,
+/// compared in memory, and written by [`Self::flush`] only when a row changed.
+///
+/// Rows not yet flushed are lost if the process is killed. A pass records every
+/// session it reads, changed or not, so the next one records them again; only a
+/// source deleted in between stays without its row.
+///
+/// Dropping the batch flushes what is left, so that a pass leaving on an error
+/// keeps what it had already learned.
+#[derive(Debug)]
+pub struct SessionProvenanceBatch {
+    stage: std::path::PathBuf,
+    machine: String,
+    /// `None` until the first record.
+    rows: Option<std::collections::BTreeMap<String, SessionProvenance>>,
+    pending: std::collections::BTreeMap<String, SessionProvenance>,
+}
+
+impl SessionProvenanceBatch {
+    pub fn new(stage: &std::path::Path, machine: &str) -> Self {
+        Self {
+            stage: stage.to_path_buf(),
+            machine: machine.to_string(),
+            rows: None,
+            pending: std::collections::BTreeMap::new(),
         }
-        .to_string(),
-        parent_session_ref: subagents
-            .and_then(|index| index.checked_sub(1))
-            .and_then(|index| components.get(index).cloned()),
-    };
+    }
 
-    let path = stage
+    /// Note privacy-safe source-path provenance at collection time. The source
+    /// path itself is reduced to a layout class and is never written.
+    pub fn record(
+        &mut self,
+        session_id: &str,
+        source: crate::models::HarnessSource,
+        source_path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        use std::path::Component;
+
+        let components: Vec<String> = source_path
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let subagents = (source == crate::models::HarnessSource::ClaudeCode)
+            .then(|| components.iter().position(|part| part == "subagents"))
+            .flatten();
+        let provenance = SessionProvenance {
+            source_path_class: if subagents.is_some() {
+                "subagents"
+            } else {
+                "main"
+            }
+            .to_string(),
+            parent_session_ref: subagents
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| components.get(index).cloned()),
+        };
+
+        let rows = match &mut self.rows {
+            Some(rows) => rows,
+            unread => unread.insert(load_session_provenance(&self.stage, &self.machine)?),
+        };
+        if rows.get(session_id) != Some(&provenance) {
+            rows.insert(session_id.to_string(), provenance.clone());
+            self.pending.insert(session_id.to_string(), provenance);
+        }
+        Ok(())
+    }
+
+    /// Publish the changed rows. The sidecar is read again under the stage
+    /// write lock and the changes are laid over it, so that another writer of
+    /// this stage does not lose the rows it added since this batch read it.
+    pub fn flush(&mut self) -> anyhow::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let path = session_provenance_path(&self.stage, &self.machine);
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("session provenance path has no parent"))?;
+        std::fs::create_dir_all(parent)?;
+        let _lock = crate::inbox::lock_stage(&self.stage)?;
+        let mut rows = load_session_provenance(&self.stage, &self.machine)?;
+        let mut changed = false;
+        for (id, provenance) in &self.pending {
+            if rows.get(id) != Some(provenance) {
+                rows.insert(id.clone(), provenance.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            let mut body = String::new();
+            for (session_id, provenance) in rows {
+                let row = StoredSessionProvenance {
+                    session_id,
+                    provenance,
+                };
+                body.push_str(&serde_json::to_string(&row)?);
+                body.push('\n');
+            }
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".session-provenance-")
+                .tempfile_in(parent)?;
+            use std::io::Write;
+            tmp.write_all(body.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&path)
+                .map_err(|error| anyhow::anyhow!("publish session provenance: {}", error.error))?;
+        }
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+impl Drop for SessionProvenanceBatch {
+    fn drop(&mut self) {
+        if let Err(error) = self.flush() {
+            eprintln!("[collect] session provenance was not saved: {error:#}");
+        }
+    }
+}
+
+fn session_provenance_path(stage: &std::path::Path, machine: &str) -> std::path::PathBuf {
+    stage
         .join("meta")
         .join(machine)
-        .join("session-provenance-v1.jsonl");
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("session provenance path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let mut rows = load_session_provenance(stage, machine)?;
-    if rows.get(session_id) == Some(&provenance) {
-        return Ok(());
-    }
-    rows.insert(session_id.to_string(), provenance);
-    let mut body = String::new();
-    for (id, provenance) in rows {
-        let row = StoredSessionProvenance {
-            session_id: id,
-            provenance,
-        };
-        body.push_str(&serde_json::to_string(&row)?);
-        body.push('\n');
-    }
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".session-provenance-")
-        .tempfile_in(parent)?;
-    use std::io::Write;
-    tmp.write_all(body.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path)
-        .map_err(|error| anyhow::anyhow!("publish session provenance: {}", error.error))?;
-    Ok(())
+        .join("session-provenance-v1.jsonl")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Reads of the provenance sidecar on this thread.
+    pub(crate) static SESSION_PROVENANCE_LOADS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Read the collection-time provenance sidecar. Missing is the legacy state;
@@ -219,10 +306,9 @@ pub fn load_session_provenance(
     stage: &std::path::Path,
     machine: &str,
 ) -> anyhow::Result<std::collections::BTreeMap<String, SessionProvenance>> {
-    let path = stage
-        .join("meta")
-        .join(machine)
-        .join("session-provenance-v1.jsonl");
+    #[cfg(test)]
+    SESSION_PROVENANCE_LOADS.with(|loads| loads.set(loads.get() + 1));
+    let path = session_provenance_path(stage, machine);
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

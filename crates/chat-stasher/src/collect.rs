@@ -2536,6 +2536,8 @@ pub fn collect_scan_report_with_relocation(
         report,
         debts,
         hash_cache,
+        provenance_rows: crate::activity::SessionProvenanceBatch::new(stage, machine),
+        observations: Default::default(),
         probe: OpenCodeProber::default(),
         debts_dirty: false,
         opencode_full_sweep,
@@ -2839,6 +2841,10 @@ struct PassCollector<'a> {
     debts: BTreeMap<String, DebtEntry>,
     /// W1083 (C): the pass's shared hash cache (see its construction).
     hash_cache: HashCache,
+    /// The pass's session-provenance rows, written once (`flush_durables`).
+    provenance_rows: crate::activity::SessionProvenanceBatch,
+    /// What the scan-observation file already holds, read once per pass.
+    observations: crate::provenance::ObservationIndex,
     /// W1083 (ISSUE-008 ②-b): the pass's reusable opencode probe connection.
     probe: OpenCodeProber,
     /// W1083: set by any debt change this pass; the ledger is written once,
@@ -2876,6 +2882,9 @@ impl<'a> PassCollector<'a> {
     /// cache write is a pure optimization whose failure is reported on the
     /// report and never fails the pass.
     fn flush_durables(&mut self) -> anyhow::Result<()> {
+        // Before the ledger, and reported after it: a failure here must not
+        // also cost the cursors this pass established.
+        let provenance_saved = self.provenance_rows.flush();
         if self.debts_dirty {
             let debts = std::mem::take(&mut self.debts);
             let saved = save_state(self.state_path, self.state, self.destination_id, &debts);
@@ -2895,7 +2904,7 @@ impl<'a> PassCollector<'a> {
                     None => "other".to_string(),
                 });
         }
-        Ok(())
+        provenance_saved.context("record source-path provenance")
     }
 
     /// Collect one record, folding the whole read into the report. `Failed`
@@ -3098,19 +3107,14 @@ impl<'a> PassCollector<'a> {
         );
         match read {
             Ok(ReadOutcome::Processed(processed)) => {
-                crate::activity::record_session_provenance(
-                    stage,
-                    machine,
-                    &record.id,
-                    record.source,
-                    &record.absolute_path,
-                )
-                .with_context(|| {
-                    format!(
-                        "record source-path provenance for {}",
-                        crate::id::short_session_id(&record.id)
-                    )
-                })?;
+                self.provenance_rows
+                    .record(&record.id, record.source, &record.absolute_path)
+                    .with_context(|| {
+                        format!(
+                            "record source-path provenance for {}",
+                            crate::id::short_session_id(&record.id)
+                        )
+                    })?;
                 let outcome = processed.outcome;
                 // W286: a session is "changed" exactly when this pass handed
                 // new content to the archive — a sealed shard — or had to
@@ -3207,7 +3211,7 @@ impl<'a> PassCollector<'a> {
                 }
                 if !record.provenance.is_empty() {
                     let body = stage_shard_fact(stage, machine, &record.id, &mut self.hash_cache)?;
-                    crate::provenance::append_scan_observation(
+                    self.observations.append(
                         stage,
                         machine,
                         &record.id,
@@ -3382,17 +3386,12 @@ impl<'a> PassCollector<'a> {
             self.debts_dirty = true;
         }
 
-        crate::activity::record_session_provenance(
-            self.stage,
-            self.machine,
-            &record.id,
-            record.source,
-            &record.absolute_path,
-        )?;
+        self.provenance_rows
+            .record(&record.id, record.source, &record.absolute_path)?;
         if !record.provenance.is_empty() {
             let body =
                 stage_shard_fact(self.stage, self.machine, &record.id, &mut self.hash_cache)?;
-            crate::provenance::append_scan_observation(
+            self.observations.append(
                 self.stage,
                 self.machine,
                 &record.id,
@@ -7483,6 +7482,7 @@ pub fn import_grok_bot_backups(
         load_local_manifest_facts(stage, machine)
     };
 
+    let mut provenance_rows = crate::activity::SessionProvenanceBatch::new(stage, machine);
     // Which sessions need the destination's own archive to prove a stored
     // debt, resolved once for the whole pass (see `DestinationView::facts`).
     // W1083: a one-shot import leg has no pass cache; the reads this pass
@@ -7640,9 +7640,7 @@ pub fn import_grok_bot_backups(
                 // Still ensure the session's provenance row exists — the
                 // idempotent no-op a live pass over an unchanged session
                 // performs; it writes only when the row is absent.
-                crate::activity::record_session_provenance(
-                    stage,
-                    machine,
+                provenance_rows.record(
                     &item.session_id,
                     crate::models::HarnessSource::GrokBot,
                     &item.source_path,
@@ -7698,15 +7696,15 @@ pub fn import_grok_bot_backups(
                 debts.insert(key, entry);
                 save_state(&state_path, &state, &destination_id, &debts)?;
             }
-            crate::activity::record_session_provenance(
-                stage,
-                machine,
+            provenance_rows.record(
                 &item.session_id,
                 crate::models::HarnessSource::GrokBot,
                 &item.source_path,
             )?;
         }
     }
+
+    provenance_rows.flush()?;
 
     let sessions: Vec<GrokBotImportSession> = accounts
         .into_iter()
@@ -8193,6 +8191,10 @@ pub(crate) mod tests_support {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "collect_provenance_batch_tests.rs"]
+mod provenance_batch_tests;
 
 #[cfg(test)]
 #[path = "collect_reclaim_race_tests.rs"]
