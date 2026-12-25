@@ -1071,6 +1071,7 @@ under its own heading below.
 
 #### Added
 
+- **A Dot's room files, activity topics and scheduled tasks are archived (experimental).** Room files up to 8 MiB are now stored with their bytes, and topics and tasks with their text and prompts. Call audio is not stored, and attachments of ordinary conversations still are not. The download link of a file stays in the page and is never stored. They are fetched only when messages and transcripts have nothing due. Not yet run against the live site.
 - **Transcripts of a Dot's voice calls are archived (experimental).** What was said enters the archive as text; audio does not. A transcript the site never gives is counted as not available. Not yet fetched from the live site in a recorded check.
 - **ChatGPT Dots are archived (experimental).** While history backfill is switched on, a job of its own reads the account's Dot rooms with GET requests, whatever state the history ledgers are in: new messages at most hourly, the whole room again weekly, only new or changed messages delivered. The popup and the status report say how far it got. One Dot was archived from the live site on 2026-12-24 and matched in the archive.
 
