@@ -924,7 +924,7 @@ pub fn analyze_session(harness: &str, lines: &[&str]) -> TimeAnalysis {
     // are those of the folded messages, not of the archived lines.
     if harness == "chatgpt" {
         if let Some(session) = crate::normalize::dot::fold(lines.iter().copied()) {
-            if session.deliveries + session.call_records > 0 {
+            if session.deliveries + session.call_records + session.asset_records > 0 {
                 return dot_analysis(&session, titles.resolve());
             }
         }
@@ -999,6 +999,10 @@ pub fn analyze_session(harness: &str, lines: &[&str]) -> TimeAnalysis {
     }
 }
 
+/// Why a body that holds only a Dot's topics, tasks or files has no span.
+const DOT_ASSETS_ONLY_WHY: &str =
+    "these records of a Dot hold topics, scheduled tasks or files and no message";
+
 /// The analysis of a Dot: its current messages, plus one count for each line or
 /// record that could not be read, so a damaged session is never an empty one.
 fn dot_analysis(session: &crate::normalize::dot::DotSession, title: SessionTitle) -> TimeAnalysis {
@@ -1022,6 +1026,10 @@ fn dot_analysis(session: &crate::normalize::dot::DotSession, title: SessionTitle
     let unread = session.unrendered + session.unrecognized;
     let line_count = (session.messages.len() - orphans + unread) as u64;
     let time_source = match stamps.first {
+        // Never "no conversation content": a topic or a file is content.
+        _ if line_count == 0 && orphans == 0 && session.asset_records > 0 => TimeSource::Unknown {
+            why: DOT_ASSETS_ONLY_WHY.to_string(),
+        },
         _ if line_count == 0 && orphans == 0 => TimeSource::NoConversationContent,
         Some(_) if unread + untimed == 0 => TimeSource::Messages { exact: true },
         Some(_) => TimeSource::PartialRange {
@@ -3625,6 +3633,10 @@ fn join_time_source(harness: &str, earlier: &TimeSource, tail: &TimeSource) -> T
     use TimeSource as T;
     match (earlier, tail) {
         (T::NoConversationContent, other) | (other, T::NoConversationContent) => other.clone(),
+        // A part that is only a Dot's assets says nothing about the times.
+        (T::Unknown { why }, other) | (other, T::Unknown { why }) if why == DOT_ASSETS_ONLY_WHY => {
+            other.clone()
+        }
         (partial @ T::PartialRange { .. }, _) | (_, partial @ T::PartialRange { .. }) => {
             partial.clone()
         }

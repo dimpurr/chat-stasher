@@ -21,6 +21,7 @@ under its own heading below.
 
 #### Added
 
+- **A Dot's topics, scheduled tasks and room files are shown** when the archive holds them, and search finds topic and task text.
 - **Kilo is a source.** Its database is read by the opencode reader under the id `kilo`; Kilo's own extra tables are not collected.
 - **A second Codex home can be declared** in `[harness_extra_roots]`, and its sessions are collected beside the default home's.
 - **ChatGPT Dots read as one conversation.** An archived Dot room is shown, searched and counted as one conversation: the current copy of each message in timestamp order, deleted messages left out (every copy stays in the archive), and "Speaker unknown" where the sender could not be told. Experimental.

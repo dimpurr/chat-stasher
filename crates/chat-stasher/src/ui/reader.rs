@@ -125,7 +125,7 @@ fn page_reader(
             );
         }
     }
-    if conversation.message_total == 0 {
+    if conversation.message_total == 0 && total == 0 {
         // "No conversation content" (ADR-035) is a claim about the archive: the
         // session holds nothing to place in time. A body that does have lines,
         // none of which this reader could turn into a message, is the other
@@ -151,12 +151,18 @@ fn page_reader(
         ));
         out.push_str(&reader_nav(s, token, start, width, total));
     } else {
-        out.push_str(&format!(
-            "<p class=sub>Showing messages {}–{} of {}.</p>\n",
-            start.saturating_add(1),
-            end,
-            conversation.message_total
-        ));
+        // A Dot's topics, tasks and unattached files are shown among the
+        // messages and are not counted as messages.
+        let shown = if total == conversation.message_total {
+            format!("messages {}–{end} of {total}", start.saturating_add(1))
+        } else {
+            format!(
+                "entries {}–{end} of {total} ({} of them messages)",
+                start.saturating_add(1),
+                conversation.message_total
+            )
+        };
+        out.push_str(&format!("<p class=sub>Showing {shown}.</p>\n"));
         let raw_href = format!("/content?i={}&token={}", s.index, percent_encode(token));
         for (index, message) in conversation.messages[start..end].iter().enumerate() {
             out.push_str(&render_message(start + index, message, &raw_href));

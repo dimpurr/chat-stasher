@@ -567,7 +567,7 @@ different facts and stay different. A later observation may add a **supplement**
 beside that record: the project a source reported, the source's name, and the
 time it was observed; it never replaces what the capture recorded, so the archive
 shows both what was known then and what was learned afterwards
-(`contracts/inbox.schema.json:194-206`; `crates/chat-stasher/src/activity.rs:3729-3778`). A project name is a label from
+(`contracts/inbox.schema.json:194-206`; `crates/chat-stasher/src/activity.rs:3741-3790`). A project name is a label from
 the platform rather than conversation text, but it is still **yours** and still
 plaintext: it sits in the bundle, in the staged shards and in the activity index
 beside everything else this section describes. A page cannot author either field
@@ -621,7 +621,7 @@ which is a different fact from where the archive found them. A Claude Code
 transcript names the working directory it ran in and the organization that
 authored it — the account, where there is no organization — and both land on the
 session's row beside the collection-time provenance
-(`crates/chat-stasher/src/activity.rs:2416-2705`,
+(`crates/chat-stasher/src/activity.rs:2424-2713`,
 `crates/chat-stasher/src/provenance.rs:22-55`). Two things about that are worth
 stating plainly. A working directory is a **path, not a repository**: it says
 where the harness ran, never which project or repository the work belonged to,
@@ -710,7 +710,7 @@ paths and ids above.
 A DeepSeek Harness session states one fact of its own: the working
 directory its header frame opens with, measured on every session file this
 build has seen — a non-empty absolute path, and the only authoritative cwd the
-harness records (`crates/chat-stasher/src/activity.rs:2962-2993`). It lands on
+harness records (`crates/chat-stasher/src/activity.rs:2970-3001`). It lands on
 the session's row as its `cwd` under the same path rule as Claude Code's. The
 append records after the header carry no directory, and the lossy `<slug-of-cwd>`
 segment of the source path is forbidden by the registry's own notes, so a
@@ -726,13 +726,13 @@ core, and the index now reads what each half states plainly. The event records
 of that core — the message, reasoning and call records of both harnesses,
 measured on their installed builds — carry the session's working directory
 beside their payload, and it is recorded the way Claude Code's per-line
-directory is (`crates/chat-stasher/src/activity.rs:3057-3081`). A WorkBuddy
+directory is (`crates/chat-stasher/src/activity.rs:3065-3089`). A WorkBuddy
 session adds the store row the desktop app keeps a sealed copy of: beside the
 same directory, the `user_id` of the account the app scoped the row to — a
 namespace one account's many sessions share, the same reading Hermes Agent's
 gateway peer and Claude Code's organization id get — and the `project_id` the
 row can name, an opaque project key the harness recorded and a path can never
-replace (`crates/chat-stasher/src/activity.rs:2995-3055`). The row's `status`
+replace (`crates/chat-stasher/src/activity.rs:3003-3063`). The row's `status`
 column is deliberately not read: measured as `Pending` then `completed`, it is
 the state of a generation run, not a session lifecycle, and a soft-deleted row
 exports a bare tombstone that carries no row payload and no dimension at all
