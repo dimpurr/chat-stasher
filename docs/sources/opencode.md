@@ -6,7 +6,7 @@
 | Id | `opencode` |
 | Surface | cli |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-09-25: the whole real store was exported into shards in one measured pass (git 1595419, git a908a00) and real sessions read back and rendered from the real archive (git 41db2bf) |
+| Last verified end to end | needs re-check (2026-09-25): the whole real store was exported into shards in one measured pass (git 1595419, git a908a00) and real sessions read back and rendered from the real archive (git 41db2bf) |
 
 | OS | Session path template | Format | Confidence | Status |
 |---|---|---|---|---|

@@ -6,7 +6,7 @@
 | Id | `gemini-cli` |
 | Surface | cli |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-09-25: the archived bytes of every real session were read back through the real binary and the on-disk document shape pinned (git 58233aa, git 41db2bf) |
+| Last verified end to end | needs re-check (2026-09-25): the archived bytes of every real session were read back through the real binary and the on-disk document shape pinned (git 58233aa, git 41db2bf) |
 
 | OS | Session path template | Format | Confidence | Status |
 |---|---|---|---|---|

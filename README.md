@@ -165,15 +165,15 @@ These tables are generated from the registry that ships inside the CLI and from 
 
 | Surface | Platform | Status | Last verified |
 |---|---|---|---|
-| Local | Claude Code | verified end-to-end | 2026-09-25 |
-| Local | OpenAI Codex CLI | verified end-to-end | 2026-09-25 |
-| Local | Gemini CLI | verified end-to-end | 2026-09-25 |
+| Local | Claude Code | verified end-to-end | needs re-check (2026-09-25) |
+| Local | OpenAI Codex CLI | verified end-to-end | needs re-check (2026-09-25) |
+| Local | Gemini CLI | verified end-to-end | needs re-check (2026-09-25) |
 | Local | Google Antigravity | verified end-to-end | 2026-10-03 |
-| Local | opencode | verified end-to-end | 2026-09-25 |
+| Local | opencode | verified end-to-end | needs re-check (2026-09-25) |
 | Local | Kilo | supported | - |
 | Agent platform | OpenClaw | supported | - |
 | Agent platform | Hermes Agent | verified end-to-end | 2026-10-06 |
-| Local | Cursor | verified end-to-end | 2026-09-25 |
+| Local | Cursor | verified end-to-end | needs re-check (2026-09-25) |
 | Agent platform | Grok Bot (desktop) | verified end-to-end | 2026-10-13 |
 | Local | Grok (xAI CLI) | verified end-to-end | 2026-10-03 |
 | Local | GitHub Copilot CLI | verified end-to-end | 2026-10-06 |

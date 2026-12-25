@@ -6,7 +6,7 @@
 | Id | `claude-code` |
 | Surface | cli, desktop app (Cowork) |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-09-25: real sessions read back and rendered from the real archive on a real machine (git 41db2bf); the founding pass sealed 91 real sessions and matched the read-back hash (git 52c2e00) |
+| Last verified end to end | needs re-check (2026-09-25): real sessions read back and rendered from the real archive on a real machine (git 41db2bf); the founding pass sealed 91 real sessions and matched the read-back hash (git 52c2e00) |
 
 | Source root | OS | Session path template | Format | Confidence | Status |
 |---|---|---|---|---|---|

@@ -8,15 +8,15 @@ One page per source chat-stasher can archive: what it is, what we collect from i
 
 | Page | Surface | Status | Last verified |
 |---|---|---|---|
-| [Claude Code](claude-code.md) | cli, desktop app (Cowork) | verified end-to-end | 2026-09-25 |
-| [OpenAI Codex CLI](codex.md) | cli | verified end-to-end | 2026-09-25 |
-| [Gemini CLI](gemini-cli.md) | cli | verified end-to-end | 2026-09-25 |
+| [Claude Code](claude-code.md) | cli, desktop app (Cowork) | verified end-to-end | needs re-check (2026-09-25) |
+| [OpenAI Codex CLI](codex.md) | cli | verified end-to-end | needs re-check (2026-09-25) |
+| [Gemini CLI](gemini-cli.md) | cli | verified end-to-end | needs re-check (2026-09-25) |
 | [Google Antigravity](google-antigravity.md) | cli, ide, desktop app | verified end-to-end | 2026-10-03 (macOS) |
-| [opencode](opencode.md) | cli | verified end-to-end | 2026-09-25 |
+| [opencode](opencode.md) | cli | verified end-to-end | needs re-check (2026-09-25) |
 | [Kilo](kilo.md) | cli | supported | not yet verified end to end |
 | [OpenClaw](openclaw.md) | cli | supported | not yet verified end to end |
 | [Hermes Agent](hermes-agent.md) | cli | verified end-to-end | 2026-10-06 (macOS) |
-| [Cursor](cursor.md) | ide | verified end-to-end | 2026-09-25 |
+| [Cursor](cursor.md) | ide | verified end-to-end | needs re-check (2026-09-25) |
 | [Grok Bot (desktop)](grok-bot.md) | desktop app | verified end-to-end | 2026-10-13 (macOS) |
 | [Grok (xAI CLI)](grok.md) | cli | verified end-to-end | 2026-10-03 (macOS) |
 | [GitHub Copilot CLI](github-copilot-cli.md) | cli | verified end-to-end | 2026-10-06 (macOS) |

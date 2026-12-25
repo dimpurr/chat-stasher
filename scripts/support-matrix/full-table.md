@@ -100,15 +100,15 @@
 
 | Surface | Tool or platform | Last verified | Dev priority | Known issue |
 |---|---|---|---|---|
-| Local | Claude Code | 2026-09-25 | high | on Windows the long-path directory hash is case-sensitive, so sessions can seem to disappear; the drive-letter and backslash sanitization of short paths is still unmeasured |
-| Local | OpenAI Codex CLI | 2026-09-25 | normal | - |
-| Local | Gemini CLI | 2026-09-25 | normal | the tool's own 30-day cleanup can delete chats in the source before a first archive runs; archive often |
+| Local | Claude Code | needs re-check (2026-09-25) | high | on Windows the long-path directory hash is case-sensitive, so sessions can seem to disappear; the drive-letter and backslash sanitization of short paths is still unmeasured |
+| Local | OpenAI Codex CLI | needs re-check (2026-09-25) | normal | - |
+| Local | Gemini CLI | needs re-check (2026-09-25) | normal | the tool's own 30-day cleanup can delete chats in the source before a first archive runs; archive often |
 | Local | Google Antigravity | 2026-10-03 | normal | - |
-| Local | opencode | 2026-09-25 | normal | incremental per-record writes ship 2026-10-23; the one-day real-session write-amplification gate is still pending |
+| Local | opencode | needs re-check (2026-09-25) | normal | incremental per-record writes ship 2026-10-23; the one-day real-session write-amplification gate is still pending |
 | Local | Kilo | - | normal | - |
 | Agent platform | OpenClaw | - | normal | Cold transcript matching rules are documented in docs-dev/openclaw-scanner.md. |
 | Agent platform | Hermes Agent | 2026-10-06 | normal | - |
-| Local | Cursor | 2026-09-25 | normal | - |
+| Local | Cursor | needs re-check (2026-09-25) | normal | - |
 | Agent platform | Grok Bot (desktop) | 2026-10-13 | low | local transcript replicas are partial and can contain sequence gaps; the archive does not claim completeness |
 | Local | Grok (xAI CLI) | 2026-10-03 | low | the session_docs row preserves plain text and title but not speaker roles, turn boundaries, or per-message timestamps; the reader labels the speaker unknown and uses the session update time |
 | Local | GitHub Copilot CLI | 2026-10-06 | low | reader exports session-store.db (sessions+turns) per session; the reader has not been exercised against a real store (its schema comes from the v1.0.80 build artifacts, and the 2026-10-06 end-to-end run predates it), so conversation time is not claimed, and the per-session events.jsonl below session-state/ (turn-level cwd, event timestamps) is not read because its on-disk layout is unmeasured |

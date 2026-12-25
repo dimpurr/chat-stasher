@@ -6,7 +6,7 @@
 | Id | `cursor` |
 | Surface | ide |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-09-25: all real sessions of this store are held by the real archive and read back and rendered by the reader (git 41db2bf) |
+| Last verified end to end | needs re-check (2026-09-25): all real sessions of this store are held by the real archive and read back and rendered by the reader (git 41db2bf) |
 
 | OS | Session path template | Format | Confidence | Status |
 |---|---|---|---|---|
