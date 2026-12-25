@@ -152,10 +152,21 @@ export interface HttpResponse {
  * top-level keys are all closed sets, declared in lib/backfill/enumerate.ts and
  * enforced in lib/backfill/tab-port.ts.
  */
+/** A room file as the page side answered it (lib/backfill/tab-port.ts); `text` is always empty. */
+export type DotFileResponse = HttpResponse & {
+  file?: import('./dot').DotFileBytes;
+  /** The bytes were asked for: one more request. */
+  downloaded?: true;
+  /** The metadata answer was a check meant for a person. */
+  challenge?: true;
+};
+
 export type HttpPort = ((url: string, init?: BackfillRequestInit) => Promise<HttpResponse>) & {
   chatgptWorkspace?: () => Promise<import('./chatgpt-workspace').ChatGptWorkspaceResolution>;
   chatgptAccountIdentity?: () => Promise<AccountIdentity | null>;
   claudeAccountIdentity?: (captureUrl: string) => Promise<ClaudeAccountReading>;
+  /** The Dot file operation: metadata and bytes in one, without the link ever leaving the page. */
+  dotFile?: (url: string) => Promise<DotFileResponse>;
   /** Present once the port obeys the platform's stop (lib/backfill/site-stop.ts). */
   site?: SiteGuard;
 };

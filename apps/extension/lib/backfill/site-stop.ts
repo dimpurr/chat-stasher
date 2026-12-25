@@ -82,6 +82,11 @@ export async function siteStop(store: BackfillStore | null | undefined, platform
   return store ? stopOf(await load(store, platform), now) : null;
 }
 
+/** Anything held since the last success: a fault, a stop or a probe. */
+export async function siteTroubled(store: BackfillStore, platform: string): Promise<boolean> {
+  return await load(store, platform) !== null;
+}
+
 /**
  * Ask before sending. After a stop has run out, the first asker is the probe: the
  * others are held until its outcome is known.
@@ -213,19 +218,21 @@ export function guardSite(port: HttpPort, store: BackfillStore, platform: string
   if (port.site) return port;
   /** What was held before the last success, so that `bad` can undo it. */
   let undo: { before: Stored } | null = null;
-  const guarded: HttpPort = async (url, init) => {
+  const through = async <T extends HttpResponse>(
+    send: () => Promise<T>, judge: (res: T) => SiteVerdict,
+  ): Promise<T> => {
     undo = null;
     const claim = await claimSite(store, platform, now());
     if (claim.stop) throw new SiteStopped(claim.stop);
-    let res: HttpResponse;
+    let res: T;
     try {
-      res = init === undefined ? await port(url) : await port(url, init);
+      res = await send();
     } catch (error) {
       if (neverSent((error as Error).message)) await releaseSite(store, platform, claim.before);
       else await siteFailed(store, platform, { kind: 'failure' }, now());
       throw error;
     }
-    const verdict = judgeAnswer(url, res.status, res.text, res.retryAfter);
+    const verdict = judge(res);
     if (verdict.kind === 'ok') {
       await siteSucceeded(store, platform);
       undo = { before: claim.before };
@@ -239,6 +246,20 @@ export function guardSite(port: HttpPort, store: BackfillStore, platform: string
     }
     return res;
   };
+  const guarded: HttpPort = (url, init) => through(
+    () => (init === undefined ? port(url) : port(url, init)),
+    (res) => judgeAnswer(url, res.status, res.text, res.retryAfter),
+  );
+  if (port.dotFile) {
+    guarded.dotFile = (url) => through(() => port.dotFile!(url), (res) => {
+      if (res.challenge) return { kind: 'person' };
+      // The bytes come from another host: a failure there is a failure all the same.
+      if (res.file?.kind === 'failed' && res.file.status !== 404) {
+        return res.file.status === 429 ? { kind: 'rate' } : { kind: 'failure' };
+      }
+      return judgeAnswer(url, res.status, res.text, res.retryAfter);
+    });
+  }
   guarded.site = {
     stopped: async () => (await siteStop(store, platform, now())) !== null,
     bad: async () => {

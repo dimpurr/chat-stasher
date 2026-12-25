@@ -1239,12 +1239,19 @@ function callLine(calls: DotSummary['calls']): string {
     + (paused === null ? '' : t('progress.dotPaused', { reason: paused }));
 }
 
+function assetLine(assets: DotSummary['assets']): string {
+  if (!assets) return '';
+  const { stored, waiting, unavailable, paused } = assets;
+  return t('progress.dotAssets', { stored, waiting, unavailable })
+    + (paused === null ? '' : t('progress.dotPaused', { reason: paused }));
+}
+
 function dotLine(model: PopupModel): string {
   if (!model.dot) return '';
   const { captured, pending, paused } = model.dot;
   return t('progress.dot', { captured, pending })
     + (paused === null ? '' : t('progress.dotPaused', { reason: paused }))
-    + callLine(model.dot.calls);
+    + callLine(model.dot.calls) + assetLine(model.dot.assets);
 }
 
 function progressLine(model: PopupModel): string {

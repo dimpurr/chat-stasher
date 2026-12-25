@@ -75,7 +75,7 @@ import {
   tickBlockReason,
   type TickResult,
 } from '../lib/backfill/schedule';
-import { markScopeRetried, recordBackfillHalt, type AccountObservation, type BackfillOptions, type HttpPort } from '../lib/backfill/engine';
+import { markScopeRetried, recordBackfillHalt, type AccountObservation, type BackfillOptions, type HttpPort, type HttpResponse } from '../lib/backfill/engine';
 import { openLedger, unreadableStateRefusal, type LedgerRefusal } from '../lib/backfill/ledger';
 import {
   armBackfillTick,
@@ -113,7 +113,7 @@ import { daySlowPlan, daySlowTriggeredBy, isPlatformDaySlowed, recordPlatformRat
 import { bakedBuildStamp, runningBuildId } from '../lib/extension-build';
 import { isClaudeOrgId, orgFromRequestUrl, type OrgResolution } from '../lib/backfill/claude-org';
 import { isFingerprintedChatGptScope, chatGptUnresolvedScope, chatGptWorkspaceScope, fingerprintedChatGptScope, isChatGptFingerprint, isChatGptScope, isDefaultChatGptScope, isUnresolvedChatGptScope } from '../lib/backfill/chatgpt-workspace';
-import { dotStatusRows } from '../lib/backfill/dot';
+import { dotStatusRows, isDotAssetPath } from '../lib/backfill/dot';
 import { systemClock } from '../lib/backfill/pace';
 import { runDotJob } from '../lib/backfill/dot-run';
 import {
@@ -1155,7 +1155,8 @@ async function coordinatedTick(
   // The stop sits innermost, around the one call that reaches the site.
   const store = browserLocalStore();
   const guarded = store ? guardSite(http, store, platform, tickNow) : http;
-  const coordinatedHttp: HttpPort = async (url, init) => {
+  /** One request to the site, under the lease, whatever kind of answer it has. */
+  const coordinated = async <T extends HttpResponse>(url: string, send: () => Promise<T>): Promise<T> => {
     if (workspaceScoped && http.chatgptWorkspace) {
       const workspace = await http.chatgptWorkspace();
       if (!workspace.ok || workspace.observed !== true) {
@@ -1164,7 +1165,7 @@ async function coordinatedTick(
       if (fingerprintedChatGptScope(workspace.identity.value) !== accountId) throw new Error('scope-mismatch');
     }
     const segment = coordinationSegmentForRequest(platform, url);
-    const response = await lease.request(segment, () => guarded(url, init));
+    const response = await lease.request(segment, send);
     /**
      * 🔴 W296 · **A 429 seen by any request arms the same brake, from the one report.**
      *
@@ -1192,6 +1193,8 @@ async function coordinatedTick(
     }
     return response;
   };
+  const coordinatedHttp: HttpPort = (url, init) => coordinated(url, () => guarded(url, init));
+  if (guarded.dotFile) coordinatedHttp.dotFile = (url) => coordinated(url, () => guarded.dotFile!(url));
   // 🔴 W303 · Preserve the pre-enumeration ChatGPT identity capability through
   // the machine-wide request-budget wrapper. The identity is already keyed by
   // tabHttpPort; this forwarding does not carry the raw page value.
@@ -2562,6 +2565,12 @@ async function resolveScopeForTick(
  */
 const DOT_TURN_MS = 10 * 60_000;
 const DOT_TURN_KEY = 'cs_dot_turn_v1';
+/**
+ * A wake taken for Dots that only read topics, tasks or files does not count as
+ * the Dots' turn, so messages keep theirs; such wakes are taken this seldom.
+ */
+const DOT_ASSET_TURN_MS = 60 * 60_000;
+const DOT_ASSET_TURN_KEY = 'cs_dot_asset_turn_v1';
 
 /** Whether this wake is the Dots' own, and they used it. */
 async function takeDotTurn(
@@ -2578,7 +2587,9 @@ async function takeDotTurn(
     await store.save(DOT_TURN_KEY, { at: tickNow() });
     return false;
   }
-  return tickNow() - last >= DOT_TURN_MS && await runDotTick(store);
+  if (tickNow() - last < DOT_TURN_MS) return false;
+  const assetsAt = (await store.load(DOT_ASSET_TURN_KEY) as { at?: unknown } | null | undefined)?.at;
+  return runDotTick(store, typeof assetsAt !== 'number' || tickNow() - assetsAt >= DOT_ASSET_TURN_MS);
 }
 
 /**
@@ -2586,8 +2597,10 @@ async function takeDotTurn(
  * the archive is reachable and a ChatGPT tab is open, whatever state the history
  * ledgers are in. Answers whether it sent a request.
  */
-async function runDotTick(store: ReturnType<typeof browserLocalStore>): Promise<boolean> {
+async function runDotTick(store: ReturnType<typeof browserLocalStore>, assets = true): Promise<boolean> {
   let requested = false;
+  /** Messages or transcripts were asked for, not only topics, tasks and files. */
+  let primary = false;
   try {
     if (!store || !(await isBackfillEnabled(store)) || await isBackfillHostPaused(store)
       || await productionOutboxNearFull()) return false;
@@ -2604,10 +2617,18 @@ async function runDotTick(store: ReturnType<typeof browserLocalStore>): Promise<
         if (!port) return { ran: false, reason: 'no-http-port', report: null };
         const counted: HttpPort = (url, init) => {
           requested = true;
+          primary ||= !isDotAssetPath(new URL(url).pathname);
           return port(url, init);
         };
+        if (port.dotFile) {
+          counted.dotFile = (url) => {
+            requested = true;
+            return port.dotFile!(url);
+          };
+        }
+        if (port.site) counted.site = port.site;
         await runDotJob({
-          origin, store, identity, http: counted,
+          origin, store, identity, http: counted, assets,
           clock: backfillPaceOverride?.clock ?? systemClock,
           pace: (backfillPaceOverride?.pace ?? (await presetTickOptions(store, 'chatgpt', gentle)).pace ?? DEFAULT_PACE).detail,
           sink: (captured) => deliverBackfillItem(captured),
@@ -2619,7 +2640,7 @@ async function runDotTick(store: ReturnType<typeof browserLocalStore>): Promise<
       else await coordinatedTick('chatgpt', fingerprintedChatGptScope(identity.value), http, run);
       break;
     }
-    if (requested) await store.save(DOT_TURN_KEY, { at: tickNow() });
+    if (requested) await store.save(primary ? DOT_TURN_KEY : DOT_ASSET_TURN_KEY, { at: tickNow() });
   } catch (err) {
     console.warn('[chat-stasher] the Dot job did not complete', (err as Error).message);
   }

@@ -11,12 +11,14 @@ import {
   loadDotState,
   runDotSync,
   type Delivery,
+  type DotFileReply,
   type DotReply,
   type DotSyncEnv,
 } from './dot';
+import { runDotAssets } from './dot-assets';
 import { runDotCalls } from './dot-calls';
-import type { HttpPort, HttpResponse, SinkOutcome } from './engine';
-import { guardSite, SITE_LIMIT_BASE_MS, SITE_WAIT_MAX_MS, SiteStopped } from './site-stop';
+import type { DotFileResponse, HttpPort, HttpResponse, SinkOutcome } from './engine';
+import { guardSite, SITE_LIMIT_BASE_MS, SITE_WAIT_MAX_MS, siteTroubled, SiteStopped } from './site-stop';
 import { dailyReserve, sharedPace, updateDaily } from './daily-budget';
 import { drawDailyCap, Pacer, type Clock, type PacePlan } from './pace';
 import { systemRandom, type RandomFn } from './random';
@@ -36,6 +38,8 @@ export interface DotJob {
   pace: PacePlan;
   random?: RandomFn;
   sink(captured: CapturedFetch): Promise<SinkOutcome | void>;
+  /** false = messages and transcripts only in this run. */
+  assets?: boolean;
 }
 
 export type DotJobResult = 'ran' | 'waiting-identity' | 'paused' | 'unreachable';
@@ -64,7 +68,7 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     sharedPace(store, 'chatgpt', 'dot', () => dayKeyOf(clock.now())));
   let result: DotJobResult = 'ran';
   /** `base` doubles with each pause in a row, up to the cap; a longer `asked` wins. */
-  const block = async (why: string, base: number, asked = 0): Promise<DotReply> => {
+  const block = async (why: string, base: number, asked = 0): Promise<{ kind: 'end' }> => {
     const count = (state.blocked?.count ?? 0) + 1;
     const pauseMs = Math.max(asked, Math.min(base * 2 ** (count - 1), SITE_WAIT_MAX_MS));
     state.blocked = { at: clock.now(), count, why, retryAt: clock.now() + pauseMs };
@@ -74,7 +78,13 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     return { kind: 'end' };
   };
 
-  const get = async (url: string, _sessionId: string, fresh: boolean): Promise<DotReply> => {
+  /**
+   * One request under every rule of this job. `cost` = how many requests the
+   * cap must have room for (a file is two: its metadata, then its bytes).
+   */
+  const ask = async <T extends HttpResponse>(
+    send: () => Promise<T>, fresh: boolean, cost: number,
+  ): Promise<{ kind: 'res'; res: T } | { kind: 'failed'; why: string; status?: number } | { kind: 'end' }> => {
     // Once paused, waiting or cut off from the archive, this run asks nothing more.
     if (result !== 'ran') return { kind: 'end' };
     // Dot requests are counted on the platform's one daily counter.
@@ -86,7 +96,7 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     });
     if (job.pace.maxPerDay !== null) {
       const cap = Math.min(today.cap ?? job.pace.maxPerDay, job.pace.maxPerDay);
-      if (today.count >= cap - (fresh ? 0 : dailyReserve(today, cap))) return { kind: 'end' };
+      if (today.count + cost - 1 >= cap - (fresh ? 0 : dailyReserve(today, cap))) return { kind: 'end' };
     }
     await pacer.gate();
     state.lastAt = pacer.lastAt ?? undefined;
@@ -95,9 +105,9 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
       if (fresh) budget.dots += 1;
     });
     await store.save(key, state);
-    let res: HttpResponse;
+    let res: T;
     try {
-      res = await http(url, { method: 'GET' });
+      res = await send();
     } catch (error) {
       if (error instanceof SiteStopped) {
         result = 'paused';
@@ -108,6 +118,10 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
         return { kind: 'end' };
       }
       return { kind: 'failed', why: 'transport-error' };
+    }
+    // The download behind a file is a request of its own.
+    if ((res as DotFileResponse).downloaded) {
+      await updateDaily(store, 'chatgpt', day, (budget) => { budget.count += 1; });
     }
     // A 403 here may only mean that this account has no access to Dots.
     if (res.status === 403) return { kind: 'failed', why: 'HTTP 403', status: 403 };
@@ -122,7 +136,20 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     }
     if (res.status < 200 || res.status > 299) return { kind: 'failed', why: `HTTP ${res.status}`, status: res.status };
     delete state.blocked;
-    return { kind: 'ok', text: res.text };
+    return { kind: 'res', res };
+  };
+
+  /** Requests made or wanted so far: the assets wait for a run with none before them. */
+  let wanted = 0;
+  const get = async (url: string, _sessionId: string, fresh: boolean): Promise<DotReply> => {
+    wanted += 1;
+    const reply = await ask(() => http(url, { method: 'GET' }), fresh, 1);
+    return reply.kind === 'res' ? { kind: 'ok', text: reply.res.text } : reply;
+  };
+  const file = async (url: string): Promise<DotFileReply> => {
+    const reply = await ask(() => http.dotFile!(url), false, 2);
+    if (reply.kind !== 'res') return reply;
+    return { kind: 'ok', file: reply.res.file ?? { kind: 'unreadable' } };
   };
 
   const env: DotSyncEnv = {
@@ -132,6 +159,7 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     store,
     now: () => clock.now(),
     get,
+    ...(http.dotFile ? { file } : {}),
     bad: () => http.site!.bad(),
     deliver: async (captured): Promise<Delivery> => {
       const outcome = await job.sink(captured);
@@ -145,5 +173,11 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
   };
   await runDotSync(env, state);
   await runDotCalls(env, state);
+  // Topics, tasks and files never compete: only a run with nothing else to ask,
+  // and only while the platform has no unresolved fault, so that they are never
+  // the probe after a stop or the second failure in a row.
+  if (job.assets !== false && result === 'ran' && wanted === 0 && !(await siteTroubled(store, 'chatgpt'))) {
+    await runDotAssets(env, state);
+  }
   return result;
 }

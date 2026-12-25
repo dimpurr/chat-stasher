@@ -20,6 +20,9 @@
  *
  * Voice calls: a message carries a call card; the transcript has a route of its
  * own, `GET /backend-api/tbo/<dot>/voice/calls/<call>/transcript` (lib/backfill/dot-calls.ts).
+ *
+ * Activity topics, scheduled tasks and room files (lib/backfill/dot-assets.ts)
+ * are read only when the messages and transcripts have nothing due.
  */
 import type { CapturedFetch } from '../contract';
 import { sha256Hex } from '../native-host';
@@ -29,6 +32,8 @@ export const DOT_LIST_PATH = '/backend-api/tbo';
 export const DOT_ROOMS_PATH = '/backend-api/messaging/rooms/';
 export const DOT_PAGE_SIZE = 32;
 export const DOT_LIST_LIMIT = 10;
+export const DOT_TOPICS_LIMIT = 100;
+export const DOT_CURSOR_MAX = 512;
 export const DOT_STATE_PREFIX = 'cs_dot_v1:';
 /** Set while the account identity is not known, so that nothing is asked and it shows. */
 export const DOT_WAITING_KEY = 'cs_dot_waiting_v1';
@@ -52,13 +57,28 @@ export function dotRoomUrl(origin: string, roomId: string): string {
 export function dotTranscriptUrl(origin: string, dotId: string, callId: string): string {
   return `${origin}${DOT_LIST_PATH}/${encodeURIComponent(dotId)}/voice/calls/${encodeURIComponent(callId)}/transcript`;
 }
+export function dotTopicsUrl(origin: string, dotId: string, cursor: string | null): string {
+  const next = cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`;
+  return `${origin}${DOT_LIST_PATH}/${encodeURIComponent(dotId)}/activity/topics?limit=${DOT_TOPICS_LIMIT}${next}`;
+}
+export function dotTopicItemsUrl(origin: string, dotId: string, topicId: string): string {
+  return `${origin}${DOT_LIST_PATH}/${encodeURIComponent(dotId)}/activity/topics/${encodeURIComponent(topicId)}/items`;
+}
+export function dotTasksUrl(origin: string, dotId: string): string {
+  return `${origin}${DOT_LIST_PATH}/${encodeURIComponent(dotId)}/automations`;
+}
+export function dotFileUrl(origin: string, roomId: string, fileId: string): string {
+  return `${dotRoomUrl(origin, roomId)}/files/${encodeURIComponent(fileId)}`;
+}
 export function dotMessagesUrl(origin: string, roomId: string, before: string | null): string {
   const next = before === null ? '' : `&before=${encodeURIComponent(before)}`;
   return `${dotRoomUrl(origin, roomId)}/messages?limit=${DOT_PAGE_SIZE}${next}`;
 }
 
 type DotRoute = { kind: 'list' } | { kind: 'room'; roomId: string } | { kind: 'messages'; roomId: string }
-  | { kind: 'transcript'; dotId: string; callId: string };
+  | { kind: 'transcript'; dotId: string; callId: string } | { kind: 'topics'; dotId: string }
+  | { kind: 'items'; dotId: string; topicId: string } | { kind: 'tasks'; dotId: string }
+  | { kind: 'file'; roomId: string; fileId: string };
 
 /** Ids that can go into a request path as one segment. */
 export const isDotId = (id: string): boolean => SAFE_ID.test(id);
@@ -66,19 +86,35 @@ export const isDotId = (id: string): boolean => SAFE_ID.test(id);
 function dotRoute(pathname: string): DotRoute | null {
   if (pathname === DOT_LIST_PATH) return { kind: 'list' };
   if (pathname.startsWith(`${DOT_LIST_PATH}/`)) {
-    const [dotId = '', voice, calls, callId = '', transcript, ...more] = pathname.slice(DOT_LIST_PATH.length + 1).split('/');
-    return voice === 'voice' && calls === 'calls' && transcript === 'transcript' && more.length === 0
-      && isDotId(dotId) && isDotId(callId) ? { kind: 'transcript', dotId, callId } : null;
+    const [dotId = '', ...tail] = pathname.slice(DOT_LIST_PATH.length + 1).split('/');
+    if (!isDotId(dotId)) return null;
+    const [a, b, c = '', d, ...more] = tail;
+    if (more.length > 0) return null;
+    if (a === 'voice' && b === 'calls' && d === 'transcript') {
+      return isDotId(c) ? { kind: 'transcript', dotId, callId: c } : null;
+    }
+    if (a === 'automations' && tail.length === 1) return { kind: 'tasks', dotId };
+    if (a !== 'activity' || b !== 'topics') return null;
+    if (tail.length === 2) return { kind: 'topics', dotId };
+    return d === 'items' && isDotId(c) ? { kind: 'items', dotId, topicId: c } : null;
   }
   if (!pathname.startsWith(DOT_ROOMS_PATH)) return null;
-  const [roomId, tail, ...rest] = pathname.slice(DOT_ROOMS_PATH.length).split('/');
+  const [roomId, tail, fileId, ...rest] = pathname.slice(DOT_ROOMS_PATH.length).split('/');
   if (!roomId || !SAFE_ID.test(roomId) || rest.length > 0) return null;
+  if (tail === 'files') return fileId && isDotId(fileId) ? { kind: 'file', roomId, fileId } : null;
+  if (fileId !== undefined) return null;
   if (tail === undefined) return { kind: 'room', roomId };
   return tail === 'messages' ? { kind: 'messages', roomId } : null;
 }
 
 export function isDotPath(pathname: string): boolean {
   return dotRoute(pathname) !== null;
+}
+
+/** A topic, task or file request: the part of the job that waits for everything else. */
+export function isDotAssetPath(pathname: string): boolean {
+  const kind = dotRoute(pathname)?.kind;
+  return kind === 'topics' || kind === 'items' || kind === 'tasks' || kind === 'file';
 }
 
 /** Which request budget a Dot path draws on. */
@@ -96,14 +132,26 @@ export function isDotRequestUrl(url: string, origin: string): boolean {
   }
   const route = u.origin === origin ? dotRoute(u.pathname) : null;
   if (route === null) return false;
-  if (route.kind === 'list') {
-    const cursor = u.searchParams.get('cursor');
-    return url === dotListUrl(origin, cursor) && (cursor === null || cursor.length <= 512);
+  const cursor = u.searchParams.get('cursor');
+  const usable = cursor === null || cursor.length <= DOT_CURSOR_MAX;
+  switch (route.kind) {
+    case 'list': return usable && url === dotListUrl(origin, cursor);
+    case 'topics': return usable && url === dotTopicsUrl(origin, route.dotId, cursor);
+    case 'items': return url === dotTopicItemsUrl(origin, route.dotId, route.topicId);
+    case 'tasks': return url === dotTasksUrl(origin, route.dotId);
+    case 'file': return url === dotFileUrl(origin, route.roomId, route.fileId);
+    case 'room': return url === dotRoomUrl(origin, route.roomId);
+    case 'transcript': return url === dotTranscriptUrl(origin, route.dotId, route.callId);
+    case 'messages': {
+      const before = u.searchParams.get('before');
+      return url === dotMessagesUrl(origin, route.roomId, before) && (before === null || SAFE_ID.test(before));
+    }
   }
-  if (route.kind === 'room') return url === dotRoomUrl(origin, route.roomId);
-  if (route.kind === 'transcript') return url === dotTranscriptUrl(origin, route.dotId, route.callId);
-  const before = u.searchParams.get('before');
-  return url === dotMessagesUrl(origin, route.roomId, before) && (before === null || SAFE_ID.test(before));
+}
+
+/** The file route: read only by the narrow file operation, never handed to the worker as text. */
+export function isDotFileUrl(url: string, origin: string): boolean {
+  return isDotRequestUrl(url, origin) && dotRoute(new URL(url).pathname)?.kind === 'file';
 }
 
 interface Walk { before: string | null }
@@ -145,8 +193,64 @@ export interface DotRoomState {
   failed?: DotFailure;
   /** call id -> what is known about its transcript. Absent in state written before calls. */
   calls?: Record<string, DotCall>;
-  /** Stored before calls were noted: walk once more to find the cards. */
+  /** Stored before calls or files were noted: walk once more to find them. */
   rescan?: true;
+  /** file id -> what is known about it. Absent in state written before files. */
+  files?: Record<string, DotFile>;
+}
+
+export interface DotFile {
+  /** Messages that carry it. */
+  messages: string[];
+  name?: string;
+  media_type?: string;
+  /** Absent = not read yet. Every other value has its one record in the archive. */
+  phase?: 'stored' | 'too_large' | 'not_available';
+  /** Answers that meant "not there". */
+  gone?: number;
+  next?: number;
+  failed?: DotFailure;
+}
+
+export interface DotTopic {
+  /** The list row's change marker, and the marker of the items last read. */
+  marker: string;
+  got?: string;
+  /** When the items were last read. */
+  at?: number;
+  /** The last record delivered. */
+  revision?: number;
+  hash?: string;
+  /** The items did not fit one page. */
+  more?: true;
+  next?: number;
+  failed?: DotFailure;
+}
+
+export interface DotActivity {
+  topics: Record<string, DotTopic>;
+  /** task id -> the last record delivered. */
+  tasks: Record<string, { hash: string; revision: number }>;
+  topicsAt?: number;
+  /** A topic list walk in progress. */
+  topicsCursor?: string;
+  topicsPages?: number;
+  topicsNext?: number;
+  topicsFailed?: DotFailure;
+  tasksAt?: number;
+  /** The task list said there is more than the page read. */
+  tasksMore?: true;
+  tasksNext?: number;
+  tasksFailed?: DotFailure;
+}
+
+export type DotAssetKind = 'topic' | 'task' | 'file';
+
+export interface DotAssets {
+  /** By Dot id. */
+  dots: Record<string, DotActivity>;
+  /** A 403: that kind only is paused. */
+  blocked?: Partial<Record<DotAssetKind, DotFailure & { retryAt: number }>>;
 }
 
 export interface DotCall {
@@ -207,6 +311,8 @@ export interface DotState {
   blocked?: DotFailure & { retryAt: number };
   /** A 403 on a transcript: transcripts only are paused. */
   callsBlocked?: DotFailure & { retryAt: number };
+  /** Topics and tasks. Absent in state written before them. */
+  assets?: DotAssets;
   rooms: Record<string, DotRoomState>;
 }
 
@@ -218,6 +324,16 @@ export interface DotSummary {
   paused: string | null;
   /** Voice call transcripts; absent when no call is known. */
   calls?: DotCallCounts;
+  /** Topics, tasks and files; absent when none is known. */
+  assets?: DotAssetCounts;
+}
+
+export interface DotAssetCounts {
+  stored: number;
+  waiting: number;
+  /** Files too large or not on the site: recorded as such, without their bytes. */
+  unavailable: number;
+  paused: string | null;
 }
 
 export interface DotCallCounts {
@@ -237,6 +353,25 @@ function callCounts(state: DotState): DotCallCounts | undefined {
   return { stored, waiting: calls.length - stored - unavailable, unavailable, paused: paused?.slice(0, 120) ?? null };
 }
 
+function assetCounts(state: DotState): DotAssetCounts | undefined {
+  const files = Object.values(state.rooms).flatMap((room) => Object.values(room.files ?? {}));
+  const dots = Object.values(state.assets?.dots ?? {});
+  const topics = dots.flatMap((dot) => Object.values(dot.topics));
+  const stored = topics.filter((topic) => topic.revision !== undefined).length
+    + dots.reduce((sum, dot) => sum + Object.keys(dot.tasks).length, 0)
+    + files.filter((file) => file.phase === 'stored').length;
+  const waiting = topics.filter((topic) => topic.got !== topic.marker).length
+    + files.filter((file) => file.phase === undefined).length;
+  const unavailable = files.filter((file) => file.phase === 'too_large' || file.phase === 'not_available').length;
+  const why = Object.values(state.assets?.blocked ?? {})[0]?.why
+    ?? [...dots.flatMap((dot) => [dot.topicsFailed, dot.tasksFailed]), ...topics.map((t) => t.failed),
+      ...files.map((file) => file.failed)].find(Boolean)?.why
+    ?? (dots.some((dot) => dot.tasksMore) ? 'the site has more scheduled tasks than the one page stored' : undefined)
+    ?? (topics.some((topic) => topic.more) ? 'a topic has more items than the one page stored' : undefined);
+  if (stored + waiting + unavailable === 0 && why === undefined) return undefined;
+  return { stored, waiting, unavailable, paused: why?.slice(0, 120) ?? null };
+}
+
 /**
  * What the status report and the popup say about one account's Dots. `null` only
  * when there is nothing to say: never run, or a list that answered with no Dot. A
@@ -250,7 +385,11 @@ export function dotSummary(raw: unknown): DotSummary | null {
   if (rooms.length === 0 && paused === null) return null;
   const captured = rooms.filter((room) => room.walkedAt !== undefined).length;
   const calls = callCounts(raw);
-  return { captured, pending: rooms.length - captured, paused: paused?.slice(0, 120) ?? null, ...(calls ? { calls } : {}) };
+  const assets = assetCounts(raw);
+  return {
+    captured, pending: rooms.length - captured, paused: paused?.slice(0, 120) ?? null,
+    ...(calls ? { calls } : {}), ...(assets ? { assets } : {}),
+  };
 }
 
 const waiting = (raw: unknown): DotSummary | null => (raw === undefined || raw === null ? null
@@ -268,6 +407,7 @@ export function mergeDotSummaries(all: ReadonlyArray<DotSummary | null>): DotSum
     pending: sum.pending + next.pending,
     paused: sum.paused ?? next.paused,
     ...(sum.calls || next.calls ? { calls: addCounts(sum.calls, next.calls) } : {}),
+    ...(sum.assets || next.assets ? { assets: addCounts(sum.assets, next.assets) } : {}),
   }), null);
 }
 
@@ -281,8 +421,8 @@ function addCounts(a: DotCallCounts | undefined, b: DotCallCounts | undefined): 
 }
 
 export interface DotStatusRow {
-  /** Rooms, and voice call transcripts in a row of their own (the host accepts no new keys). */
-  platform: 'chatgpt-dot' | 'chatgpt-dot-calls';
+  /** Rooms; transcripts and the other assets in rows of their own (the host accepts no new keys). */
+  platform: 'chatgpt-dot' | 'chatgpt-dot-calls' | 'chatgpt-dot-assets';
   captured_by_this_browser: number;
   pending: number;
   paused_reason: string | null;
@@ -310,16 +450,18 @@ export async function dotStatusRows(
       paused_reason: summary.paused,
       ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
     });
-    const calls = summary.calls;
-    if (!calls) continue;
-    rows.push({
-      platform: 'chatgpt-dot-calls',
-      captured_by_this_browser: calls.stored,
-      pending: calls.waiting,
-      paused_reason: calls.paused
-        ?? (calls.unavailable > 0 ? `${calls.unavailable} transcripts not available on the site` : null),
-      ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
-    });
+    const extra = (platform: 'chatgpt-dot-calls' | 'chatgpt-dot-assets', counts: DotCallCounts | undefined, gone: string): void => {
+      if (!counts) return;
+      rows.push({
+        platform,
+        captured_by_this_browser: counts.stored,
+        pending: counts.waiting,
+        paused_reason: counts.paused ?? (counts.unavailable > 0 ? `${counts.unavailable} ${gone}` : null),
+        ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
+      });
+    };
+    extra('chatgpt-dot-calls', summary.calls, 'transcripts not available on the site');
+    extra('chatgpt-dot-assets', summary.assets, 'files too large or not available on the site');
   }
   return rows;
 }
@@ -332,6 +474,20 @@ export type DotReply =
 
 export type Delivery = 'stored' | 'unreachable' | 'refused';
 
+/** What the page side made of one file. It never carries the download link. */
+export type DotFileBytes =
+  | { kind: 'stored'; data: string; bytes: number; name?: string; media_type?: string }
+  | { kind: 'too_large'; bytes: number | null; name?: string; media_type?: string }
+  /** The download did not complete. `status` when the storage host answered. */
+  | { kind: 'failed'; status?: number }
+  /** The metadata is not the measured shape, or its link is not on the allowed host. */
+  | { kind: 'unreadable' };
+
+export type DotFileReply =
+  | { kind: 'ok'; file: DotFileBytes }
+  | { kind: 'failed'; why: string; status?: number }
+  | { kind: 'end' };
+
 export interface DotSyncEnv {
   origin: string;
   scope: string;
@@ -340,6 +496,8 @@ export interface DotSyncEnv {
   now(): number;
   /** `fresh` = a request for new messages, which the daily cap serves first. */
   get(url: string, sessionId: string, fresh: boolean): Promise<DotReply>;
+  /** The file operation: its record and, when it fits, its bytes. Absent = this transport has none. */
+  file?(url: string): Promise<DotFileReply>;
   /** The last answer could not be understood (the platform's breaker counts it). */
   bad(): Promise<void>;
   /** Anything but 'stored' moves nothing. */
@@ -392,12 +550,26 @@ function hashedForm(message: Json): Json {
   return { ...message, content };
 }
 
-/** Every call card of a stored page, by call id. */
+/** One room file, by id, with every message seen carrying it. */
+function noteFile(room: DotRoomState, messageId: string, item: Json): void {
+  const id = text(item.file_id);
+  if (!id) return;
+  const known = (room.files ??= {})[id] ??= { messages: [] };
+  if (!known.messages.includes(messageId)) known.messages.push(messageId);
+  const file = isObject(item.file) ? item.file : {};
+  const name = text(file.name) ?? text(item.name);
+  const media = text(file.mime_type) ?? text(item.mime_type);
+  if (name) known.name = name;
+  if (media) known.media_type = media;
+}
+
+/** Every call card and file of a stored page. */
 function noteCards(room: DotRoomState, items: Json[]): void {
   const calls = room.calls ??= {};
   for (const message of items) {
     const content = isObject(message.content) ? message.content : {};
     for (const item of Array.isArray(content.attachments) ? content.attachments : []) {
+      if (isObject(item) && item.type === 'file') noteFile(room, String(message.id), item);
       if (!isObject(item) || item.type !== 'call') continue;
       const id = text(item.call_id);
       if (!id) continue;
@@ -487,10 +659,11 @@ export async function loadDotState(store: BackfillStore, key: string): Promise<D
 export async function runDotSync(env: DotSyncEnv, state: DotState): Promise<void> {
   const key = `${DOT_STATE_PREFIX}${env.scope}`;
   const save = (): Promise<void> => env.store.save(key, state);
-  // State from before calls were noted holds hashes only: find the cards by one more walk.
+  // State from before calls or files were noted holds hashes only: find them by one more walk.
   for (const room of Object.values(state.rooms)) {
-    if (room.calls) continue;
-    room.calls = {};
+    if (room.calls && room.files) continue;
+    room.calls ??= {};
+    room.files ??= {};
     if (Object.keys(room.seen).length === 0) continue;
     room.rescan = true;
     delete room.rewalk;
@@ -739,7 +912,7 @@ async function listDots(env: DotSyncEnv, state: DotState, save: () => Promise<vo
       if (!SAFE_ID.test(roomId)) return fail('a Dot room id is not usable in a request or a file name');
       listed.add(roomId);
       const room = state.rooms[roomId] ??= {
-        dotId: item.id as string, title: '', back: null, reachedStart: false, seen: {}, calls: {},
+        dotId: item.id as string, title: '', back: null, reachedStart: false, seen: {}, calls: {}, files: {},
       };
       room.title = text(item.display_name) ?? room.title;
       const owner = text(item.owner_account_user_id);

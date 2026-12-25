@@ -923,6 +923,7 @@ progress:
   dot: " · Dots: {captured} captured, {pending} not finished"
   dotPaused: " (paused: {reason})"
   dotCalls: " · call transcripts: {stored} stored, {waiting} waiting, {unavailable} not available"
+  dotAssets: " · topics, tasks and files: {stored} stored, {waiting} waiting, {unavailable} files too large or not available"
   siteStop: " · {platform}: requests stopped ({reason}), next try {time}"
   unavailable: " · of those still owed, {count} not available on the site"
   # 🔴 W13 · The other half of that sentence. A transient stop has NOT stopped the

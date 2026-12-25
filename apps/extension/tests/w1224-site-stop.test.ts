@@ -69,6 +69,7 @@ function world(calls = 1) {
     if (kind === 'room') return reply({ members: [{ account_user_id: ME }, { account_user_id: 'bot' }] });
     if (kind === 'messages') return reply({ items: u.searchParams.has('before') ? [] : Array.from({ length: calls }, (_, i) => card(i)) });
     if (kind === 'transcript') return reply({ messages: [], transcript_status: 'ready' });
+    if (u.pathname.endsWith('/activity/topics')) return reply({ data: [], next_cursor: null });
     return reply({ items: [], cursor: null });
   };
   const sink = async (c: CapturedFetch) => ({ saved: true, sessionId: c.sessionId });

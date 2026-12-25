@@ -23,6 +23,8 @@ import { installPageFetchHook, PAGE_HOOK_OPTIONS } from '../lib/page-hook';
 import {
   BACKFILL_TAB_HELLO_MESSAGE,
   handleBackfillMessage,
+  isDotFileRequest,
+  serveDotFile,
   isBackfillFetchRequest,
   serveBackfillFetch,
   type FetchLike,
@@ -810,6 +812,12 @@ export default defineContentScript({
             const response = await window.fetch(identityUrl, init);
             return { status: response.status, text: () => response.text() };
           }).then(sendResponse).catch(() => sendResponse({ kind: 'unknown', reason: 'account-id-unreadable' }));
+          return true;
+        }
+        // A Dot room file: both steps here, so that the signed link stays in the page.
+        if (isDotFileRequest(message)) {
+          void serveDotFile(message.url, pageOrigin, pageFetch, (url, init) => fetch(url, init)).then(sendResponse)
+            .catch(() => sendResponse({ ok: false, error: 'refused: the room file response was not read' }));
           return true;
         }
         // 🔴 W31c · The organization question, asked **before** the fetch channel

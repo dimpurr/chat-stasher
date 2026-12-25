@@ -39,7 +39,7 @@ const fakeBrowser: any = {
 let now = 1_700_000_000_000;
 const clock = { now: () => now, sleep: async (ms: number) => { now += ms; } };
 
-function page(identified: () => boolean) {
+function page(identified: () => boolean, failing: () => string | null = () => null) {
   const asked: string[] = [];
   const port = tabHttpPort(1, async (_id, msg) => {
     const m = msg as { type?: string; url?: string };
@@ -50,9 +50,17 @@ function page(identified: () => boolean) {
     }
     const url = new URL(m.url!);
     asked.push(url.pathname);
+    if (m.type === 'cs-backfill-dot-file') {
+      return {
+        ok: true, status: 200, chatgptAccountIdHeader: 'acct-fixture-1', downloaded: true,
+        file: { kind: 'stored', data: 'aGk=', bytes: 2 },
+      };
+    }
     const reply = (body: unknown) => ({
       ok: true, status: 200, text: JSON.stringify(body), chatgptAccountIdHeader: 'acct-fixture-1',
     });
+    const fault = failing();
+    if (fault && url.pathname.endsWith(fault)) return { ...reply({}), status: 500 };
     if (url.pathname === '/backend-api/tbo') {
       return reply({ items: [{ id: 'dot~a', display_name: 'Dot', messaging_room_id: 'room-a', owner_account_user_id: 'me' }], cursor: null });
     }
@@ -61,9 +69,11 @@ function page(identified: () => boolean) {
     }
     if (url.pathname.endsWith('/messages')) {
       return reply({ items: url.searchParams.has('before') ? [] : [
-        { id: 'm1', account_user_id: 'me', role: 'user', created_at: '2026-12-10T00:00:00.000000Z', content: { text: 'hi' } },
+        { id: 'm1', account_user_id: 'me', role: 'user', created_at: '2026-12-10T00:00:00.000000Z', content: { text: 'hi', attachments: [{ type: 'file', file_id: 'file-1' }] } },
       ] });
     }
+    if (url.pathname.endsWith('/activity/topics')) return reply({ data: [], next_cursor: null });
+    if (url.pathname.endsWith('/automations')) return reply({ items: [], cursor: null });
     return reply({ items: [], total: 0 });
   }, 5_000, browserLocalStore());
   return { port, asked };
@@ -147,5 +157,48 @@ describe('the alarm tick archives Dots on its own', () => {
     await mod.runAlarmTick();
     expect(store.cs_dot_waiting_v1 ?? null).toBeNull();
     expect(dotState().rooms['room-a'].seen).toHaveProperty('m1');
+  });
+});
+
+describe('topics, tasks and files from the alarm tick', () => {
+  const file = () => dotState().rooms['room-a'].files['file-1'];
+
+  it('counts a failure once, and reads a file through the lease once nothing else is due', async () => {
+    let fault: string | null = '/automations';
+    const p = page(() => true, () => fault);
+    const mod = await boot(p.port);
+    const wake = async () => {
+      now += 5 * 60_000;
+      await mod.runAlarmTick();
+    };
+    while (!p.asked.includes('/backend-api/tbo/dot~a/automations')) await wake();
+    expect(store['cs_site_stop_v1:chatgpt']).toMatchObject({ fails: 1 });
+    fault = null;
+    // The next good answer for the messages clears the fault, and the assets go on.
+    for (let i = 0; i < 30; i += 1) await wake();
+    expect(file().phase).toBe('stored');
+    expect(p.asked).toContain('/backend-api/messaging/rooms/room-a/files/file-1');
+    expect(p.asked).toContain('/backend-api/tbo/dot~a/automations');
+  });
+
+  it('does not count a turn taken only for them as the turn of the messages', async () => {
+    const p = page(() => true);
+    const mod = await boot(p.port);
+    const { BACKFILL_TARGETS_KEY } = await import('../lib/backfill/alarm');
+    store[BACKFILL_TARGETS_KEY] = [{ platform: 'gemini', origin: 'https://gemini.google.com', scope: 'default', at: now }];
+    let assetOnly = 0;
+    for (let i = 0; i < 30; i += 1) {
+      now += 5 * 60_000;
+      const from = p.asked.length;
+      const turn = (store.cs_dot_turn_v1 as { at: number } | undefined)?.at;
+      await mod.runAlarmTick();
+      const sent = p.asked.slice(from);
+      if (sent.length > 0 && sent.every((path) => /activity|automations|files/.test(path))) {
+        assetOnly += 1;
+        expect((store.cs_dot_turn_v1 as { at: number } | undefined)?.at).toBe(turn);
+      }
+    }
+    expect(assetOnly).toBeGreaterThan(0);
+    expect(file().phase).toBe('stored');
   });
 });

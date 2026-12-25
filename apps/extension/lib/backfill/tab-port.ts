@@ -143,8 +143,10 @@ import {
   type BackfillSegment,
   type FormPostSpec,
 } from './enumerate';
-import { isDotPath, isDotRequestUrl } from './dot';
-import type { HttpPort, HttpResponse } from './engine';
+import { isDotFileUrl, isDotPath, isDotRequestUrl, type DotFileBytes } from './dot';
+import { DOT_FILE_MAX_BYTES } from './dot-assets';
+import { isChallenge } from './site-stop';
+import type { DotFileResponse, HttpPort, HttpResponse } from './engine';
 import type { BackfillStore } from './store';
 import type { AccountIdentity } from './types';
 import { CLAUDE_ACCOUNT_ID_MAX_CHARS, type ClaudeAccountReading } from '../claude-account';
@@ -473,6 +475,8 @@ export function checkBackfillRequest(
   // Dot routes (lib/backfill/dot.ts): a bodyless GET of exactly a URL its builders make.
   if (row.id === 'chatgpt' && isDotPath(u.pathname)) {
     if (!isDotRequestUrl(spec.url, pageOrigin)) return refuseUrl('not a Dot url this extension builds');
+    // Its answer holds a signed download link, so it is never returned as text.
+    if (isDotFileUrl(spec.url, pageOrigin)) return refuseRequest('refused: a room file is read by the file operation only');
     if ((spec.method ?? 'GET') !== 'GET' || spec.body !== undefined || spec.contentType !== undefined) {
       return refuseRequest('refused: a Dot request is a GET without a body');
     }
@@ -943,6 +947,156 @@ export async function serveBackfillFetch(
   }
 }
 
+export const DOT_FILE_MESSAGE = 'cs-backfill-dot-file';
+/** The one host family a room file is downloaded from, over https. */
+const DOT_FILE_HOST_SUFFIX = '.oaiusercontent.com';
+
+export function isDotFileRequest(v: unknown): v is { type: string; url: string } {
+  return isRecord(v) && v.type === DOT_FILE_MESSAGE && typeof v.url === 'string';
+}
+
+export type DotFileWire =
+  | {
+      ok: true;
+      status: number;
+      retryAfter?: string;
+      /** Transient, as for any fetch reply: only the worker boundary reads it. */
+      chatgptAccountIdHeader?: unknown;
+      chatgptAccountIdentity?: unknown;
+      challenge?: true;
+      downloaded?: true;
+      file?: DotFileBytes;
+    }
+  | { ok: false; error: string };
+
+export type DownloadFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+function allowedDownload(raw: unknown): URL | null {
+  if (typeof raw !== 'string') return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  return url.protocol === 'https:' && url.username === '' && url.password === '' && url.port === ''
+    && url.hostname.length > DOT_FILE_HOST_SUFFIX.length && url.hostname.endsWith(DOT_FILE_HOST_SUFFIX) ? url : null;
+}
+
+/** The body up to the limit, or null when it is longer. */
+async function readUpTo(res: Response, limit: number): Promise<Uint8Array | null> {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('no body');
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(length);
+  chunks.reduce((at, chunk) => (out.set(chunk, at), at + chunk.byteLength), 0);
+  return out;
+}
+
+function base64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** Errors from here could quote the link, so only a status or a kind comes back. */
+async function downloadRoomFile(
+  link: URL, named: { name?: string; media_type?: string }, download: DownloadFetch,
+): Promise<DotFileBytes> {
+  try {
+    const res = await download(link.href, {
+      method: 'GET', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store',
+    });
+    if (!res.ok) return { kind: 'failed', status: res.status };
+    const declared = Number(res.headers.get('content-length') ?? Number.NaN);
+    if (declared > DOT_FILE_MAX_BYTES) {
+      await res.body?.cancel().catch(() => undefined);
+      return { kind: 'too_large', bytes: declared, ...named };
+    }
+    const bytes = await readUpTo(res, DOT_FILE_MAX_BYTES);
+    // Cut off at the limit: how long it really is was not measured.
+    return bytes === null ? { kind: 'too_large', bytes: null, ...named }
+      : { kind: 'stored', data: base64(bytes), bytes: bytes.length, ...named };
+  } catch {
+    return { kind: 'failed' };
+  }
+}
+
+/**
+ * One room file, both steps: the metadata (with the account headers, like any
+ * other Dot read), then the bytes from its signed link. The link stays in this
+ * function: it is not returned, stored or logged.
+ */
+export async function serveDotFile(
+  url: string, pageOrigin: string, fetchImpl: FetchLike, download: DownloadFetch,
+): Promise<DotFileWire> {
+  if (getPlatformByOrigin(pageOrigin)?.id !== 'chatgpt' || !isDotFileUrl(url, pageOrigin)) {
+    console.warn('[chat-stasher] backfill fetch refused: not a room file url this extension builds');
+    return { ok: false, error: REFUSED_URL_REASON };
+  }
+  try {
+    const res = await fetchImpl(url);
+    const retryAfter = carryableRetryAfter(res.retryAfter);
+    const header = chatGptAccountIdHeaderValue(res.chatgptAccountIdHeader);
+    const identity = accountIdentityFromUnknown(res.chatgptAccountIdentity);
+    const body = await res.text().catch(() => '');
+    const reply: Extract<DotFileWire, { ok: true }> = {
+      ok: true,
+      status: res.status,
+      ...(retryAfter === null ? {} : { retryAfter }),
+      ...(header === null ? {} : { chatgptAccountIdHeader: header }),
+      ...(identity ? { chatgptAccountIdentity: identity } : {}),
+      ...(isChallenge(res.status, body) ? { challenge: true as const } : {}),
+    };
+    // Without proof of the account nothing would be stored, so nothing is downloaded.
+    if (res.status < 200 || res.status > 299 || reply.challenge || (header === null && !identity)) return reply;
+    let meta: unknown = null;
+    try {
+      meta = body.length <= MAX_RAW_BYTES ? JSON.parse(body) : null;
+    } catch { /* the parser's message would quote the link */ }
+    const link = isRecord(meta) ? allowedDownload(meta.download_url) : null;
+    if (!isRecord(meta) || !link) return { ...reply, file: { kind: 'unreadable' } };
+    const named = {
+      ...(typeof meta.name === 'string' && meta.name ? { name: meta.name } : {}),
+      ...(typeof meta.mime_type === 'string' && meta.mime_type ? { media_type: meta.mime_type } : {}),
+    };
+    return { ...reply, downloaded: true, file: await downloadRoomFile(link, named, download) };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+/** Only the named fields cross into the worker. */
+function dotFileBytes(raw: unknown): DotFileBytes {
+  if (isRecord(raw)) {
+    const named = {
+      ...(typeof raw.name === 'string' ? { name: raw.name } : {}),
+      ...(typeof raw.media_type === 'string' ? { media_type: raw.media_type } : {}),
+    };
+    if (raw.kind === 'stored' && typeof raw.data === 'string' && typeof raw.bytes === 'number') {
+      return { kind: 'stored', data: raw.data, bytes: raw.bytes, ...named };
+    }
+    if (raw.kind === 'too_large') {
+      return { kind: 'too_large', bytes: typeof raw.bytes === 'number' ? raw.bytes : null, ...named };
+    }
+    if (raw.kind === 'failed') return { kind: 'failed', ...(typeof raw.status === 'number' ? { status: raw.status } : {}) };
+  }
+  return { kind: 'unreadable' };
+}
+
 /**
  * The content script's message entry point. Returning null means "this message is
  * not for me" and the caller should pass it to the other listeners. It is a pure
@@ -1168,6 +1322,25 @@ export function tabHttpPort(
       return { ok: false, reason: reply.reason, observed: reply.observed === true };
     }
     throw new Error(`tab ${tabId} gave an unrecognised ChatGPT workspace observation`);
+  };
+  port.dotFile = async (url: string): Promise<DotFileResponse> => {
+    const reply = await withReplyTimeout(
+      send(tabId, { type: DOT_FILE_MESSAGE, url }), tabId, timeoutMs, 'the room file',
+    );
+    if (!isRecord(reply)) throw new Error(`tab ${tabId} gave no reply for the room file`);
+    if (reply.ok !== true) throw new Error(String(reply.error ?? 'tab refused the room file'));
+    if (typeof reply.status !== 'number') throw new Error(`tab ${tabId} replied with an unrecognised shape`);
+    const response: DotFileResponse = await httpResponseFromBackfillReplyAtWorkerBoundary(url, undefined, {
+      status: reply.status,
+      text: '',
+      chatgptAccountIdHeader: reply.chatgptAccountIdHeader,
+      chatgptAccountIdentity: reply.chatgptAccountIdentity,
+    }, identityStore);
+    if (typeof reply.retryAfter === 'string') response.retryAfter = reply.retryAfter;
+    if (reply.challenge === true) response.challenge = true;
+    if (reply.downloaded === true) response.downloaded = true;
+    if (reply.file !== undefined) response.file = dotFileBytes(reply.file);
+    return response;
   };
   port.claudeAccountIdentity = async (captureUrl: string): Promise<ClaudeAccountReading> => {
     try {
