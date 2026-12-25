@@ -469,7 +469,7 @@ the extension still delivers normally and coordination falls back to the
 existing platform scope (`apps/extension/lib/outbox.ts:110-120`,
 `apps/extension/lib/native-host.ts:1113-1157`,
 `crates/chat-stasher/src/nativehost.rs:1272-1346`, `:1507-1522`, `:2881-3096`,
-`crates/chat-stasher/src/inbox.rs:530-540`, `:971-973`).
+`crates/chat-stasher/src/inbox.rs:530-540`, `:975-977`).
 
 The bundle also names the **install** that captured it: three fields — a random
 UUID minted once per extension install, the browser family read from this
@@ -488,7 +488,8 @@ different browser, or a different label the user actually named, while the same
 `install_id` was already sealed under another is refused — the capture stays in
 your outbox, listed there as rejected with the refusal's own instruction, and
 is never merged with the first install's record
-(`crates/chat-stasher/src/inbox.rs:875-885`, `:1020-1081`;
+(`crates/chat-stasher/src/inbox.rs:875-890`;
+`crates/chat-stasher/src/install_identity.rs:38-134`;
 `crates/chat-stasher/src/nativehost.rs:3111-3115`;
 `apps/extension/lib/outbox.ts:503-548`). The stage also keeps,
 per install id, the browser and the names you gave, in
