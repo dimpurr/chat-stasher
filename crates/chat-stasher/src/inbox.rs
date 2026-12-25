@@ -50,7 +50,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::store;
+use crate::{install_identity, store};
 
 /// Suffix of a mid-write file; never consumed.
 pub const PART_SUFFIX: &str = ".part";
@@ -876,23 +876,27 @@ pub fn seal_payload(
         .map_err(SealError::Other)?;
 
     let _lock = lock_stage(stage).map_err(SealError::Lock)?;
-    if let (Some(install_id), Some(browser), Some(profile_label)) = (
+    let identity = match (
         parsed.install_id.as_deref(),
         parsed.browser.as_deref(),
         parsed.profile_label.as_deref(),
     ) {
-        if install_identity_conflicts(stage, install_id, browser, profile_label)
-            .map_err(SealError::Other)?
-        {
-            return Err(SealError::IdentityCollision);
-        }
-    }
+        (Some(install_id), Some(browser), Some(profile_label)) => Some(
+            install_identity::check(stage, install_id, browser, profile_label)
+                .map_err(SealError::Other)?
+                .ok_or(SealError::IdentityCollision)?,
+        ),
+        _ => None,
+    };
     let audit_key = crate::audit_store::configured_policy(stage).map_err(SealError::Other)?;
     let session_dir = store::session_shard_dir(stage, machine, &parsed.id);
 
     // Content-addressed idempotency: identical raw bytes already archived?
     let known = existing_file_shas(&session_dir).map_err(SealError::Other)?;
     if let Some(matched_shard) = known.get(&file_sha256) {
+        if let Some(identity) = &identity {
+            identity.record().map_err(SealError::Other)?;
+        }
         if let Some(key) = &audit_key {
             let path = store::sealed_shard_entries(&session_dir)
                 .map_err(SealError::Other)?
@@ -985,6 +989,11 @@ pub fn seal_payload(
         .context("serialise shard record")
         .map_err(SealError::Other)?;
 
+    // Before the shard, so the record can never lag behind what is sealed.
+    if let Some(identity) = &identity {
+        identity.record().map_err(SealError::Other)?;
+    }
+
     let shard = write_shard_atomic(
         stage,
         machine,
@@ -1018,70 +1027,6 @@ pub fn seal_payload(
         profile_label: record.profile_label.clone(),
         machine: Some(record.machine.clone()),
     }))
-}
-
-/// The label the extension writes while the user has not named the browser
-/// profile yet (schema: `contracts/inbox.schema.json`, `profile_label`). It is
-/// a placeholder, not a claim about which browser profile produced the
-/// bundle, so it can neither establish nor violate an identity binding.
-const UNNAMED_PROFILE_LABEL: &str = "Unnamed profile";
-
-/// Does `label` identify a browser profile the user actually named?
-fn names_a_profile(label: &str) -> bool {
-    label != UNNAMED_PROFILE_LABEL
-}
-
-/// Compare a stable install id against readable provenance already sealed in this local stage.
-/// Old shards without these fields cannot establish a conflict and remain compatible.
-/// A profile goes [unnamed → named] as its normal first-run flow, so a
-/// placeholder label on either side of the comparison is treated as the
-/// absence of a claim rather than as a different profile.
-fn install_identity_conflicts(
-    stage: &Path,
-    install_id: &str,
-    browser: &str,
-    profile_label: &str,
-) -> anyhow::Result<bool> {
-    let sessions = stage.join(store::SESSIONS_DIR);
-    let machines = match fs::read_dir(&sessions) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).with_context(|| format!("read {}", sessions.display())),
-    };
-    for machine in machines {
-        let machine = machine?;
-        if !machine.file_type()?.is_dir() {
-            continue;
-        }
-        for session in fs::read_dir(machine.path())? {
-            let session = session?;
-            if !session.file_type()?.is_dir() {
-                continue;
-            }
-            for (_, shard) in store::sealed_shard_entries(&session.path())? {
-                let raw = fs::read(&shard)
-                    .with_context(|| format!("read install provenance from {}", shard.display()))?;
-                for line in raw.split(|byte| *byte == b'\n') {
-                    let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
-                        continue;
-                    };
-                    let saved_browser = record.get("browser").and_then(|value| value.as_str());
-                    let saved_label = record.get("profile_label").and_then(|value| value.as_str());
-                    let label_conflict = saved_label.is_some_and(|saved| {
-                        names_a_profile(saved)
-                            && names_a_profile(profile_label)
-                            && saved != profile_label
-                    });
-                    if record.get("install_id").and_then(|value| value.as_str()) == Some(install_id)
-                        && (saved_browser != Some(browser) || label_conflict)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// Is `bytes` a validated bundle rather than a degraded raw-only record —

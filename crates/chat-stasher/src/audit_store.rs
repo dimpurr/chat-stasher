@@ -45,7 +45,7 @@ pub fn configured_policy(stage: &Path) -> Result<Option<JoinPolicy>> {
 /// Atomic replacement retains the existing prefix verbatim. A killed process
 /// leaves either the old complete file or the new complete file, never a torn
 /// append. The temporary file is removed by RAII on ordinary failures.
-fn durable_replace(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("audit output has no parent")?;
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;

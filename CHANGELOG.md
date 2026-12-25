@@ -740,6 +740,7 @@ under its own heading below.
 
 #### Fixed
 
+- **A browser save no longer re-reads the whole stage.** The check that refuses two browsers, or two named profiles, under one extension install id read and parsed every sealed shard on each save, so its time and memory grew with the stage. It now keeps a small record per install id in the stage and scans once when there is none.
 - **Antigravity transcripts are archived in full** where `transcript_full.jsonl` exists; the short file is used only when the full one is absent.
 - **Antigravity tool calls show their arguments** instead of "no input recorded".
 - **The end of a run closes only its own ssh connections**, and those of runs that have ended; a run working beside it keeps its own.
