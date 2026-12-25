@@ -17,7 +17,7 @@ use rustic_core::{FileType, Id, ReadBackend, RepositoryBackends, RusticResult, W
 use super::*;
 use crate::store::{self, BackupStore, StageWriter, StoreConfig};
 
-/// A slow link: every request waits, and the requests are counted.
+/// A slow link: every request waits, and the reads of packs are counted.
 #[derive(Debug, Default)]
 pub(crate) struct Link {
     delay: Duration,
@@ -28,14 +28,20 @@ pub(crate) struct Link {
 
 impl Link {
     fn request<T>(&self, kind: FileType, f: impl FnOnce() -> T) -> T {
-        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.most_in_flight.fetch_max(now, Ordering::SeqCst);
-        if kind == FileType::Pack {
+        // Only packs are what the proof reads. Snapshots and the index are read
+        // while opening, on the thread pool the whole process shares, and
+        // another test may have sized that one.
+        let pack = kind == FileType::Pack;
+        if pack {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(now, Ordering::SeqCst);
             self.pack_reads.fetch_add(1, Ordering::SeqCst);
         }
         std::thread::sleep(self.delay);
         let out = f();
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if pack {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
         out
     }
 }
