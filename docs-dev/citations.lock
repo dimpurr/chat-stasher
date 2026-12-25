@@ -764,53 +764,51 @@ crates/chat-stasher/src/grok_bot.rs:232-240  35d4c6988919  lines=9
 crates/chat-stasher/src/id.rs:239-298  6e7fe384c5fb  lines=60
   <- docs-dev/openclaw-scanner.md:97  :: pub const MAX_PATH_COMPONENT_BYTES: usize = 255;
 crates/chat-stasher/src/inbox.rs:57-60  5dde96cb7b9a  lines=4
-  <- docs-dev/privacy.md:570, docs-dev/privacy.md:1324  :: /// Subdirectory of the inbox where consumed files are reti…
+  <- docs-dev/privacy.md:596, docs-dev/privacy.md:1350  :: /// Subdirectory of the inbox where consumed files are reti…
 crates/chat-stasher/src/inbox.rs:59-60  c69ecbc73d8e  lines=2
   <- docs-dev/install.md:538  :: /// Suffix of a multi-bundle export file (`nativehost-proto…
 crates/chat-stasher/src/inbox.rs:66-68  3935abac04cb  lines=3
-  <- docs-dev/install.md:568, docs-dev/threat-model.md:641  :: pub const STAGE_LOCK_FILE: &str = ".ingest.lock";
+  <- docs-dev/install.md:568, docs-dev/threat-model.md:648  :: pub const STAGE_LOCK_FILE: &str = ".ingest.lock";
 crates/chat-stasher/src/inbox.rs:448-453  bcce48fa0bc4  lines=6
-  <- docs-dev/privacy.md:463  :: /// account fingerprint is computed from state outside the …
+  <- docs-dev/privacy.md:484  :: /// account fingerprint is computed from state outside the …
 crates/chat-stasher/src/inbox.rs:503-508  be25a57d61cc  lines=6
-  <- docs-dev/threat-model.md:398, docs-dev/threat-model.md:398  :: /// The `inbox@2` identity axis, preserved verbatim when th…
+  <- docs-dev/threat-model.md:405, docs-dev/threat-model.md:405  :: /// The `inbox@2` identity axis, preserved verbatim when th…
 crates/chat-stasher/src/inbox.rs:509-527  abff8979b232  lines=19
-  <- docs-dev/threat-model.md:399  :: #[serde(skip_serializing_if = "Option::is_none")]
+  <- docs-dev/threat-model.md:406  :: #[serde(skip_serializing_if = "Option::is_none")]
 crates/chat-stasher/src/inbox.rs:529-537  602333abb239  lines=9
-  <- docs-dev/privacy.md:464  :: account: Option<serde_json::Value>,
+  <- docs-dev/privacy.md:485  :: account: Option<serde_json::Value>,
 crates/chat-stasher/src/inbox.rs:530-540  6639dea3f5dd  lines=11
-  <- docs-dev/privacy.md:451  :: /// W218 · comparable account key derived by the native hos…
+  <- docs-dev/privacy.md:472  :: /// W218 · comparable account key derived by the native hos…
 crates/chat-stasher/src/inbox.rs:531  42bff107daca  lines=1
-  <- docs-dev/threat-model.md:400  :: /// by extension bundle bytes.
+  <- docs-dev/threat-model.md:407  :: /// by extension bundle bytes.
 crates/chat-stasher/src/inbox.rs:535-540  d4cd0be9ef23  lines=6
-  <- docs-dev/threat-model.md:738  :: install_id: Option<String>,
+  <- docs-dev/threat-model.md:745  :: install_id: Option<String>,
 crates/chat-stasher/src/inbox.rs:540  5bd2902af347  lines=1
-  <- docs-dev/threat-model.md:732  :: machine: String,
+  <- docs-dev/threat-model.md:739  :: machine: String,
 crates/chat-stasher/src/inbox.rs:548-570  46292023761e  lines=23
-  <- docs-dev/privacy.md:533  :: /// W50c · The **content fingerprint** the delivery was mad…
+  <- docs-dev/privacy.md:559  :: /// W50c · The **content fingerprint** the delivery was mad…
 crates/chat-stasher/src/inbox.rs:592-597  b425498bd497  lines=6
-  <- docs-dev/threat-model.md:398  :: }
+  <- docs-dev/threat-model.md:405  :: }
 crates/chat-stasher/src/inbox.rs:635-664  b5ed552e3748  lines=30
   <- docs-dev/openclaw-scanner.md:98  :: /// The stage session-directory name for a conversation: `<…
 crates/chat-stasher/src/inbox.rs:796-804  74c932413240  lines=9
-  <- docs-dev/threat-model.md:775  :: /// The variants exist because the callers have to answer d…
-crates/chat-stasher/src/inbox.rs:875-885  67213d742753  lines=11
-  <- docs-dev/privacy.md:470, docs-dev/threat-model.md:775  :: crate::test_identity_guard::refuse_fixture_write(&[parsed.i…
-crates/chat-stasher/src/inbox.rs:971-973  97e9d6af7d86  lines=3
-  <- docs-dev/privacy.md:451  :: identity: parsed.identity,
-crates/chat-stasher/src/inbox.rs:973  663d372c8179  lines=1
-  <- docs-dev/threat-model.md:400  :: account_key: account_key.map(str::to_string),
-crates/chat-stasher/src/inbox.rs:974-977  488fcbe9c4c7  lines=4
-  <- docs-dev/privacy.md:464  :: install_id: parsed.install_id,
-crates/chat-stasher/src/inbox.rs:1020-1081  9d576c6b4498  lines=62
-  <- docs-dev/privacy.md:470  :: }))
-crates/chat-stasher/src/inbox.rs:1026-1081  e5eb86fb13fc  lines=56
-  <- docs-dev/threat-model.md:775  :: /// bundle, so it can neither establish nor violate an iden…
-crates/chat-stasher/src/inbox.rs:1294-1322  2612dd531f44  lines=29
-  <- docs-dev/install.md:568, docs-dev/threat-model.md:641  :: .write(true)
-crates/chat-stasher/src/inbox.rs:1562-1570  07a89684eece  lines=9
-  <- docs-dev/threat-model.md:401  :: };
-crates/chat-stasher/src/inbox.rs:2207-2229  77fcf2eb736c  lines=23
-  <- docs-dev/threat-model.md:417  :: inbox.join("deepseek-sess-unk.json"),
+  <- docs-dev/threat-model.md:782  :: /// The variants exist because the callers have to answer d…
+crates/chat-stasher/src/inbox.rs:875-890  690e4df818a2  lines=16
+  <- docs-dev/privacy.md:491, docs-dev/threat-model.md:782  :: crate::test_identity_guard::refuse_fixture_write(&[parsed.i…
+crates/chat-stasher/src/inbox.rs:975-977  97e9d6af7d86  lines=3
+  <- docs-dev/privacy.md:472  :: identity: parsed.identity,
+crates/chat-stasher/src/inbox.rs:977  663d372c8179  lines=1
+  <- docs-dev/threat-model.md:407  :: account_key: account_key.map(str::to_string),
+crates/chat-stasher/src/inbox.rs:978-981  488fcbe9c4c7  lines=4
+  <- docs-dev/privacy.md:485  :: install_id: parsed.install_id,
+crates/chat-stasher/src/inbox.rs:1239-1267  2612dd531f44  lines=29
+  <- docs-dev/install.md:568, docs-dev/threat-model.md:648  :: .write(true)
+crates/chat-stasher/src/inbox.rs:1507-1515  07a89684eece  lines=9
+  <- docs-dev/threat-model.md:408  :: };
+crates/chat-stasher/src/inbox.rs:2152-2174  77fcf2eb736c  lines=23
+  <- docs-dev/threat-model.md:424  :: inbox.join("deepseek-sess-unk.json"),
+crates/chat-stasher/src/install_identity.rs:38-134  272d9b60c9e0  lines=97
+  <- docs-dev/privacy.md:492, docs-dev/threat-model.md:783  :: /// The label the extension writes while the user has not n…
 crates/chat-stasher/src/letta.rs:236-246  72e855d41735  lines=11
   <- docs-dev/privacy.md:253, docs-dev/threat-model.md:55, docs-dev/threat-model.md:67  :: ) -> Result<Self> {
 crates/chat-stasher/src/main.rs:121  51c934204980  lines=1
