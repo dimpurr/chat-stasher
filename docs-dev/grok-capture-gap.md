@@ -63,7 +63,7 @@ causes fit the numbers and the code cannot yet distinguish them:
   backend honours the integer form, the `pageToken` this plan sends is
   ignored, every "next" page repeats the first, and the engine's
   repeat-page guard halts the enumeration as `shape-changed` — a
-  permanent halt (`apps/extension/lib/backfill/engine.ts:2368-2384`).
+  permanent halt (`apps/extension/lib/backfill/engine.ts:2372-2388`).
   An auth failure on the list request would halt just as early, before
   any page is archived.
 

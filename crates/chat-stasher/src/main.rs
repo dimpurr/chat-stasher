@@ -15453,9 +15453,9 @@ fn stage_reclaim_decide_and_run(
     if let Err(e) = clock {
         return format!("waiting: {e:#}; nothing is deleted");
     }
-    let every = stagepolicy::reclaim_every_days(config);
+    let cadence = stagepolicy::cadence(config);
     let record = reclaimstate::load_stage(&env.state_dir, &id, owner);
-    match stagepolicy::due_for(source, now, &record, every) {
+    match stagepolicy::due_for(source, now, &record, cadence) {
         Due::Now => {}
         Due::NotBefore(at, reason) => {
             let why = match reason {
@@ -15466,13 +15466,13 @@ fn stage_reclaim_decide_and_run(
             };
             return format!(
                 "{words} · next due {} ({why})",
-                destdiag::next_due_words(Due::NotBefore(at, reason), every, true)
+                destdiag::next_due_words(Due::NotBefore(at, reason), cadence, true)
             );
         }
         due @ Due::ClockUnusable => {
             return format!(
                 "{words} · next due {}; nothing is deleted",
-                destdiag::next_due_words(due, every, true)
+                destdiag::next_due_words(due, cadence, true)
             )
         }
     }
@@ -15511,7 +15511,7 @@ fn stage_reclaim_decide_and_run(
     }
 
     let still_due = |record: &chat_stasher::reclaimstate::StageRecordRead| {
-        stagepolicy::due_for(source, now, record, every) == Due::Now
+        stagepolicy::due_for(source, now, record, cadence) == Due::Now
     };
     let run = stagereclaim::reclaim_stage_locked(stagereclaim::LockedRequest {
         stage,
@@ -15627,19 +15627,25 @@ fn record_auto_for_stage(config: &Config, stage: &Path, id: &str) -> Result<(), 
         && written.stage.as_ref().and_then(|stage| stage.reclaim) == Some(StageReclaimChoice::Auto)
         && chat_stasher::stagepolicy::config_covers_stage(&written, id);
     if reads_back {
-        // The written answer takes over the job's count rather than starting
-        // one of its own.
-        let taken_over = unix_now_secs().ok_or_else(|| "the clock is unusable".to_string())?;
-        chat_stasher::reclaimstate::note_auto(
-            &chat_stasher::collect::default_state_dir(),
-            id,
-            None,
-            taken_over,
-        )
-        .map_err(|e| format!("{e:#}"))
+        take_over_weekly_clock(&chat_stasher::collect::default_state_dir(), id)
     } else {
         Err("the config did not read back `[stage]`".to_string())
     }
+}
+
+/// The written answer takes over the weekly job's count rather than starting one
+/// of its own: the interval counts from the reclaim that was just completed, and
+/// the longer first wait does not apply.
+fn take_over_weekly_clock(state_dir: &Path, id: &str) -> Result<(), String> {
+    use chat_stasher::reclaimstate::{self, StageRecordRead};
+    let reclaimed = match reclaimstate::load_stage(state_dir, id, None) {
+        StageRecordRead::Present(record) => record.last_applied_ok_unix,
+        _ => None,
+    };
+    let since = reclaimed
+        .or_else(unix_now_secs)
+        .ok_or_else(|| "the clock is unusable".to_string())?;
+    reclaimstate::note_auto(state_dir, id, None, since).map_err(|e| format!("{e:#}"))
 }
 
 /// Remove the weekly reclaim job of this platform's scheduler.
@@ -15833,11 +15839,12 @@ fn cmd_stage_reclaim(choice: StageReclaimChoice, stage: Option<PathBuf>) -> Exit
         "stage reclaim: `[stage] reclaim = \"{}\"` for {path}",
         choice.word()
     );
+    let cadence = chat_stasher::stagepolicy::cadence(&config);
     match choice {
         StageReclaimChoice::Auto => println!(
-            "stage reclaim: backup runs delete staged bodies every {} day(s), only after the \
-             archive proves it holds them",
-            chat_stasher::stagepolicy::DEFAULT_RECLAIM_EVERY_DAYS
+            "stage reclaim: backup runs delete staged bodies every {} day(s), the first time \
+             {} day(s) after this was switched on, only after the archive proves it holds them",
+            cadence.every_days, cadence.first_days
         ),
         StageReclaimChoice::Off => println!(
             "stage reclaim: nothing is deleted from this stage; an installed weekly reclaim job \
@@ -21200,9 +21207,10 @@ fn setup_stage_reclaim(
         .and_then(|path| Config::set_stage_policy(path, choice));
     match (written, choice) {
         (Ok(_), StageReclaimChoice::Auto) => say(format!(
-            "setup: backup runs will delete staged bodies every {} days, only after the archive \
-             proves it holds them (`chat-stasher stage reclaim off` stops that)",
-            chat_stasher::stagepolicy::DEFAULT_RECLAIM_EVERY_DAYS
+            "setup: backup runs will delete staged bodies every day, the first time in {} days, \
+             only after the archive proves it holds them (`chat-stasher stage reclaim off` stops \
+             that)",
+            chat_stasher::stagepolicy::DEFAULT_FIRST_RECLAIM_DAYS
         )),
         (Ok(_), StageReclaimChoice::Off) => say(
             "setup: backup runs delete nothing from this stage (`[stage] reclaim = \"off\"`)"

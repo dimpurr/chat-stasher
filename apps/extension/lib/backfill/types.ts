@@ -1411,6 +1411,10 @@ export type StopReason =
   | 'detail-empty-parked'
   | 'budget-exhausted'
   | 'daily-cap'
+  /** This hour's share of the daily cap is used; it goes on by itself in the next hour. */
+  | 'hourly-share'
+  /** The site limited this browser too often today; history goes on tomorrow. */
+  | 'limited-today'
   | 'aborted'
   /**
    * W2: the delivery exit (this machine's native host) is unreachable ⇒ this leg

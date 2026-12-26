@@ -8,6 +8,8 @@ import { runDotJob } from '../lib/backfill/dot-run';
 import { dotStatusRows, type DotState } from '../lib/backfill/dot';
 import { memoryStore, type BackfillStore } from '../lib/backfill/store';
 import { openLedger } from '../lib/backfill/ledger';
+import { withLimitsToday } from '../lib/backfill/daily-budget';
+import { dayKeyOf } from '../lib/backfill/types';
 import { DEEPSEEK_LIST_PATH } from '../lib/backfill/enumerate';
 import { fingerprintedChatGptScope } from '../lib/backfill/chatgpt-workspace';
 import { DEFAULT_PACE, type Clock } from '../lib/backfill/pace';
@@ -129,6 +131,37 @@ describe('a 429 stops every asker of the platform', () => {
     await w.everyAsker();
     expect(w.asked.length).toBeGreaterThan(sent);
     expect(await w.stop()).toBeNull();
+  });
+
+  it('a second one on the same day, after a success in between, leaves history for tomorrow and Dot running', async () => {
+    const w = await seeded();
+    const limited = async () => {
+      w.faults.body = { status: 429 };
+      await w.history('default');
+      delete w.faults.body;
+      w.later(16 * MIN);
+    };
+    for (let i = 0; i < 3; i += 1) await w.dot();
+    w.later(HOUR);
+    await limited();
+    await w.history('default');
+    expect(w.asked.at(-1)!.kind).toBe('body');
+    expect(await w.stop()).toBeNull();
+    await limited();
+    const rows = [{ platform: 'chatgpt', paused_reason: null }, { platform: 'grok', paused_reason: null }];
+    const today = [['cs_daily_v1:chatgpt', await w.store.load('cs_daily_v1:chatgpt')]] as const;
+    expect(withLimitsToday(rows, today, dayKeyOf(w.now())).map((row) => row.paused_reason))
+      .toEqual(['rate limited 2 time(s) today; history goes on tomorrow', null]);
+    const sent = w.asked.length;
+    for (const scope of ['default', ACCOUNT, 'fresh-scope-that-lists']) {
+      expect((await w.history(scope)).stopped).toBe('limited-today');
+    }
+    expect(w.asked).toHaveLength(sent);
+    await w.dot();
+    expect(w.asked.slice(sent).map((a) => a.kind)).toContain('messages');
+    w.later(24 * HOUR);
+    await w.history('default');
+    expect(w.asked.at(-1)!.kind).toBe('body');
   });
 
   it.each([['3600', HOUR], ['60', 15 * MIN], [undefined, 15 * MIN]])(
@@ -314,7 +347,7 @@ describe('what a person sees', () => {
     const { siteStops, withSiteStops } = await import('../lib/backfill/site-stop');
     const snapshot = { [STOP_KEY]: await w.stop() };
     const rows = withSiteStops(
-      await dotStatusRows([`cs_dot_v1:${ACCOUNT}`], (key) => w.store.load(key)),
+      await dotStatusRows([`cs_dot_v1:${ACCOUNT}`], (key) => w.store.load(key), w.now()),
       siteStops(Object.entries(snapshot), w.now()),
     );
     expect(rows.map((r) => r.platform)).toEqual(['chatgpt-dot', 'chatgpt-dot-calls']);

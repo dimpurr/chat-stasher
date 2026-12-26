@@ -911,6 +911,8 @@ tick:
     #    `halted` above names no cause either — this line says which of the two a skip was, not why.
     waitingRetry: this platform is inside its backoff, and will be asked again by itself
     dailyCap: today's body quota for this platform was already spent
+    hourlyShare: this hour's share of the daily quota is used, and it goes on by itself in the next hour
+    limitedToday: this platform said "too many requests" twice today, so its history goes on tomorrow
     stateUnreadable: this platform's saved progress record could not be read, so it was left untouched
     accountSuspended: this platform is holding its place for its own account, and resumes once that account is used again
     unknown: "a skip reason this build does not know: {reason}"

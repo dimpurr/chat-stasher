@@ -19,7 +19,7 @@ import { runDotAssets } from './dot-assets';
 import { runDotCalls } from './dot-calls';
 import type { DotFileResponse, HttpPort, HttpResponse, SinkOutcome } from './engine';
 import { guardSite, SITE_LIMIT_BASE_MS, SITE_WAIT_MAX_MS, siteTroubled, SiteStopped } from './site-stop';
-import { dailyReserve, sharedPace, updateDaily } from './daily-budget';
+import { countHistory, historyHold, sharedPace, updateDaily } from './daily-budget';
 import { drawDailyCap, Pacer, type Clock, type PacePlan } from './pace';
 import { systemRandom, type RandomFn } from './random';
 import type { BackfillStore } from './store';
@@ -96,13 +96,20 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     });
     if (job.pace.maxPerDay !== null) {
       const cap = Math.min(today.cap ?? job.pace.maxPerDay, job.pace.maxPerDay);
-      if (today.count + cost - 1 >= cap - (fresh ? 0 : dailyReserve(today, cap, clock.now()))) return { kind: 'end' };
+      if (today.count + cost - 1 >= cap) return { kind: 'end' };
+      if (!fresh && historyHold('chatgpt', today, cap, clock.now(), cost)) return { kind: 'end' };
+    } else if (!fresh && historyHold('chatgpt', today, null, clock.now())) {
+      return { kind: 'end' };
     }
     await pacer.gate();
     state.lastAt = pacer.lastAt ?? undefined;
     await updateDaily(store, 'chatgpt', day, (budget) => {
-      budget.count += 1;
-      if (fresh) budget.dots += 1;
+      if (fresh) {
+        budget.count += 1;
+        budget.dots += 1;
+      } else {
+        countHistory(budget, clock.now());
+      }
     });
     await store.save(key, state);
     let res: T;
@@ -121,7 +128,7 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     }
     // The download behind a file is a request of its own.
     if ((res as DotFileResponse).downloaded) {
-      await updateDaily(store, 'chatgpt', day, (budget) => { budget.count += 1; });
+      await updateDaily(store, 'chatgpt', day, (budget) => { countHistory(budget, clock.now()); });
     }
     // A 403 here may only mean that this account has no access to Dots.
     if (res.status === 403) return { kind: 'failed', why: 'HTTP 403', status: 403 };

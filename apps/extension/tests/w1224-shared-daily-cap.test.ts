@@ -9,7 +9,7 @@ import { DEEPSEEK_LIST_PATH } from '../lib/backfill/enumerate';
 import { openLedger } from '../lib/backfill/ledger';
 import { idsHeldElsewhere } from '../lib/backfill/chatgpt-account-ledgers';
 import { fingerprintedChatGptScope } from '../lib/backfill/chatgpt-workspace';
-import { dailyReserve, readDaily } from '../lib/backfill/daily-budget';
+import { countHistory, dailyReserve, historyHold, readDaily, type DailyBudget } from '../lib/backfill/daily-budget';
 import { dayKeyOf, headerOf, initialState, stateKey } from '../lib/backfill/types';
 import { buildCoverage, type CoverageInput } from '../lib/coverage';
 import { coverageView } from '../lib/coverage-view';
@@ -108,6 +108,32 @@ describe('one daily cap per platform and install', () => {
     expect(dailyReserve(dot, 171, at(24) - 1)).toBe(1);
     // Never more than half, so history always moves.
     expect(dailyReserve(dot, 8, at(0))).toBe(4);
+  });
+
+  it('spreads ChatGPT history over the day, and still uses the whole cap', () => {
+    const HOUR = 60 * 60_000;
+    const midnight = Date.UTC(2026, 11, 26);
+    const spend = (platform: string, hasDots: boolean) => {
+      const budget: DailyBudget = { day: 'd', count: 0, dots: 0, ...(hasDots ? { hasDots: true as const } : {}) };
+      return Array.from({ length: 24 }, (_, hour) => {
+        let made = 0;
+        for (let at = midnight + hour * HOUR; at < midnight + (hour + 1) * HOUR; at += 70_000) {
+          if (historyHold(platform, budget, 171, at)) continue;
+          countHistory(budget, at);
+          made += 1;
+        }
+        return made;
+      });
+    };
+    const total = (hours: number[]) => hours.reduce((a, b) => a + b, 0);
+    const spread = spend('chatgpt', false);
+    expect(Math.max(...spread)).toBe(15);
+    expect(total(spread)).toBe(171);
+    expect(Math.max(...spend('chatgpt', true))).toBe(15);
+    expect(total(spend('chatgpt', true))).toBeGreaterThan(165);
+    expect(Math.max(...spend('deepseek', false))).toBeGreaterThan(50);
+    // A file is two requests, even where an hour's share is one.
+    expect(historyHold('chatgpt', { day: 'd', count: 0, dots: 0 }, 6, midnight, 2)).toBeNull();
   });
 });
 

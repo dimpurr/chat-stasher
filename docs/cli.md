@@ -336,7 +336,7 @@ Exit codes: `0` reclaimable or reclaimed · `1` blocked, or refused because `[st
 
 ### `stage reclaim`
 
-`chat-stasher stage reclaim auto|off [--stage <dir>]` writes the retention answer into [`[stage]`](config.md#stage). With `auto`, backup runs remove proven staged bodies, the first time a full interval after the switch. With `off`, nothing removes them, the weekly job included. A `--stage` that names another directory than `[stage] path` is refused and nothing is written.
+`chat-stasher stage reclaim auto|off [--stage <dir>]` writes the retention answer into [`[stage]`](config.md#stage). With `auto`, backup runs remove proven staged bodies, the first time seven days after the switch, then daily, unless `reclaim_every_days` says otherwise. With `off`, nothing removes them, the weekly job included. A `--stage` that names another directory than `[stage] path` is refused and nothing is written.
 
 Exit codes: `0` recorded · `1` the config could not be written · `2` usage error, or another `[stage] path`.
 

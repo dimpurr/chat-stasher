@@ -281,7 +281,7 @@ describe('scheduled tasks', () => {
     await w.run(8);
     expect(w.assets('task')[0]).toMatchObject({ asset_id: 'task-1', task: { prompt: 'do the thing', next_run_times: [at(20)] } });
     expect(w.assets('task')[0]!.task).not.toHaveProperty('account_user_id');
-    const rows = await dotStatusRows([await w.key()], (k) => w.store.load(k));
+    const rows = await dotStatusRows([await w.key()], (k) => w.store.load(k), w.now());
     expect(rows.find((r) => r.platform === 'chatgpt-dot-assets')!.paused_reason).toContain('more scheduled tasks');
     w.site.tasks = [taskOf('task-1', {
       next_run_times: [at(99)], last_run_time: at(98), updated_at: at(98),
@@ -312,7 +312,7 @@ describe('room files', () => {
       method: 'GET', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
     }) }]);
     const everything = JSON.stringify([w.replies.filter((r) => !JSON.stringify(r).includes('"items"')),
-      w.delivered, logs, await Promise.all((await w.store.keys()).map((k) => w.store.load(k)))]);
+      w.delivered, logs, await Promise.all((await w.store.keys()).map((k) => w.store.load(k), w.now()))]);
     expect(everything).not.toContain(SECRET);
     expect(everything).not.toContain('oaiusercontent');
     // Every request made, and the download as one more.
@@ -459,7 +459,7 @@ describe('what a person sees', () => {
   it('a status row of its own with the accepted keys, and the popup line', async () => {
     const w = world(withAll);
     await w.run(12);
-    const rows = await dotStatusRows([await w.key()], (k) => w.store.load(k));
+    const rows = await dotStatusRows([await w.key()], (k) => w.store.load(k), w.now());
     const row = rows.find((r) => r.platform === 'chatgpt-dot-assets')!;
     expect(row).toEqual({
       platform: 'chatgpt-dot-assets', captured_by_this_browser: 3, pending: 0, paused_reason: null,

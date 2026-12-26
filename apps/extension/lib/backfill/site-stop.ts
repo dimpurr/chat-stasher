@@ -4,13 +4,13 @@
  * (ADR-014: on a limit or a changed interface, stop and show it).
  *
  * The record is kept in storage, so a restart does not forget it. One success
- * clears it. Live capture of what the user opens never asks here: it sends no
+ * clears it; how often the site limited us today is kept in the daily budget. Live capture of what the user opens never asks here: it sends no
  * request of its own.
  */
 import type { HttpPort, HttpResponse } from './engine';
 import type { BackfillStore } from './store';
-import { inPlatformOrder } from './daily-budget';
-import { parseRetryAfterMs } from './types';
+import { inPlatformOrder, updateDaily } from './daily-budget';
+import { dayKeyOf, parseRetryAfterMs } from './types';
 
 export const SITE_STOP_PREFIX = 'cs_site_stop_v1:';
 const MINUTE = 60_000;
@@ -166,8 +166,12 @@ function apply(held: Stored, fault: SiteFault, now: number): SiteRecord {
 
 export function siteFailed(store: BackfillStore, platform: string, fault: SiteFault, now: number): Promise<void> {
   return change(store, platform, async () => {
-    const next = apply(await load(store, platform), fault, now);
+    const held = await load(store, platform);
+    const next = apply(held, fault, now);
     await put(store, platform, next);
+    if ((next.rate ?? 0) > (held?.rate ?? 0)) {
+      await updateDaily(store, platform, dayKeyOf(now), (day) => { day.limits = (day.limits ?? 0) + 1; });
+    }
     const stop = stopOf(next, now);
     if (stop) console.info(`[chat-stasher] requests to ${platform} stopped: ${stop.why}`);
   });

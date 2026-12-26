@@ -161,14 +161,18 @@ describe('C19 task 3 · BUG-3: the body-fetch minimum interval must take effect 
     const server = syntheticPort();
     const clock = fakeClock();
 
-    const r = await runBackfill({
+    const once = () => runBackfill({
       platform: 'chatgpt', origin: ORIGIN, scope: 'acct-fixture-1',
       store, http: server.port, clock,
       pace: { enumerate: { minIntervalMs: 0, maxPerDay: null }, detail: { minIntervalMs: 20_000, maxPerDay: 2 } },
     });
+    const first = await once();
+    expect(first.stopped).toBe('hourly-share');
+    await clock.sleep(60 * 60_000);
+    const r = await once();
     console.log('[C19-3] stop reason with a daily cap of 2 =', r.stopped, 'cleared =', r.archivedThisRun.length);
     expect(r.stopped).toBe('daily-cap');
-    expect(r.archivedThisRun.length).toBe(2);
+    expect(first.archivedThisRun.length + r.archivedThisRun.length).toBe(2);
   });
 });
 

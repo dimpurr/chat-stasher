@@ -8,7 +8,7 @@ import type { HttpResponse } from '../lib/backfill/engine';
 import { runDotJob } from '../lib/backfill/dot-run';
 import { dotStatusRows, dotSummary, type DotState } from '../lib/backfill/dot';
 import { memoryStore } from '../lib/backfill/store';
-import { dailyReserve, readDaily, updateDaily } from '../lib/backfill/daily-budget';
+import { countHistory, historyHold, readDaily, updateDaily } from '../lib/backfill/daily-budget';
 import { checkBackfillRequest } from '../lib/backfill/tab-port';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
 import { needsChatgptAccountHeader, needsChatgptBearer } from '../lib/platform-auth';
@@ -399,7 +399,7 @@ describe('refusals and limits', () => {
     expect(w.asked).toHaveLength(asked);
   });
 
-  it('with history taking all it may, the room is still read every hour of the day', async () => {
+  it('with history taking all it may, the room is still read hourly all day', async () => {
     const cap = 171;
     // 29 stored transcripts fall due for their later check just after midnight, as measured on 2026-12-26.
     const w = world([said(1), said(2), ...Array.from({ length: 29 }, (_, i) => card(i + 3, `rtc_old_${i}`))],
@@ -416,14 +416,15 @@ describe('refusals and limits', () => {
       // History asks once a wake for as long as the shared rule lets it.
       await updateDaily(w.store, 'chatgpt', dayKeyOf(w.now()), (budget) => {
         budget.cap ??= cap;
-        if (budget.count < budget.cap - dailyReserve(budget, budget.cap, w.now())) { budget.count += 1; history += 1; }
+        if (historyHold('chatgpt', budget, budget.cap, w.now()) === null) { countHistory(budget, w.now()); history += 1; }
       });
       if (w.messages.length === 31 && w.now() > midnight + 15 * HOUR) w.messages.push(card(40, 'rtc_new', { ended_at: iso(w.now()) }));
       atMost = Math.max(atMost, await spent());
     }
     const reads = w.asked.slice(from).filter((a) => a.path.endsWith('/messages')).map((a) => a.at);
-    const hours = new Set(reads.map((at) => Math.floor((at - midnight) / HOUR)));
-    expect([...hours].filter((hour) => hour >= 0 && hour < 24)).toHaveLength(24);
+    // A read is due an hour after the last one and goes out at a wake after that.
+    const gaps = [midnight, ...reads.filter((at) => at > midnight), midnight + DAY].map((at, i, all) => at - (all[i - 1] ?? at));
+    expect(Math.max(...gaps)).toBeLessThan(75 * MIN);
     expect(w.records('rtc_new')).toHaveLength(1);
     expect(atMost).toBeLessThanOrEqual(cap);
     expect(history).toBeGreaterThan(60);
@@ -497,12 +498,12 @@ describe('what the status report and the popup say', () => {
     w.transcripts.rtc_c = { status: 'unavailable' };
     await w.run(1);
     const load = async (key: string) => w.store.load(key);
-    expect(await dotStatusRows([KEY], load)).toContainEqual({
+    expect(await dotStatusRows([KEY], load, w.now())).toContainEqual({
       platform: 'chatgpt-dot-calls', captured_by_this_browser: 1, pending: 2,
       paused_reason: null, account_fingerprint: FP,
     });
     await w.elapse(45 * DAY, HOUR);
-    expect(await dotStatusRows([KEY], load)).toContainEqual({
+    expect(await dotStatusRows([KEY], load, w.now())).toContainEqual({
       platform: 'chatgpt-dot-calls', captured_by_this_browser: 1, pending: 0,
       paused_reason: '2 transcripts not available on the site', account_fingerprint: FP,
     });

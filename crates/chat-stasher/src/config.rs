@@ -2466,8 +2466,9 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# chat-stasher configuration
 # otherwise nothing is deleted.
 # reclaim = "auto"
 #
-# Days between two automatic reclaims, 1 to 90. Default 7.
-# reclaim_every_days = 7
+# Days between two automatic reclaims, 1 to 90. Without this line: every day,
+# the first time seven days after `auto` is switched on.
+# reclaim_every_days = 1
 #
 # Stage size alarm only: never a stop and never a forced delete. Wins over
 # `[reclaim] stage_cap_bytes`. Default 10 GiB.

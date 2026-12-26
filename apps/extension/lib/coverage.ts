@@ -605,6 +605,10 @@ export function describeSkipReason(reason: string | null): string {
       return t('tick.skip.waitingRetry');
     case 'daily-cap':
       return t('tick.skip.dailyCap');
+    case 'hourly-share':
+      return t('tick.skip.hourlyShare');
+    case 'limited-today':
+      return t('tick.skip.limitedToday');
     case 'state-unreadable':
       return t('tick.skip.stateUnreadable');
     case 'account-suspended':

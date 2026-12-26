@@ -175,7 +175,7 @@ reclaim = "auto"   # or "off"
 ```
 
 - `chat-stasher setup` writes `auto` on a fresh install. `setup --no-stage-reclaim` writes `off`.
-- With `auto`, the first clean-up comes **seven days** after you switch it on, then every seven days (`reclaim_every_days`). This also holds when you switch it back on after `off`, after an unanswered stage or after an error in `[stage]`, however long ago the last clean-up was. If you edit the file by hand, the seven days start at the next backup run.
+- With `auto`, the first clean-up comes **seven days** after you switch it on, then once a day. `reclaim_every_days` sets another interval, for the first wait as well. This also holds when you switch it back on after `off`, after an unanswered stage or after an error in `[stage]`, however long ago the last clean-up was. If you edit the file by hand, the seven days start at the next backup run.
 - `off` means off: `reclaim-stage --apply` on this stage, including the one a weekly job runs, deletes nothing, exits `1` and says why. `--even-if-off` does it once by hand. An error in `[stage]` stops `reclaim-stage --apply` too.
 - `chat-stasher stage reclaim auto|off` answers for the directory `[stage] path` names. With a `--stage` that names another directory it writes nothing; edit `[stage] path` first.
 - A staged session is removed only when **every destination that has to prove it** holds exactly those bytes in the archive. A destination that is lagging or was never pushed is not asked, and at least one must answer. If one that has to answer cannot, nothing is removed. At least one of them must be off the disk that holds the stage.
@@ -188,7 +188,7 @@ reclaim = "auto"   # or "off"
 
 | Your machine | What happens |
 |---|---|
-| The weekly job from an earlier version is installed for this stage, loaded, and runs `--apply` | Treated as `auto`. A backup run does the clean-up a day before the weekly job would, so that after the first one it completes itself it can write `[stage]` and remove the weekly job. A job with its own `--repo`, `--key-file`, `--connections` or `--option` is left in place. |
+| The weekly job from an earlier version is installed for this stage, loaded, and runs `--apply` | Treated as `auto`. A backup run does the clean-up a day after the last one (at the latest a day before the weekly job would), so that after the first one it completes itself it can write `[stage]` and remove the weekly job. A job with its own `--repo`, `--key-file`, `--connections` or `--option` is left in place. |
 | No weekly job | **Undecided.** Nothing is deleted, however large the stage grows, and `status` says so. Answer once: `chat-stasher stage reclaim auto` or `chat-stasher stage reclaim off`. |
 
 `[stage] reclaim` speaks only for the directory `[stage] path` names. A run with another `--stage` deletes nothing.

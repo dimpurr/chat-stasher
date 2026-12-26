@@ -342,14 +342,20 @@ describe('C11 criterion 4 · throttling takes effect (enumeration and body-fetch
   it('hitting the daily cap stops gently (not a halt — a daily-cap)', async () => {
     const store = memoryStore();
     const backend = fakeBackend(ids(10));
-    const run = await runBackfill({
-      platform: 'chatgpt', origin: ORIGIN, scope: 'cap', store,
-      http: backend.http, clock: fakeClock(),
+    const clock = fakeClock();
+    const once = () => runBackfill({
+      platform: 'chatgpt', origin: ORIGIN, scope: 'cap', store, http: backend.http, clock,
       pace: { enumerate: DEFAULT_ENUM_PACE, detail: { minIntervalMs: 20_000, maxPerDay: 3 } },
     });
+    // ChatGPT's cap is spread over the day: this one gives one body an hour.
+    for (let hour = 0; hour < 2; hour += 1) {
+      expect((await once()).stopped).toBe('hourly-share');
+      await clock.sleep(60 * 60_000);
+    }
+    const run = await once();
     console.log('[C11-4] daily cap of 3 => stopped =', run.stopped, '| fetched today =', run.state.detailToday.count);
     expect(run.stopped).toBe('daily-cap');
-    expect(run.archivedThisRun).toHaveLength(3);
+    expect(run.state.detailToday.count).toBe(3);
     expect(run.halted).toBeNull(); // a normal gentle pause should leave no halt trace
   });
 });

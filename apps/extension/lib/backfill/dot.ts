@@ -431,6 +431,16 @@ export interface DotStatusRow {
   account_fingerprint?: string;
 }
 
+/** A room not read for this long is said to be so; it is due every hour. */
+export const DOT_UNREAD_MS = 3 * DOT_CHECK_INTERVAL_MS;
+
+/** "not read since …" for the listed room that has waited longest, or null. */
+function unread(value: unknown, now: number): string | null {
+  const rooms = Object.values((value as { rooms?: Record<string, DotRoomState> } | null)?.rooms ?? {});
+  const oldest = Math.min(...rooms.filter((room) => !room.unlisted && room.checkedAt !== undefined).map((room) => room.checkedAt!));
+  return now - oldest >= DOT_UNREAD_MS ? `not read since ${new Date(oldest).toISOString()}` : null;
+}
+
 /**
  * The `chatgpt-dot` rows of `chat-stasher/ext-status@1`: a platform row of their
  * own, with only the keys every host already accepts. One per account.
@@ -438,18 +448,20 @@ export interface DotStatusRow {
 export async function dotStatusRows(
   keys: readonly string[],
   load: (key: string) => Promise<unknown>,
+  now: number,
 ): Promise<DotStatusRow[]> {
   const rows: DotStatusRow[] = [];
   for (const key of keys) {
     if (!key.startsWith(DOT_STATE_PREFIX) && key !== DOT_WAITING_KEY) continue;
-    const summary = dotSummaries([[key, await load(key)]]);
+    const value = await load(key);
+    const summary = dotSummaries([[key, value]]);
     if (!summary) continue;
     const fingerprint = /([0-9a-f]{64})$/.exec(key)?.[1];
     rows.push({
       platform: 'chatgpt-dot',
       captured_by_this_browser: summary.captured,
       pending: summary.pending,
-      paused_reason: summary.paused,
+      paused_reason: summary.paused ?? (key === DOT_WAITING_KEY ? null : unread(value, now)),
       ...(fingerprint ? { account_fingerprint: fingerprint } : {}),
     });
     const extra = (platform: 'chatgpt-dot-calls' | 'chatgpt-dot-assets', counts: DotCallCounts | undefined, gone: string): void => {

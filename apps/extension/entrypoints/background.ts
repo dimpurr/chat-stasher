@@ -120,7 +120,7 @@ import {
   applyVerdict, askSite, guardSite, SITE_ANSWER_MESSAGE, siteStop, siteStops, siteVerdictFrom, withSiteStops,
   type SiteVerdict,
 } from '../lib/backfill/site-stop';
-import { dailyReserve, readDaily } from '../lib/backfill/daily-budget';
+import { historyHold, readDaily, withLimitsToday, type HistoryHold } from '../lib/backfill/daily-budget';
 import { ledgerStanding, noteChatGptAccount, readChatGptAccounts } from '../lib/backfill/chatgpt-account-ledgers';
 import { migrateChatGptWorkspaceScopes } from '../lib/backfill/chatgpt-scope-migration';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
@@ -1951,6 +1951,8 @@ async function tickHoldReason(
  *    the engine computes — one arithmetic, two readers, or the skip would fire on
  *    a scope the engine would have fetched for, which is a starvation, not a
  *    saving.
+ *  · `hourly-share` / `limited-today` — the same question (`historyHold`), with the
+ *    hour's share of the cap or the day's rate limits as the answer.
  *  · `state-unreadable` — what sits at this scope's key is not a record this build
  *    can read, which is `openLedger`'s refusal with the same words, asked through
  *    the **same function** (`unreadableStateRefusal`, W47's one decision): the run
@@ -1983,7 +1985,7 @@ async function tickIdleReason(
   platform: string,
   scope: string,
   now: number,
-): Promise<'daily-cap' | 'state-unreadable' | null> {
+): Promise<HistoryHold | 'state-unreadable' | null> {
   if (!store) return null;
   const plan = backfillPlanFor(platform);
   // A plan with no body route never reaches the cap check: it either finishes
@@ -1998,6 +2000,8 @@ async function tickIdleReason(
   //    through to "not a header, therefore no cap".
   if (unreadableStateRefusal(raw, platform, scope) !== null) return 'state-unreadable';
   if (!isHeader(raw)) return null;
+  const today = await readDaily(store, platform, dayKeyOf(now));
+  if (historyHold(platform, today, null, now)) return 'limited-today';
   const maxPerDay = (backfillPaceOverride?.pace ?? DEFAULT_PACE).detail.maxPerDay;
   if (maxPerDay === null) return null;
   // The list must be finished, or the run would still issue list requests first
@@ -2020,9 +2024,7 @@ async function tickIdleReason(
       || (raw.pendingCount > 0 && parkedCount >= raw.pendingCount);
     if (hasAuxiliaryPage && noRunnableDebt) return null;
   }
-  const today = await readDaily(store, platform, dayKeyOf(now));
-  const cap = Math.min(today.cap ?? maxPerDay, maxPerDay);
-  return today.count >= cap - dailyReserve(today, cap, now) ? 'daily-cap' : null;
+  return historyHold(platform, today, Math.min(today.cap ?? maxPerDay, maxPerDay), now);
 }
 
 /**
@@ -3307,14 +3309,15 @@ async function recordAlarmTick(
       }
     }
     // Dots are rows of their own, so a stopped Dot is visible beside a healthy ChatGPT.
-    const dots = store ? await dotStatusRows(await store.keys(), (key) => store.load(key)) : [];
+    const dots = store ? await dotStatusRows(await store.keys(), (key) => store.load(key), tickNow()) : [];
+    const snapshot = Object.entries(await browserLocalSnapshot() ?? {});
     const version = (globalThis as { chrome?: { runtime?: { getManifest?: () => { version?: string } } } }).chrome?.runtime?.getManifest?.().version ?? runningBuildId();
     if (typeof version !== 'string' || version.length === 0) throw new Error('extension version unavailable');
     await reportInstallStatus({
       install_id: identity.install_id, browser: identity.browser, profile_label: identity.profile_label,
       extension_version: version, reported_at: new Date().toISOString(),
-      platforms: withSiteStops([...grouped.values(), ...dots],
-        siteStops(Object.entries(await browserLocalSnapshot() ?? {}), tickNow())),
+      platforms: withLimitsToday(withSiteStops([...grouped.values(), ...dots], siteStops(snapshot, tickNow())),
+        snapshot, dayKeyOf(tickNow())),
       // W913 (c4) · The tick outcome, written from the same derivations the
       // durable local trace above uses, so the archived record and
       // `cs_last_backfill_tick` are two copies of one fact rather than two

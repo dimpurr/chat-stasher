@@ -13,7 +13,11 @@ use crate::reclaimstate::{StageOutcome, StageRecordRead};
 use crate::store::StoreConfig;
 
 /// `stage.reclaim_every_days` when the key is absent.
-pub const DEFAULT_RECLAIM_EVERY_DAYS: u64 = 7;
+pub const DEFAULT_RECLAIM_EVERY_DAYS: u64 = 1;
+/// How long after `auto` is switched on the first reclaim waits when
+/// `stage.reclaim_every_days` is absent. A written interval is the first wait
+/// as well.
+pub const DEFAULT_FIRST_RECLAIM_DAYS: u64 = 7;
 /// How long after a blocked, refused or deferred attempt the next one is due.
 pub const RETRY_AFTER_SECS: u64 = 86_400;
 /// A recorded time further ahead of the clock than this means the clock moved.
@@ -378,53 +382,67 @@ pub enum Due {
 /// With neither, nothing is due: the caller records first-seen and waits.
 /// `deferred` adds no wait, so it is retried on the next pass.
 pub fn due(now: u64, record: &StageRecordRead, first_seen: Option<u64>, every_days: u64) -> Due {
-    let interval = every_days.max(1).saturating_mul(DAY_SECS);
-    due_after(now, record, first_seen, None, interval)
+    let interval = days(every_days);
+    due_after(now, record, first_seen, None, interval, interval)
 }
 
-/// How much earlier than its interval a pass acts for a stage whose answer is
-/// the weekly job: the job fires exactly one interval after its own last
-/// success, so without this the pass would never come first and the job would
-/// never be retired.
-const WEEKLY_LEAD_SECS: u64 = DAY_SECS;
+/// How far apart automatic reclaims are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cadence {
+    pub every_days: u64,
+    /// The wait before the first one, from when `auto` was switched on.
+    pub first_days: u64,
+}
+
+fn days(count: u64) -> u64 {
+    count.max(1).saturating_mul(DAY_SECS)
+}
+
+/// The longest a pass waits for a stage whose answer is the weekly job. The job
+/// fires seven days after its own last success, so the pass acts a day before
+/// that; otherwise it would never come first and the job would never be retired.
+const WEEKLY_MAX_WAIT_SECS: u64 = 6 * DAY_SECS;
 
 /// [`due`] for a stage that is `auto`, by where the answer comes from.
 ///
 /// Written in the config, the answer has a clock of its own
-/// ([`crate::reclaimstate::note_auto`]): nothing is due within one interval of
-/// it, whatever was reclaimed before. A clock no run has started yet starts
+/// ([`crate::reclaimstate::note_auto`]): nothing is due within the first wait
+/// of it, whatever was reclaimed before. A clock no run has started yet starts
 /// now.
-pub fn due_for(source: AutoSource, now: u64, record: &StageRecordRead, every_days: u64) -> Due {
-    let interval = every_days.max(1).saturating_mul(DAY_SECS);
+pub fn due_for(source: AutoSource, now: u64, record: &StageRecordRead, cadence: Cadence) -> Due {
+    let interval = days(cadence.every_days);
+    let first = days(cadence.first_days);
     match (source, record) {
         (AutoSource::WeeklyTimer { .. }, _) => due_after(
             now,
             record,
             None,
             None,
-            interval.saturating_sub(WEEKLY_LEAD_SECS),
+            interval.min(WEEKLY_MAX_WAIT_SECS),
+            first.min(WEEKLY_MAX_WAIT_SECS),
         ),
         (AutoSource::Config, StageRecordRead::Unreadable(_)) => {
-            due_after(now, record, None, None, interval)
+            due_after(now, record, None, None, interval, first)
         }
         (AutoSource::Config, StageRecordRead::Missing) => {
-            due_after(now, record, Some(now), Some(now), interval)
+            due_after(now, record, Some(now), Some(now), interval, first)
         }
         (AutoSource::Config, StageRecordRead::Present(present)) => {
             let since = present.auto_since_unix.unwrap_or(now);
-            due_after(now, record, Some(since), Some(since), interval)
+            due_after(now, record, Some(since), Some(since), interval, first)
         }
     }
 }
 
 /// `not_before` sets aside a success older than it, so the interval counts from
-/// `first_seen` instead.
+/// `first_seen` instead, and is then `first`.
 fn due_after(
     now: u64,
     record: &StageRecordRead,
     first_seen: Option<u64>,
     not_before: Option<u64>,
     interval: u64,
+    first: u64,
 ) -> Due {
     if now == 0 {
         return Due::ClockUnusable;
@@ -462,7 +480,7 @@ fn due_after(
         None => (
             // reason: with no first-seen the clock starts now, which is the
             // latest it can have started.
-            first_seen.unwrap_or(now).saturating_add(interval),
+            first_seen.unwrap_or(now).saturating_add(first),
             NotBeforeReason::FirstSeen,
         ),
     };
@@ -486,14 +504,23 @@ fn due_after(
     }
 }
 
-/// `stage.reclaim_every_days`, or the default.
-pub fn reclaim_every_days(config: &Config) -> u64 {
-    config
+/// `stage.reclaim_every_days`, or the defaults.
+pub fn cadence(config: &Config) -> Cadence {
+    match config
         .stage
         .as_ref()
         .and_then(|stage| stage.reclaim_every_days)
+    {
+        Some(written) => Cadence {
+            every_days: written,
+            first_days: written,
+        },
         // reason: an absent key is the documented default, not an unknown.
-        .unwrap_or(DEFAULT_RECLAIM_EVERY_DAYS)
+        None => Cadence {
+            every_days: DEFAULT_RECLAIM_EVERY_DAYS,
+            first_days: DEFAULT_FIRST_RECLAIM_DAYS,
+        },
+    }
 }
 
 /// The stage-size alarm threshold: `[stage] warn_over`, else
@@ -784,6 +811,53 @@ mod tests {
             Due::NotBefore(T + 7 * DAY, NotBeforeReason::FirstSeen)
         );
         assert_eq!(due(T + 7 * DAY, &missing, Some(T), 7), Due::Now);
+    }
+
+    #[test]
+    fn the_first_reclaim_waits_seven_days_and_the_next_ones_a_day() {
+        let config = |text: &str| toml::from_str::<Config>(text).unwrap();
+        let default = cadence(&config("[stage]\nreclaim = 'auto'\n"));
+        assert_eq!((default.every_days, default.first_days), (1, 7));
+        let written = cadence(&config("[stage]\nreclaim_every_days = 3\n"));
+        assert_eq!((written.every_days, written.first_days), (3, 3));
+
+        let mut on = record(Some(T), None, None);
+        let StageRecordRead::Present(present) = &mut on else {
+            unreachable!()
+        };
+        present.auto_since_unix = Some(T);
+        assert_eq!(
+            due_for(AutoSource::Config, T + 2 * DAY, &on, default),
+            Due::NotBefore(T + 7 * DAY, NotBeforeReason::FirstSeen)
+        );
+        let StageRecordRead::Present(present) = &mut on else {
+            unreachable!()
+        };
+        present.last_applied_ok_unix = Some(T + 7 * DAY);
+        assert_eq!(
+            due_for(AutoSource::Config, T + 7 * DAY + 1, &on, default),
+            Due::NotBefore(T + 8 * DAY, NotBeforeReason::Interval)
+        );
+    }
+
+    /// The weekly job's lead must not turn a one-day interval into every pass.
+    #[test]
+    fn a_stage_answered_by_the_weekly_job_waits_its_interval_and_beats_the_job() {
+        let source = AutoSource::WeeklyTimer {
+            unit_has_overrides: false,
+        };
+        let done = record(Some(T), Some(T), None);
+        for (every_days, wait) in [(1, 1), (3, 3), (7, 6), (30, 6)] {
+            let cadence = Cadence {
+                every_days,
+                first_days: 7,
+            };
+            assert_eq!(
+                due_for(source, T + 60, &done, cadence),
+                Due::NotBefore(T + wait * DAY, NotBeforeReason::Interval),
+                "{every_days}"
+            );
+        }
     }
 
     #[test]

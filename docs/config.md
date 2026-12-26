@@ -110,15 +110,15 @@ Where the stage is, and whether backup runs may clean it up. See [schedule.md](s
 [stage]
 path = "~/stash/chat-stasher/stage"
 reclaim = "auto"
-# reclaim_every_days = 7
+# reclaim_every_days = 1
 # warn_over = "10GiB"
 ```
 
 | Key | Meaning |
 |---|---|
 | `path` | The stage. `--stage` on a command wins over it, and it wins over `[native_host] stage`. `status` reports it when the two keys name different directories. |
-| `reclaim` | `auto`: after a backup run, remove staged session bodies the archive is proven to hold. `off`: keep them; `reclaim-stage --apply`, and so an installed weekly job, then deletes nothing (exit `1`) unless given `--even-if-off`. Switching back to `auto` waits a full interval before anything is removed. Absent: an installed weekly reclaim job for this stage keeps working; otherwise nothing is deleted and `status` asks you to answer. `chat-stasher stage reclaim auto\|off` writes it, for the directory `path` names only. |
-| `reclaim_every_days` | Days between automatic clean-ups, 1 to 90. Default 7. |
+| `reclaim` | `auto`: after a backup run, remove staged session bodies the archive is proven to hold. `off`: keep them; `reclaim-stage --apply`, and so an installed weekly job, then deletes nothing (exit `1`) unless given `--even-if-off`. Switching back to `auto` waits as long as the first clean-up did before anything is removed. Absent: an installed weekly reclaim job for this stage keeps working; otherwise nothing is deleted and `status` asks you to answer. `chat-stasher stage reclaim auto\|off` writes it, for the directory `path` names only. |
+| `reclaim_every_days` | Days between automatic clean-ups, 1 to 90, the wait before the first one included. Without it: every day, the first one seven days after `auto` is switched on. |
 | `warn_over` | Stage size alarm. It never stops or forces anything. Wins over `[reclaim] stage_cap_bytes`. Default 10 GiB. |
 
 An unknown key or value here stops the clean-up (`reclaim-stage --apply` included) and is shown as an error on every surface. The backup still runs.

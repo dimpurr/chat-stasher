@@ -650,9 +650,9 @@ fn switching_auto_back_on_starts_a_whole_interval() {
 
 /// The weekly job fires every Sunday and run-once every hour, over three
 /// weeks of a simulated clock: the pass comes first, retires the job once,
-/// and no week goes without a reclaim.
+/// and reclaims once a day, never more often.
 #[test]
-fn a_weekly_job_is_retired_once_and_no_week_is_skipped() {
+fn a_weekly_job_is_retired_once_and_no_day_is_skipped() {
     let rig = Rig::new();
     let installed = Cell::new(true);
     let retired = Cell::new(0);
@@ -687,7 +687,7 @@ fn a_weekly_job_is_retired_once_and_no_week_is_skipped() {
     let retire = |_: &Config, _: &Path, _: &str| {
         retired.set(retired.get() + 1);
         installed.set(false);
-        Ok(())
+        take_over_weekly_clock(&rig.state(), &rig.id())
     };
     let mut reclaimed_at = Vec::new();
     for hour in 1..=21 * 24u64 {
@@ -733,12 +733,12 @@ fn a_weekly_job_is_retired_once_and_no_week_is_skipped() {
         }
     }
     assert_eq!(retired.get(), 1);
-    assert_eq!(reclaimed_at.len(), 3, "{reclaimed_at:?}");
-    for (week, hour) in reclaimed_at.iter().enumerate() {
-        let week = week as u64;
-        assert!(
-            *hour > week * 7 * 24 && *hour <= (week + 1) * 7 * 24,
-            "{reclaimed_at:?}"
-        );
+    assert!(reclaimed_at[0] <= 24, "{reclaimed_at:?}");
+    for pair in reclaimed_at.windows(2) {
+        assert!((24..=48).contains(&(pair[1] - pair[0])), "{reclaimed_at:?}");
     }
+    assert!(
+        21 * 24 - reclaimed_at.last().unwrap() < 48,
+        "{reclaimed_at:?}"
+    );
 }

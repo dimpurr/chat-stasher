@@ -43,7 +43,7 @@ import type { AccountIdentity } from './types';
 import { withClaudeAccountReading, type ClaudeAccountReading } from '../claude-account';
 import { isClaudeOrgId } from './claude-org';
 import { recordDebtListings, recordDebtTimes } from './debt-store';
-import { dailyReserve, readDaily, sharedPace, updateDaily } from './daily-budget';
+import { countHistory, historyHold, readDaily, sharedPace, updateDaily, type HistoryHold } from './daily-budget';
 import { idsHeldElsewhere, legacyStillListing } from './chatgpt-account-ledgers';
 import { REFUSED_URL_REASON } from './tab-port';
 import { guardSite, type SiteGuard } from './site-stop';
@@ -1558,6 +1558,10 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
 
   // A stopped platform is asked nothing, the starting identity included.
   if (await http.site?.stopped()) return finish('waiting-retry');
+  // Limited too often today: the list pages wait for tomorrow as well.
+  if (historyHold(opts.platform, await readDaily(store, opts.platform, dayKeyOf(clock.now())), null, clock.now())) {
+    return finish('limited-today');
+  }
 
   /**
    * 🔴 W199 · **Take the run's account lease, before anything is fetched.**
@@ -3009,13 +3013,10 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
     : Math.min(shared.cap ?? planCap, planCap);
   const spend = async (): Promise<void> => {
     state.detailToday.count += 1;
-    await updateDaily(store, opts.platform, today, (day) => { day.count += 1; });
+    await updateDaily(store, opts.platform, today, (day) => { countHistory(day, clock.now()); });
   };
-  const capSpent = async (): Promise<boolean> => {
-    if (dailyCap === null) return false;
-    const day = await readDaily(store, opts.platform, today);
-    return day.count >= dailyCap - dailyReserve(day, dailyCap, clock.now());
-  };
+  const held = async (): Promise<HistoryHold | null> => (
+    historyHold(opts.platform, await readDaily(store, opts.platform, today), dailyCap, clock.now()));
   const budget = bodyBudget;
 
   /**
@@ -3071,7 +3072,8 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   while (state.pending.length > 0) {
     if (opts.shouldAbort?.()) return finish('aborted');
     if (archivedThisRun.length >= budget) return finish('budget-exhausted');
-    if (await capSpent()) return finish('daily-cap');
+    const hold = await held();
+    if (hold) return finish(hold);
 
     const deferred = new Set(state.deferredDetail ?? []);
     const blocked = unavailableBlocked(state, today, clock.now());

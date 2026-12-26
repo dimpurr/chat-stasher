@@ -616,6 +616,8 @@ tick:
     #    不点原因 —— 这一行说的是这一跳属于二者中的哪一种，不是为什么。
     waitingRetry: 这个平台正在退避等待，它自己会再来问
     dailyCap: 这个平台今天的正文额度已经用完了
+    hourlyShare: 这一小时的份额已经用完，下一小时会自己接着来
+    limitedToday: 这个平台今天两次说「请求过多」，历史明天再接着补
     stateUnreadable: 这个平台保存的进度记录读不出来，所以原样没动
     accountSuspended: 这个平台在为它自己的账号占着位置，等那个账号再被用起来就会继续
     unknown: "这个 build 不认识的跳过原因：{reason}"

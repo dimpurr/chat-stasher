@@ -201,6 +201,8 @@ const fakeBrowser: any = {
 
 /** A fake clock through background's test seam, so the test does not really sleep. */
 let runtimeNow = 1_700_000_000_000;
+// Every wake comes ten minutes after the last, so no hour's share of the cap runs out.
+const wake = (): void => { runtimeNow += 10 * 60_000; };
 const runtimeClock = {
   now: () => runtimeNow,
   sleep: async (ms: number) => { runtimeNow += ms; },
@@ -294,7 +296,8 @@ async function forgetScope(scope: string): Promise<void> {
 async function servedByOneTick(mod: any, rows: TargetRow[]): Promise<TargetRow | null> {
   const before: number[] = [];
   for (const row of rows) before.push(await archived(row));
-  alarmListeners[0]!({ name: 'cs-backfill-tick' });
+  wake();
+      alarmListeners[0]!({ name: 'cs-backfill-tick' });
   await mod.backfillTickSettled();
   const moved: TargetRow[] = [];
   for (let i = 0; i < rows.length; i += 1) {
@@ -733,7 +736,8 @@ async function propertyRun(
       if (!(target.scope in counts)) counts[target.scope] = await archived(chatgpt(target.scope));
     }
     registered.push(afterMutation.map((r) => r.scope));
-    alarmListeners[0]!({ name: 'cs-backfill-tick' });
+    wake();
+      alarmListeners[0]!({ name: 'cs-backfill-tick' });
     await mod.backfillTickSettled();
     const s = await servedThisWake();
     served.push(s);
@@ -878,6 +882,7 @@ describe('W86c §1 · brand-new scopes cannot jump the queue', { timeout: LOAD_T
       // brand-new scope before the wake.
       await captureScope(V);
       await captureScope(`acct-w86c-fresh-${i}`);
+      wake();
       alarmListeners[0]!({ name: 'cs-backfill-tick' });
       await mod.backfillTickSettled();
       const nowV = await archived(chatgpt(V));

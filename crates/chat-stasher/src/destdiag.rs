@@ -478,8 +478,10 @@ pub struct StageFacts {
     /// `None` when there is no resolvable directory to judge.
     pub policy: Option<EffectivePolicy>,
     pub record: StageRecordRead,
-    pub every_days: u64,
+    pub cadence: stagepolicy::Cadence,
     pub now_unix: u64,
+    /// When the last backup run on record finished.
+    pub last_pass_unix: Option<u64>,
     /// Every destination that could prove a delete sits on the disk that
     /// holds the stage (ADR-067 D3).
     pub no_off_disk_copy: bool,
@@ -510,7 +512,7 @@ impl StageFacts {
                 source,
                 self.now_unix,
                 &self.record,
-                self.every_days,
+                self.cadence,
             )),
             _ => None,
         }
@@ -532,11 +534,13 @@ impl StageFacts {
     }
 
     fn interval_secs(&self) -> u64 {
-        self.every_days.saturating_mul(86_400)
+        self.cadence.every_days.saturating_mul(86_400)
     }
 
-    /// How long past its due date an `auto` stage is, once that is more than
-    /// the grace week.
+    /// How long past its due date an `auto` stage is, once that is an alarm:
+    /// the grace has run out and a backup run since then did not reclaim, or the
+    /// grace week has. A machine that was asleep for days is not late until its
+    /// next run has had its turn.
     fn overdue_by(&self) -> Option<u64> {
         if !self.auto() {
             return None;
@@ -546,19 +550,26 @@ impl StageFacts {
         if record.non_auto_seen {
             return None;
         }
-        let from = record
-            .last_applied_ok_unix
-            .or(record.first_seen_unix)
-            .or_else(|| {
-                let attempt = record.last_attempt.as_ref()?;
-                Some(attempt.finished_at_unix.unwrap_or(attempt.started_at_unix))
-            })?
-            // reason: no clock of the written answer bounds nothing from below.
-            .max(record.auto_since_unix.unwrap_or(0));
-        let late = self
-            .now_unix
-            .saturating_sub(from.saturating_add(self.interval_secs()));
-        (late > OVERDUE_GRACE_SECS).then_some(late)
+        // reason: no clock of the written answer bounds nothing from below.
+        let since = record.auto_since_unix.unwrap_or(0);
+        let due = match record.last_applied_ok_unix.filter(|at| *at >= since) {
+            Some(success) => success.saturating_add(self.interval_secs()),
+            None => record
+                .last_applied_ok_unix
+                .or(record.first_seen_unix)
+                .or(record.auto_since_unix)
+                .or_else(|| {
+                    let attempt = record.last_attempt.as_ref()?;
+                    Some(attempt.finished_at_unix.unwrap_or(attempt.started_at_unix))
+                })?
+                .max(since)
+                .saturating_add(self.cadence.first_days.saturating_mul(86_400)),
+        };
+        let late = self.now_unix.saturating_sub(due);
+        // reason: with no run on record there is none to wait for.
+        let seen = self.last_pass_unix.unwrap_or(self.now_unix);
+        (seen.saturating_sub(due) > OVERDUE_GRACE_SECS || late > OVERDUE_UNSEEN_SECS)
+            .then_some(late)
     }
 
     /// The one sentence every surface prints about this stage.
@@ -575,7 +586,7 @@ impl StageFacts {
         };
         let next = match self.next_due() {
             None => "none".to_string(),
-            Some(due) => next_due_words(due, self.every_days, self.clock_running()),
+            Some(due) => next_due_words(due, self.cadence, self.clock_running()),
         };
         let size = match size {
             StageCapFact::Measured { bytes, cap } => size_words(*bytes, *cap),
@@ -608,13 +619,17 @@ pub fn policy_words(policy: Option<&EffectivePolicy>) -> &'static str {
 }
 
 /// When an `auto` stage is next due. `first_seen_recorded` is whether the
-/// seven days have already started counting.
-pub fn next_due_words(due: Due, every_days: u64, first_seen_recorded: bool) -> String {
+/// first wait has already started counting.
+pub fn next_due_words(
+    due: Due,
+    cadence: stagepolicy::Cadence,
+    first_seen_recorded: bool,
+) -> String {
     match due {
         Due::Now => "now (the next backup run)".to_string(),
         Due::NotBefore(_, NotBeforeReason::RecordUnreadable) => "unknown".to_string(),
         Due::NotBefore(_, NotBeforeReason::FirstSeen) if !first_seen_recorded => {
-            format!("{every_days} day(s) after the next backup run")
+            format!("{} day(s) after the next backup run", cadence.first_days)
         }
         Due::NotBefore(at, _) => date(at),
         Due::ClockUnusable => "unknown (the clock is unusable)".to_string(),
@@ -691,8 +706,11 @@ pub fn no_off_disk_words(path: &Path) -> String {
     )
 }
 
-/// How far past due an `auto` stage may run before it is an alarm.
-pub const OVERDUE_GRACE_SECS: u64 = 7 * 86_400;
+/// How far past due an `auto` stage may be when a backup run finishes before it
+/// is an alarm: three days without a reclaim at the default interval.
+pub const OVERDUE_GRACE_SECS: u64 = 2 * 86_400;
+/// The same when no backup run has finished since.
+pub const OVERDUE_UNSEEN_SECS: u64 = 7 * 86_400;
 
 /// An attempt with a start and no end younger than this is taken to be running.
 const RUNNING_ATTEMPT_SECS: u64 = 2 * 3600;
@@ -1231,8 +1249,12 @@ fn stage_retention(inputs: &Inputs, weekly: &[WeeklyUnit]) -> StageRetention {
         unresolved,
         policy,
         record,
-        every_days: stagepolicy::reclaim_every_days(config),
+        cadence: stagepolicy::cadence(config),
         now_unix: inputs.now_unix,
+        last_pass_unix: match crate::runstate::load(inputs.state_dir) {
+            crate::runstate::RunStateRead::Present(run) => Some(run.finished_at_unix),
+            _ => None,
+        },
         no_off_disk_copy: false,
         weekly_job,
     }))
@@ -2598,7 +2620,7 @@ fn word_stage(
             )
             && reclaim
                 .unit_age_secs
-                .is_some_and(|age| age > facts.interval_secs().saturating_add(OVERDUE_GRACE_SECS));
+                .is_some_and(|age| age > 2 * OVERDUE_UNSEEN_SECS);
         let late = facts
             .overdue_by()
             .map(|late| format!("is {} past due", human_age(late)))
@@ -2695,7 +2717,8 @@ fn policy_json(r: &Reconciliation) -> serde_json::Value {
         "path": facts.path.display().to_string(),
         "policy": policy,
         "source": source,
-        "every_days": facts.every_days,
+        "every_days": facts.cadence.every_days,
+        "first_days": facts.cadence.first_days,
         "weekly_job": facts.weekly_job,
         "last_reclaim_unix": facts.last_reclaim_unix(),
         "next_due_unix": next_due,
@@ -6156,11 +6179,17 @@ mod tests {
         reclaimstate::note_auto(&f.path("state"), &f.id(), None, NOW - 30 * DAY).unwrap();
         f.finish(NOW - 2 * DAY, StageOutcome::Ok, None);
         let out = f.run(&config);
+        assert_eq!(
+            destinations_json(&out)["reclaim"]["policy"]["due_now"],
+            true
+        );
+        f.finish(NOW - DAY / 2, StageOutcome::Ok, None);
+        let out = f.run(&config);
         let line = stage_lines(&out).remove(0);
         for part in [
             "auto (set in the config)",
-            &format!("last reclaim {}", date(NOW - 2 * DAY)),
-            &format!("next due {}", date(NOW + 5 * DAY)),
+            &format!("last reclaim {}", date(NOW - DAY / 2)),
+            &format!("next due {}", date(NOW + DAY / 2)),
             "64 B of shard body",
         ] {
             assert!(line.contains(part), "{part}: {line}");
@@ -6171,8 +6200,8 @@ mod tests {
         assert_eq!(policy["line"], line.as_str());
         assert_eq!(policy["policy"], "auto");
         assert_eq!(policy["source"], "config");
-        assert_eq!(policy["last_reclaim_unix"], NOW - 2 * DAY);
-        assert_eq!(policy["next_due_unix"], NOW + 5 * DAY);
+        assert_eq!(policy["last_reclaim_unix"], NOW - DAY / 2);
+        assert_eq!(policy["next_due_unix"], NOW + DAY / 2);
     }
 
     /// L1: a broken `[stage]` table and an unusable path are red.
@@ -6270,16 +6299,35 @@ mod tests {
         );
     }
 
-    /// L1: an `auto` stage more than a week past due is red with no timer
-    /// installed at all.
+    /// L1: an `auto` stage with no reclaim for three days is red with no timer
+    /// installed at all; one whose machine slept is not, until a run has passed.
     #[test]
     fn an_overdue_auto_stage_is_red_without_any_unit() {
         let f = Fixture::new();
         let auto = f.config("reclaim = 'auto'\n");
-        f.finish(NOW - 13 * DAY, StageOutcome::Ok, None);
+        reclaimstate::note_auto(&f.path("state"), &f.id(), None, NOW - 40 * DAY).unwrap();
+        f.finish(NOW - 3 * DAY + 60, StageOutcome::Ok, None);
         none(&f.run(&auto), "past due");
-        f.finish(NOW - 15 * DAY, StageOutcome::Ok, None);
-        assert_eq!(only(&f.run(&auto), "past due").severity, Severity::Red);
+        f.finish(NOW - 3 * DAY - 60, StageOutcome::Ok, None);
+        let mut out = f.run(&auto);
+        assert_eq!(only(&out, "past due").severity, Severity::Red);
+        let StageRetention::Stage(facts) = &mut out.stage else {
+            panic!("a stage");
+        };
+        facts.last_pass_unix = Some(NOW - 3 * DAY);
+        assert_eq!(facts.overdue_by(), None, "asleep since");
+        facts.last_pass_unix = Some(NOW);
+        assert!(facts.overdue_by().is_some());
+        // Switched on with nothing reclaimed yet: the first wait is seven days.
+        for (days, late) in [(9, 0), (10, 1)] {
+            let fresh = Fixture::new();
+            let since = NOW - days * DAY + 60;
+            reclaimstate::note_auto(&fresh.path("state"), &fresh.id(), None, since).unwrap();
+            let out = fresh.run(&fresh.config("reclaim = 'auto'\n"));
+            let found = stage_alerts(&out);
+            let found = found.iter().filter(|a| a.sentence.contains("past due"));
+            assert_eq!(found.count(), late, "{days}");
+        }
         none(&f.run(&f.config("")), "past due");
         none(&f.run(&f.config("reclaim = 'off'\n")), "past due");
     }

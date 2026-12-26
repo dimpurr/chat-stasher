@@ -692,6 +692,8 @@ export type TickSkipReason =
   | 'halted'
   | 'waiting-retry'
   | 'daily-cap'
+  | 'hourly-share'
+  | 'limited-today'
   | 'state-unreadable'
   /**
    * 🔴 W199 · The scope is held by an account suspension: its own account is not the one
