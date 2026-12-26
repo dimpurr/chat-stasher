@@ -11,8 +11,13 @@ import type { BackfillStore } from './store';
 
 export const DAILY_BUDGET_PREFIX = 'cs_daily_v1:';
 const DOT_PREFIX = 'cs_dot_v1:';
-/** Requests kept back for a Dot's new messages: about two an hour. */
-export const DOT_DAILY_RESERVE = 48;
+/**
+ * Requests kept back for a Dot for every hour left in the day: two message pages
+ * an hour, the Dot list four times a day, and about ten call transcripts.
+ */
+export const DOT_RESERVE_PER_HOUR = 2.6;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
 
 export interface DailyBudget {
   day: string;
@@ -89,10 +94,16 @@ export function updateDaily(
   });
 }
 
-/** How much of `cap` everything but a Dot's new messages must leave unused. */
-export function dailyReserve(budget: DailyBudget, cap: number): number {
+/**
+ * How much of `cap` everything but a Dot's new messages and transcripts must leave
+ * unused at `now`. It follows the time left in the day (`dayKeyOf`, a UTC day), not
+ * what Dot already used: a busy morning must not leave the evening unread. It is at
+ * most half the cap, and it runs out with the day, so the whole cap can be used.
+ */
+export function dailyReserve(budget: DailyBudget, cap: number, now: number): number {
   if (!budget.hasDots) return 0;
-  return Math.max(0, Math.min(DOT_DAILY_RESERVE, Math.floor(cap / 4)) - budget.dots);
+  const hoursLeft = (DAY_MS - (now % DAY_MS)) / HOUR_MS;
+  return Math.min(Math.floor(cap / 2), Math.ceil(hoursLeft * DOT_RESERVE_PER_HOUR));
 }
 
 export interface SharedPace {

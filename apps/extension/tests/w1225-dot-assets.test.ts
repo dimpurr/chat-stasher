@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { runDotJob } from '../lib/backfill/dot-run';
 import { dotStatusRows, dotSummary, isDotRequestUrl, type DotState } from '../lib/backfill/dot';
 import { memoryStore } from '../lib/backfill/store';
+import { dailyReserve, type DailyBudget } from '../lib/backfill/daily-budget';
 import {
   checkBackfillRequest, handleBackfillMessage, isDotFileRequest, serveDotFile, tabHttpPort,
 } from '../lib/backfill/tab-port';
@@ -200,10 +201,16 @@ describe('order and budget', () => {
     const state = await w.state();
     delete state.rooms['room-a']!.files!['file-1']!.phase;
     await w.store.save(await w.key(), state);
-    const budget = await w.store.load('cs_daily_v1:chatgpt') as { cap: number; dots: number };
+    const budget = await w.store.load('cs_daily_v1:chatgpt') as DailyBudget & { cap: number };
+    // The share held when the next wake asks. It must be the same through the whole wake.
+    const held = () => {
+      const [from, to] = [5 * MIN, 8 * MIN].map((later) => dailyReserve(budget, budget.cap, w.now() + later));
+      expect(from).toBe(to);
+      return from!;
+    };
     // Requests an asset may still make before the held share begins.
     const room = async (n: number) => w.store.save('cs_daily_v1:chatgpt',
-      { ...budget, count: budget.cap - Math.max(0, Math.min(48, Math.floor(budget.cap / 4)) - budget.dots) - n });
+      { ...budget, count: budget.cap - held() - n });
     const files = () => w.asked.filter((a) => a.path.includes('/files/')).length;
     await room(1);
     await w.tick();

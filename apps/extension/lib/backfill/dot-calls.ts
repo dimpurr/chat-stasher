@@ -33,14 +33,15 @@ interface Answer { status: string; entries: Json[] | null }
 
 interface Due { roomId: string; room: DotRoomState; callId: string; call: DotCall }
 
-/** Calls owed a request now: never asked first, newest first within each group. */
+/** Calls owed a request now: never asked first, the later check of a stored one last, newest first within each group. */
 function due(state: DotState, now: number): Due[] {
   return Object.entries(state.rooms)
     .flatMap(([roomId, room]) => Object.entries(room.calls ?? {})
       .map(([callId, call]) => ({ roomId, room, callId, call })))
     .filter(({ call }) => call.ended_at !== undefined && (call.phase === undefined || call.phase === 'ready')
       && (call.next === undefined || now >= call.next))
-    .sort((a, b) => Number(a.call.next !== undefined) - Number(b.call.next !== undefined)
+    .sort((a, b) => Number(a.call.phase === 'ready') - Number(b.call.phase === 'ready')
+      || Number(a.call.next !== undefined) - Number(b.call.next !== undefined)
       || (Date.parse(b.call.ended_at!) || 0) - (Date.parse(a.call.ended_at!) || 0));
 }
 
@@ -64,7 +65,8 @@ export async function runDotCalls(env: DotSyncEnv, state: DotState): Promise<voi
     }
     budget -= 1;
     const url = dotTranscriptUrl(env.origin, room.dotId, callId);
-    const reply = await env.get(url, `dot-${roomId}`, true);
+    // The later check of a stored transcript waits its turn like history does.
+    const reply = await env.get(url, `dot-${roomId}`, call.phase !== 'ready');
     if (reply.kind === 'end') return;
     let answer: Answer | null = null;
     if (reply.kind === 'failed') {

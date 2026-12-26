@@ -96,7 +96,7 @@ export async function runDotJob(job: DotJob): Promise<DotJobResult> {
     });
     if (job.pace.maxPerDay !== null) {
       const cap = Math.min(today.cap ?? job.pace.maxPerDay, job.pace.maxPerDay);
-      if (today.count + cost - 1 >= cap - (fresh ? 0 : dailyReserve(today, cap))) return { kind: 'end' };
+      if (today.count + cost - 1 >= cap - (fresh ? 0 : dailyReserve(today, cap, clock.now()))) return { kind: 'end' };
     }
     await pacer.gate();
     state.lastAt = pacer.lastAt ?? undefined;

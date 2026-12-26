@@ -181,16 +181,18 @@ the sentence.
    `/backend-api/tbo/<dot>/activity/topics/<topic>/items` (activity topics),
    `/backend-api/tbo/<dot>/automations` (scheduled tasks) and
    `/backend-api/messaging/rooms/<room>/files/<file>` (one room file, below)
-   (`apps/extension/lib/backfill/dot.ts:31-45`, `:126-150`). It never posts and
+   (`apps/extension/lib/backfill/dot.ts:31-47`, `:128-152`). It never posts and
    marks nothing read. It is a job of its own on the backfill alarm: it needs the
    backfill switch, a reachable archive, an open ChatGPT tab and a known account,
    and does not depend on the history ledgers
-   (`apps/extension/entrypoints/background.ts:2560-2648`). The list and each room
-   are checked for new messages at most hourly and each room is walked again in
-   full weekly to find edits. It counts against the platform's one daily cap for this install and keeps the same
+   (`apps/extension/entrypoints/background.ts:2560-2648`). Each room is
+   checked for new messages at most hourly, the list is read every six hours
+   (hourly while no room is known or one does not answer), and each room is walked
+   again in full weekly to find edits. It counts against the platform's one daily cap for this install and keeps the same
    gap between requests as the history ledgers; the day's cap, the count and the
    time of the last request are one record per platform (`cs_daily_v1:<platform>`),
-   and part of the cap is held back for a Dot's new messages. HTTP 401 and 429 stop every request to
+   and part of the cap, by the hours left in the day and at most half, is held back
+   for a Dot's new messages and new transcripts. HTTP 401 and 429 stop every request to
    ChatGPT (below); a response that cannot be proven to be for this account pauses
    the Dot requests only; other failures, 403 included, pause only the Dot concerned
    (`apps/extension/lib/backfill/dot-run.ts:50-183`). Dots are **experimental**: on 2026-12-24 one Dot was archived from the live site and
@@ -199,13 +201,13 @@ the sentence.
    **What is said aloud in a Dot's voice calls enters your archive.** Once a call's
    card carries an end time, the extension asks for its transcript, newest unfetched
    calls first, at most three per run
-   (`apps/extension/lib/backfill/dot-calls.ts:18-28`, `:52-107`). Each fetched
+   (`apps/extension/lib/backfill/dot-calls.ts:18-28`, `:53-109`). Each fetched
    version is one record in the room's session: the call id, the card's message id,
    start (computed from end and duration, and marked as computed), end, duration,
    outcome, the status the site answered, a revision number, and the entries with
    the spoken text as the site transcribed it, the speaker, a truncated hash of the
    sender's account id, the kinds of any attachments and a deletion time
-   (`apps/extension/lib/backfill/dot-calls.ts:169-200`). Audio is not fetched.
+   (`apps/extension/lib/backfill/dot-calls.ts:171-202`). Audio is not fetched.
    `ready` is final and read once more after 24 hours. `partial`, `collecting`,
    HTTP 409 and 503 are asked again after 10 minutes, 1 hour and 6 hours, then
    daily for 14 days; `unavailable` and HTTP 404 daily for 3 days, then weekly for
@@ -827,9 +829,9 @@ What is kept there:
 | `cs_ext_coordination_unavailable_v1` | A Boolean popup note recording whether this profile's most recent backfill tick found coordination unavailable. It is true when the host cannot answer EXT-3 and false after a successful coordination claim; a tick without a request channel preserves the prior result. It stores no platform, account, or conversation data. | `apps/extension/entrypoints/background.ts:964-973` |
 | `extension-coordination.sqlite3` in the native host's local state directory | Machine-local backfill coordination metadata: platform ids, install ids, masterkey-derived HMAC account keys when available, last-seen and lease/cooldown/request timestamps, and a per-day detail-request count. It contains no raw account id, conversation id, title, or message content. Install sightings older than 30 days are pruned when coordination runs. | `crates/chat-stasher/src/nativehost.rs:1236-1311`, `:1417-1423`, `:1507-1522` |
 | `cs_outbox_last_export_v1` | The time, size and file name of the last export you triggered | `apps/extension/lib/outbox.ts:70-71`, `:668-695` |
-| `cs_dot_v1:<scope>` | ChatGPT Dots only: per room, the Dot's id and title, the room and message ids already stored (each with a content hash and a revision number), the walk positions, the times of the oldest and newest message, the last failure, the Dot requests' own pause, and for each voice call its id, the card's message id, end time, duration, outcome and card status, the state and retry counts of its transcript and a hash of the last version delivered; for each room file its id, name, type, the ids of the messages that carry it and its state; for each topic and scheduled task its id, change marker, retry state and a hash of the last version delivered. It also holds the room's members as the site sent them, with URLs and nested values removed and each account id replaced by a truncated SHA-256 (unsalted), so **member names or other plain fields the site sends are kept here**. No message text, no spoken text, no file bytes, no task prompt and no download link. | `apps/extension/lib/backfill/dot.ts:159-317`, `:863-888` |
+| `cs_dot_v1:<scope>` | ChatGPT Dots only: per room, the Dot's id and title, the room and message ids already stored (each with a content hash and a revision number), the walk positions, the times of the oldest and newest message, the last failure, the Dot requests' own pause, and for each voice call its id, the card's message id, end time, duration, outcome and card status, the state and retry counts of its transcript and a hash of the last version delivered; for each room file its id, name, type, the ids of the messages that carry it and its state; for each topic and scheduled task its id, change marker, retry state and a hash of the last version delivered. It also holds the room's members as the site sent them, with URLs and nested values removed and each account id replaced by a truncated SHA-256 (unsalted), so **member names or other plain fields the site sends are kept here**. No message text, no spoken text, no file bytes, no task prompt and no download link. | `apps/extension/lib/backfill/dot.ts:161-319`, `:869-894` |
 | `cs_account_salt_v1` | The random 32-byte secret every account fingerprint is keyed with, plus an opaque per-install id and the time it was created — nothing else, and no account id in any form. It is what makes a fingerprint irreversible: the value in your archive cannot be turned back into an account id without this secret, which never leaves this browser profile and is never synced. 🔴 Two installs, two profiles, or one install whose record you delete produce **incomparable** fingerprints for the same account; a fingerprint is only ever meant to be compared with one carrying the same id, and a mismatch there is not evidence of an account switch. A stored record this build cannot read is reported as `salt-unreadable` and deliberately **left alone** rather than replaced — re-keying would change every later fingerprint and make one unchanged account look like a switch. | `apps/extension/lib/account-fingerprint.ts:53`, `:156-191`; `apps/extension/lib/contract.ts:1495-1499` |
-| `cs_daily_v1:<platform>` | The one daily budget of a platform in this install: the day, the request count, the drawn cap, how many were Dot requests, and who asked last and when. | `apps/extension/lib/backfill/daily-budget.ts:11-29` |
+| `cs_daily_v1:<platform>` | The one daily budget of a platform in this install: the day, the request count, the drawn cap, how many were Dot requests, and who asked last and when. | `apps/extension/lib/backfill/daily-budget.ts:11-34` |
 | `cs_chatgpt_account_v1` | The fingerprinted scope of the ChatGPT account last seen signed in, and when. Never the account id. | `apps/extension/lib/backfill/chatgpt-account-ledgers.ts:31-32`, `:71-92` |
 | `cs_site_stop_v1:<platform>` | The stop on a platform: how many limits, refused logins and failures in a row, why requests are held and until when. No account, id or content. A page reports what its own request met to the worker as a `cs-site-answer` message carrying only that verdict. | `apps/extension/lib/backfill/site-stop.ts:15`, `:29-52`, `:366-374`; `apps/extension/entrypoints/dw-bridge.content.ts:160-177` |
 | `cs_dot_waiting_v1`, `cs_dot_turn_v1` | A timestamp each: since when the Dot job has not known the account, and when it last had a wake. | `apps/extension/lib/backfill/dot.ts:38-39`; `apps/extension/entrypoints/background.ts:2560-2592` |

@@ -99,12 +99,15 @@ describe('one daily cap per platform and install', () => {
     for (let i = 1; i < at.length; i += 1) expect(at[i]! - at[i - 1]!).toBeGreaterThanOrEqual(20_000);
   });
 
-  it('holds back room for a Dot’s new messages, and only until they have used it', () => {
-    expect(dailyReserve({ day: 'd', count: 0, dots: 0 }, 400)).toBe(0);
-    expect(dailyReserve({ day: 'd', count: 0, dots: 0, hasDots: true }, 400)).toBe(48);
-    expect(dailyReserve({ day: 'd', count: 0, dots: 40, hasDots: true }, 400)).toBe(8);
-    expect(dailyReserve({ day: 'd', count: 0, dots: 90, hasDots: true }, 400)).toBe(0);
-    expect(dailyReserve({ day: 'd', count: 0, dots: 0, hasDots: true }, 8)).toBe(2);
+  it('holds back room for a Dot for the hours left in the day, whatever it already used', () => {
+    const at = (hour: number) => Date.UTC(2026, 11, 26, hour);
+    const dot = { day: 'd', count: 0, dots: 0, hasDots: true as const };
+    expect(dailyReserve({ day: 'd', count: 0, dots: 0 }, 400, at(0))).toBe(0);
+    expect([0, 12, 23].map((hour) => dailyReserve(dot, 171, at(hour)))).toEqual([63, 32, 3]);
+    expect(dailyReserve({ ...dot, dots: 90 }, 171, at(12))).toBe(32);
+    expect(dailyReserve(dot, 171, at(24) - 1)).toBe(1);
+    // Never more than half, so history always moves.
+    expect(dailyReserve(dot, 8, at(0))).toBe(4);
   });
 });
 

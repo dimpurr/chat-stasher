@@ -3014,7 +3014,7 @@ export async function runBackfill(opts: BackfillOptions): Promise<RunReport> {
   const capSpent = async (): Promise<boolean> => {
     if (dailyCap === null) return false;
     const day = await readDaily(store, opts.platform, today);
-    return day.count >= dailyCap - dailyReserve(day, dailyCap);
+    return day.count >= dailyCap - dailyReserve(day, dailyCap, clock.now());
   };
   const budget = bodyBudget;
 

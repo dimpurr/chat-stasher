@@ -1204,6 +1204,7 @@ under its own heading below.
 - **A ChatGPT tab that had sent nothing no longer stops the history leg for good.** With history backfill switched on, the account id is read from the signed-in session, and when it is still unknown the leg waits and tries again instead of suspending.
 - **A slow native host is waited for.** Backfill coordination waits 30 seconds instead of 10, asks once more after a timeout, and no longer counts that failure against the conversation that was next.
 - **A DeepSeek list position saved by an older build restarts the listing.**
+- **A Dot's new messages are read until the end of the day.** The share of the daily cap held for them now follows the hours left (at most half the cap) instead of a fixed 48 requests, which could run out in the morning. The Dot list is read every six hours instead of hourly, and the later check of a stored transcript no longer uses that share. The cap itself is unchanged.
 - **One daily cap per platform and install.** Every history ledger and the Dot job share one count, one drawn cap and one gap between requests, so two accounts or Dots do not add a second cap.
 - **The signed-in ChatGPT account gets its own history ledger.** A ledger left by an older build that belonged to no account is no longer retried, another account's ledger waits for that account, and nothing already held is fetched twice.
 - **A platform that was seen but is not collected has a status row, and two writes at once no longer drop a platform from the backfill list.**

@@ -37,8 +37,10 @@ export const DOT_CURSOR_MAX = 512;
 export const DOT_STATE_PREFIX = 'cs_dot_v1:';
 /** Set while the account identity is not known, so that nothing is asked and it shows. */
 export const DOT_WAITING_KEY = 'cs_dot_waiting_v1';
-/** How often the Dot list is read and each room is checked for new messages. */
+/** How often each room is checked for new messages. */
 export const DOT_CHECK_INTERVAL_MS = 60 * 60_000;
+/** How often the Dot list is read once its rooms are known: a new Dot or a new name shows within this. */
+export const DOT_LIST_INTERVAL_MS = 6 * 60 * 60_000;
 /** How often a room is walked again in full, to see old edits. */
 export const DOT_REWALK_INTERVAL_MS = 7 * 24 * 60 * 60_000;
 /** Room and message requests one run may spend. */
@@ -494,7 +496,7 @@ export interface DotSyncEnv {
   workspace: string;
   store: BackfillStore;
   now(): number;
-  /** `fresh` = a request for new messages, which the daily cap serves first. */
+  /** `fresh` = a request for something not stored yet, which the daily cap serves first. */
   get(url: string, sessionId: string, fresh: boolean): Promise<DotReply>;
   /** The file operation: its record and, when it fits, its bytes. Absent = this transport has none. */
   file?(url: string): Promise<DotFileReply>;
@@ -670,7 +672,11 @@ export async function runDotSync(env: DotSyncEnv, state: DotState): Promise<void
     await save();
   }
 
-  if (state.listedAt === undefined || env.now() - state.listedAt >= DOT_CHECK_INTERVAL_MS) {
+  const listed = Object.values(state.rooms).filter((room) => !room.unlisted);
+  // No room yet, or one that stopped answering: the list may say why, so it is read hourly.
+  const listEvery = listed.length > 0 && listed.every((room) => !room.failed)
+    ? DOT_LIST_INTERVAL_MS : DOT_CHECK_INTERVAL_MS;
+  if (state.listedAt === undefined || env.now() - state.listedAt >= listEvery) {
     if (retryDue(state.listFailed, env.now()) && await listDots(env, state, save) === 'end') return;
   }
 
@@ -921,7 +927,12 @@ async function listDots(env: DotSyncEnv, state: DotState, save: () => Promise<vo
     }
     const next: string | undefined = text(body.cursor);
     if (next === undefined) {
-      for (const [roomId, room] of Object.entries(state.rooms)) if (!listed.has(roomId)) room.unlisted = true;
+      for (const [roomId, room] of Object.entries(state.rooms)) {
+        if (listed.has(roomId)) continue;
+        room.unlisted = true;
+        // Nothing new comes from a Dot that is gone; if it returns, a new check starts at the top.
+        delete room.catchUp;
+      }
       state.listedAt = env.now();
       delete state.listFailed;
       await save();

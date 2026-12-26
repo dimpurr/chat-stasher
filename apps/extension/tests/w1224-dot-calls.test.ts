@@ -8,11 +8,12 @@ import type { HttpResponse } from '../lib/backfill/engine';
 import { runDotJob } from '../lib/backfill/dot-run';
 import { dotStatusRows, dotSummary, type DotState } from '../lib/backfill/dot';
 import { memoryStore } from '../lib/backfill/store';
+import { dailyReserve, readDaily, updateDaily } from '../lib/backfill/daily-budget';
 import { checkBackfillRequest } from '../lib/backfill/tab-port';
 import { coordinationSegmentForRequest } from '../lib/backfill/coordination';
 import { needsChatgptAccountHeader, needsChatgptBearer } from '../lib/platform-auth';
 import { fingerprintedChatGptScope } from '../lib/backfill/chatgpt-workspace';
-import type { AccountIdentity } from '../lib/backfill/types';
+import { dayKeyOf, type AccountIdentity } from '../lib/backfill/types';
 import type { CapturedFetch } from '../lib/contract';
 import { DEFAULT_PACE, type Clock, type PacePlan } from '../lib/backfill/pace';
 import { popupText, renderPopup } from '../lib/popup-view';
@@ -396,6 +397,36 @@ describe('refusals and limits', () => {
     const asked = w.asked.length;
     await w.run(1, MIN);
     expect(w.asked).toHaveLength(asked);
+  });
+
+  it('with history taking all it may, the room is still read every hour of the day', async () => {
+    const cap = 171;
+    // 29 stored transcripts fall due for their later check just after midnight, as measured on 2026-12-26.
+    const w = world([said(1), said(2), ...Array.from({ length: 29 }, (_, i) => card(i + 3, `rtc_old_${i}`))],
+      { ...DEFAULT_PACE.detail, maxPerDay: cap, dailyCapBand: { min: cap, max: cap } });
+    const midnight = Date.parse('2026-12-26T00:00:00.000Z');
+    await w.elapse(midnight - DAY - w.now() + 2 * HOUR);
+    await w.elapse(midnight - w.now());
+    const spent = async () => (await readDaily(w.store, 'chatgpt', dayKeyOf(w.now()))).count;
+    let history = 0;
+    let atMost = 0;
+    const from = w.asked.length;
+    while (w.now() < midnight + DAY - 10 * MIN) {
+      await w.tick(5 * MIN);
+      // History asks once a wake for as long as the shared rule lets it.
+      await updateDaily(w.store, 'chatgpt', dayKeyOf(w.now()), (budget) => {
+        budget.cap ??= cap;
+        if (budget.count < budget.cap - dailyReserve(budget, budget.cap, w.now())) { budget.count += 1; history += 1; }
+      });
+      if (w.messages.length === 31 && w.now() > midnight + 15 * HOUR) w.messages.push(card(40, 'rtc_new', { ended_at: iso(w.now()) }));
+      atMost = Math.max(atMost, await spent());
+    }
+    const reads = w.asked.slice(from).filter((a) => a.path.endsWith('/messages')).map((a) => a.at);
+    const hours = new Set(reads.map((at) => Math.floor((at - midnight) / HOUR)));
+    expect([...hours].filter((hour) => hour >= 0 && hour < 24)).toHaveLength(24);
+    expect(w.records('rtc_new')).toHaveLength(1);
+    expect(atMost).toBeLessThanOrEqual(cap);
+    expect(history).toBeGreaterThan(60);
   });
 
   it('the platform daily cap stops transcripts too, and the next day continues', async () => {

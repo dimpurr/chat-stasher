@@ -2022,7 +2022,7 @@ async function tickIdleReason(
   }
   const today = await readDaily(store, platform, dayKeyOf(now));
   const cap = Math.min(today.cap ?? maxPerDay, maxPerDay);
-  return today.count >= cap - dailyReserve(today, cap) ? 'daily-cap' : null;
+  return today.count >= cap - dailyReserve(today, cap, now) ? 'daily-cap' : null;
 }
 
 /**
