@@ -119,6 +119,49 @@ describe('keep-tab alarm recovery', () => {
     expect(tabs.creates).toBe(1);
   });
 
+  // L1: A session area that fails must not look like a browser restart and open a tab on every tick.
+  it('keeps the cooldown when the session area cannot be written or read', async () => {
+    for (const broken of [
+      { async load() { return null; }, async save() { throw new Error('quota'); } },
+      { async load() { throw new Error('unavailable'); }, async save() { throw new Error('unavailable'); } },
+    ]) {
+      const store = await setup(); const tabs = tabApi();
+      for (const at of [0, KEEP_TAB_DELAY_MS, KEEP_TAB_DELAY_MS * 2, KEEP_TAB_DELAY_MS * 3]) {
+        await tick(store, at, { tabs, session: broken });
+      }
+      expect(tabs.creates).toBe(1);
+    }
+  });
+
+  // L1: One tab that never answers must not hold up the archive round.
+  it('finishes when a tab never answers, and still finds a live one beside it', async () => {
+    const store = await setup();
+    await store.save('cs_backfill_enabled_v1', true);
+    vi.useFakeTimers();
+    let creates = 0;
+    const stub = (live: boolean) => vi.stubGlobal('browser', {
+      tabs: {
+        async query() { return [{ id: 1 }, { id: 2 }]; },
+        sendMessage(id: number) {
+          return id === 1 || !live ? new Promise(() => undefined)
+            : Promise.resolve({ ok: true, origin: 'https://chatgpt.com' });
+        },
+        async create() { creates += 1; return { id: 9 }; },
+      },
+    });
+    stub(false);
+    const silent = keepTabAlarmStep(store);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await silent;
+    expect((await store.load(KEEP_TAB_KEY) as { missingSince: number | null }).missingSince).not.toBeNull();
+    stub(true);
+    const found = keepTabAlarmStep(store);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await found;
+    expect((await store.load(KEEP_TAB_KEY) as { missingSince: number | null }).missingSince).toBeNull();
+    expect(creates).toBe(0);
+  });
+
   // L1: A missing window does not consume the durable cooldown and is retried next tick.
   it('records no-window and retries on the next tick', async () => {
     const store = await setup(); const tabs = tabApi(); tabs.fail = new Error('no window available');

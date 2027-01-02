@@ -75,6 +75,7 @@ import {
   tickBlockReason,
   type TickResult,
 } from '../lib/backfill/schedule';
+import { keepTabAlarmStep } from '../lib/backfill/keep-tab';
 import { markScopeRetried, recordBackfillHalt, type AccountObservation, type BackfillOptions, type HttpPort, type HttpResponse } from '../lib/backfill/engine';
 import { openLedger, unreadableStateRefusal, type LedgerRefusal } from '../lib/backfill/ledger';
 import {
@@ -2730,7 +2731,7 @@ async function runAlarmTickBody(): Promise<TickResult> {
       hasHttp: false,
       hasTargets: false,
     });
-    await import('../lib/backfill/keep-tab').then((module) => module.keepTabAlarmStep(store));
+    await keepTabAlarmStep(store);
     lastTick = { ran: false, reason: blocked ?? 'no-targets', report: null };
     await recordAlarmTick(store, lastTick, 0, preflightRefusal, null);
     return lastTick;
@@ -2762,7 +2763,7 @@ async function runAlarmTickBody(): Promise<TickResult> {
    *    in `schedule.skipped`.
    */
   const conclude = async (): Promise<TickResult> => {
-    await import('../lib/backfill/keep-tab').then((module) => module.keepTabAlarmStep(store));
+    await keepTabAlarmStep(store);
     lastTick = last;
     await recordAlarmTick(store, last, targets.length, preflightRefusal, tabSweep, schedule, claudeScopeSource);
     return last;

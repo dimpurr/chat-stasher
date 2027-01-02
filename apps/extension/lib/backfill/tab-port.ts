@@ -1217,7 +1217,7 @@ export class BackfillReplyTimeoutError extends Error {}
  *    sentence so that the two budgets this file now holds — the fetch's 90 s and
  *    the ping's 10 s — cannot be confused in a log or in a halt detail.
  */
-async function withReplyTimeout<T>(
+export async function withReplyTimeout<T>(
   pending: Promise<T>,
   tabId: number,
   timeoutMs: number,

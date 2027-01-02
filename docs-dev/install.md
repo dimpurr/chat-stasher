@@ -99,13 +99,13 @@ that platform."** The extension has two legs; please read them separately:
   body value was never evidence of *which* conversation arrived; reading one would
   file a conversation under a name the route never claimed
   (`apps/extension/lib/contract.ts:1610-1689`,
-  `apps/extension/entrypoints/background.ts:295-328`).
+  `apps/extension/entrypoints/background.ts:296-329`).
   🔴 Refusing the **name** is not the same as finding no identity, and the two are
   kept apart on purpose: the account-identity guard still reads what the body
   claims the capture is, so a body carrying one string under both `session_id` and
   `user_id` has that per-conversation string refused as an account id rather than
   promoted onto the axis that deduplicates two machines' archives of one account
-  (`apps/extension/entrypoints/background.ts:330-349`).
+  (`apps/extension/entrypoints/background.ts:331-350`).
   🔴 All of this is still a conclusion drawn from reading the code: the route and
   the envelope were read out of public source rather than measured, and nobody has
   opened a logged-in perplexity.ai page, so **we have not tested this on a real
@@ -135,7 +135,7 @@ page of that platform open there is no channel at all and the leg fetches
 nothing: the popup says archiving is not running for want of a fetch channel,
 and the alarm's last-tick trace names the same thing as `no-http-port`
 (`apps/extension/lib/backfill/schedule.ts:237`;
-`apps/extension/entrypoints/background.ts:1328-1330`). That page does not have to
+`apps/extension/entrypoints/background.ts:1329-1331`). That page does not have to
 be the conversation being archived — any open page of that platform answers —
 and the leg carries on by itself as soon as one is open. One open page per
 platform you want archived is the whole operational requirement; it is the price
@@ -500,7 +500,7 @@ Click the extension's toolbar icon. The popup asks the host one `hello` question
 and renders the answer — **the stage it writes to, the machine id, and the host
 version** — or the reason it could not, with the command that fixes it
 (`apps/extension/lib/ui-strings.ts:113-150`;
-`apps/extension/entrypoints/background.ts:772-788`).
+`apps/extension/entrypoints/background.ts:773-789`).
 
 If it does **not** say connected, the popup prints the named reason (the host's
 own `nack` kind, e.g. `config` or `stage-unavailable`) and then one of two fixes,

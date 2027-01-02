@@ -2,7 +2,7 @@ import type { BackfillStore } from './store';
 import { isBackfillEnabled } from './schedule';
 import { loadHostPause } from '../host-status';
 import { siteStop } from './site-stop';
-import { BACKFILL_PING_MESSAGE, peekLiveTab } from './tab-port';
+import { BACKFILL_PING_MESSAGE, BACKFILL_PING_TIMEOUT_MS, peekLiveTab, withReplyTimeout } from './tab-port';
 
 export const KEEP_TAB_KEY = 'cs_keep_tab_v1';
 export const KEEP_TAB_ENABLED_KEY = 'cs_keep_tab_enabled_v1';
@@ -15,6 +15,8 @@ export interface KeepTabState {
   missingSince?: number | null;
   lastOpenedAt?: number | null;
   lastResult?: { result: KeepTabResult; at: number } | null;
+  /** False when the opened tab's id could not be kept: then an empty session proves no restart. */
+  tabIdKept?: boolean;
 }
 export interface KeepTabTabs {
   create(properties: { url: string; pinned: true; active: false }): Promise<{ id?: number }>;
@@ -65,7 +67,11 @@ export async function keepTabOnAlarmTick(options: {
     if (now - missingSince < KEEP_TAB_DELAY_MS) return;
     if (!tabs) return;
 
-    const openedTabId = await session?.load().catch(() => null) ?? null;
+    let sessionReadable = session !== null;
+    const openedTabId = await session?.load().catch(() => {
+      sessionReadable = false;
+      return null;
+    }) ?? null;
     if (openedTabId !== null && tabs.get) {
       try {
         await tabs.get(openedTabId);
@@ -74,15 +80,19 @@ export async function keepTabOnAlarmTick(options: {
         // A session tab id is only meaningful while that browser run is alive.
       }
     }
-    const sessionWasEmpty = session !== null && openedTabId === null;
-    if (!sessionWasEmpty && typeof state.lastOpenedAt === 'number'
+    // Only a session that was read, is empty, and would have held the last tab's
+    // id proves a new browser run. Anything else waits out the cooldown:
+    // otherwise a session area that fails would open a tab on every tick.
+    const newBrowserRun = sessionReadable && openedTabId === null && state.tabIdKept !== false;
+    if (!newBrowserRun && typeof state.lastOpenedAt === 'number'
       && now - state.lastOpenedAt < KEEP_TAB_COOLDOWN_MS) return;
 
     try {
       const created = await tabs.create({ url: 'https://chatgpt.com/', pinned: true, active: false });
-      if (typeof created.id === 'number') await session?.save(created.id).catch(() => undefined);
+      const tabIdKept = session !== null && typeof created.id === 'number'
+        && await session.save(created.id).then(() => true, () => false);
       await store.save(KEEP_TAB_KEY, {
-        ...state, missingSince, lastOpenedAt: now,
+        ...state, missingSince, lastOpenedAt: now, tabIdKept,
         lastResult: { result: 'opened', at: now },
       } satisfies KeepTabState);
     } catch (error) {
@@ -127,18 +137,23 @@ export async function keepTabAlarmStep(store: BackfillStore | null): Promise<voi
         }
       }
       if (!liveChatGptTab && tabs.query) {
+        // Asked together and each with a deadline: one silent tab must cost this
+        // tick one timeout, never the whole round.
         const rows = await tabs.query({});
-        for (const row of rows) {
-          if (typeof row.id !== 'number') continue;
+        const answers = await Promise.all(rows.map(async ({ id }) => {
+          if (typeof id !== 'number') return false;
           try {
-            const answer = await tabs.sendMessage(row.id, { type: BACKFILL_PING_MESSAGE }) as { ok?: unknown; origin?: unknown };
-            if (answer?.ok === true && (answer.origin === 'https://chatgpt.com'
-              || answer.origin === 'https://chat.openai.com')) {
-              liveChatGptTab = true;
-              break;
-            }
-          } catch { /* this tab did not answer */ }
-        }
+            const answer = await withReplyTimeout(
+              tabs.sendMessage!(id, { type: BACKFILL_PING_MESSAGE }),
+              id, BACKFILL_PING_TIMEOUT_MS, 'the keep-tab ping',
+            ) as { ok?: unknown; origin?: unknown } | undefined;
+            return answer?.ok === true && (answer.origin === 'https://chatgpt.com'
+              || answer.origin === 'https://chat.openai.com');
+          } catch {
+            return false; // this tab did not answer
+          }
+        }));
+        liveChatGptTab = answers.includes(true);
       }
     }
     const area = api?.storage?.session;
