@@ -1073,6 +1073,7 @@ under its own heading below.
 
 #### Added
 
+- **Keep one ChatGPT tab open (opt-in).** When history backfill is on and no ChatGPT tab answers for ten minutes, the alarm can open a pinned tab in the background. It is off by default and does not take focus.
 - **ChatGPT history is spread over the day.** An hour uses at most a twelfth of the daily cap, which itself is unchanged; before, the whole cap could be used in the first hours after midnight UTC. A Dot's new messages and transcripts do not wait for an hour's share.
 - **A second "too many requests" in one day ends that platform's history for the day**, also when requests succeeded in between. A Dot's new messages go on once the stop itself has run out.
 - **The status report says when a Dot's room has not been read for three hours**, and when the site limited this browser today.

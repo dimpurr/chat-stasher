@@ -175,6 +175,8 @@ popup:
   buttonTag: "[按钮] {label}"
   toggle:
     label: 自动回溯历史对话
+  keepTab:
+    label: 保持一个 ChatGPT 标签页开启（没有时在后台打开一个固定标签页）
   clearFailures:
     label: 我知道了，清空这份清单
   startBackfill:

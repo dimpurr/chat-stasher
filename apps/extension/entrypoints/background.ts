@@ -2730,6 +2730,7 @@ async function runAlarmTickBody(): Promise<TickResult> {
       hasHttp: false,
       hasTargets: false,
     });
+    await import('../lib/backfill/keep-tab').then((module) => module.keepTabAlarmStep(store));
     lastTick = { ran: false, reason: blocked ?? 'no-targets', report: null };
     await recordAlarmTick(store, lastTick, 0, preflightRefusal, null);
     return lastTick;
@@ -2761,6 +2762,7 @@ async function runAlarmTickBody(): Promise<TickResult> {
    *    in `schedule.skipped`.
    */
   const conclude = async (): Promise<TickResult> => {
+    await import('../lib/backfill/keep-tab').then((module) => module.keepTabAlarmStep(store));
     lastTick = last;
     await recordAlarmTick(store, last, targets.length, preflightRefusal, tabSweep, schedule, claudeScopeSource);
     return last;

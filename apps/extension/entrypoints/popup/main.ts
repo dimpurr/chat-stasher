@@ -36,6 +36,7 @@ import {
   setBackfillEnabled,
   tickBlockReason,
 } from '../../lib/backfill/schedule';
+import { isKeepTabEnabled, setKeepTabEnabled } from '../../lib/backfill/keep-tab';
 import {
   evictionLogOf,
   loadLastTick,
@@ -499,6 +500,7 @@ function paint(view: PopupView): void {
   // 🔴 C22: which platforms can have their history backfilled and which cannot. Always shown.
   text('coverage', view.coverage);
   text('toggle-label', view.toggle.label);
+  text('keep-tab-toggle-label', t('popup.keepTab.label'));
 
   const toggle = document.getElementById('toggle') as HTMLInputElement | null;
   if (toggle) {
@@ -616,6 +618,8 @@ async function refresh(): Promise<void> {
   const model = await collect();
   lastModel = previous === undefined ? model : { ...model, summary: previous };
   paint(renderPopup(lastModel));
+  const keepTabToggle = document.getElementById('keep-tab-toggle') as HTMLInputElement | null;
+  if (keepTabToggle) keepTabToggle.checked = await isKeepTabEnabled(browserLocalStore());
   paintInstallIdentity(lastModel.install);
   // 🔴 ADR-032 · The coverage card is refreshed with every repaint, because the two things that change
   //    what it says — the switch and the stored progress — are both things the user can change from this
@@ -962,6 +966,16 @@ document.getElementById('toggle')?.addEventListener('change', (ev) => {
     console.warn('[chat-stasher] popup toggle failed', (err as Error).message);
     void refresh();
   });
+});
+
+document.getElementById('keep-tab-toggle')?.addEventListener('change', (ev) => {
+  const on = (ev.target as HTMLInputElement).checked;
+  void setKeepTabEnabled(browserLocalStore(), on)
+    .then(() => refresh())
+    .catch((err) => {
+      console.warn('[chat-stasher] keep-tab toggle failed', (err as Error).message);
+      void refresh();
+    });
 });
 
 document.getElementById('locale')?.addEventListener('change', (ev) => {

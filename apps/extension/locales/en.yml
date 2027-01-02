@@ -225,6 +225,8 @@ popup:
   buttonTag: "[Button] {label}"
   toggle:
     label: Backfill past conversations automatically
+  keepTab:
+    label: Keep one ChatGPT tab open (opens a pinned tab in the background if none is open)
   clearFailures:
     label: Got it — clear this list
   startBackfill:

@@ -349,7 +349,7 @@ coordination channel is unavailable — an older host, or a host that cannot be
 reached — the leg does not run at all, live capture continues, and the popup says
 exactly that, "Update chat-stasher to enable backfill. Live capture remains
 active in this browser." (`apps/extension/entrypoints/background.ts:2117`;
-`apps/extension/locales/en.yml:488-489`). Refusing to backfill is the safe
+`apps/extension/locales/en.yml:490-491`). Refusing to backfill is the safe
 direction, but that sentence is not a statement about your other machines.
 
 **Which platforms backfill actually touches, and what you get back.** This
@@ -535,7 +535,7 @@ leave pending work in place. A different salt is incomparable, never an accusati
 The header is still page-visible, untrusted
 provenance, and distinguishes header values rather than verified people
 (`apps/extension/entrypoints/dw-bridge.content.ts:296-299`, `:649-695`;
-`apps/extension/entrypoints/background.ts:3455-3469`;
+`apps/extension/entrypoints/background.ts:3472-3483`;
 `apps/extension/lib/backfill/tab-port.ts:231-250`;
 `apps/extension/lib/backfill/tab-port.ts:842-845`;
 `apps/extension/lib/backfill/tab-port.ts:902-930`;
@@ -761,7 +761,7 @@ They reach three different places, and the differences matter:
   incomparable across installs by construction. It is metadata only — counts,
   codes, a version string, a build stamp and timestamps — and it carries no
   conversation text, no session id and no scope label
-  (`apps/extension/entrypoints/background.ts:3260-3315`). This is what makes an
+  (`apps/extension/entrypoints/background.ts:3262-3317`). This is what makes an
   install visible *as an install*: a capture puts the same names on a shard, but
   only this record says how much that profile holds and when it last reported,
   which is what another machine reads when it lists your installs.
@@ -822,7 +822,7 @@ with nobody reviewing it. It mints a new install id and then resets the sequence
 in that order, and touches no already-sealed record — captures already archived
 keep the identity they were sealed with
 (`apps/extension/lib/install-identity.ts:71-110`;
-`apps/extension/entrypoints/background.ts:3530-3543`). The card states all four
+`apps/extension/entrypoints/background.ts:3545-3564`). The card states all four
 things a person needs before an irreversible choice: what happened, that nothing
 was lost, that history is not rewritten, and what the button does
 (`apps/extension/locales/en.yml:69-85`).
