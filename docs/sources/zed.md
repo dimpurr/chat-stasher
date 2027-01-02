@@ -6,7 +6,7 @@
 | Id | `zed` |
 | Surface | ide |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-10-03 (macOS): all locally present macOS sessions collected, pushed, and read back with matching SHA-256; user and agent text, thinking, and tool calls render and index; other recorded event types remain in the raw archive and are counted |
+| Last verified end to end | needs re-check (2026-10-03) (macOS): all locally present macOS sessions collected, pushed, and read back with matching SHA-256; user and agent text, thinking, and tool calls render and index; other recorded event types remain in the raw archive and are counted |
 
 | OS | Session path template | Format | Confidence | Status |
 |---|---|---|---|---|

@@ -6,7 +6,7 @@
 | Id | `google-antigravity` |
 | Surface | cli, ide, desktop app |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-10-03 (macOS): macOS local roots: 72 transcript.jsonl files across CLI, IDE, and app collected and indexed. Archive push/readback verified full SHA-256 for every session; archive search and 72-document FTS check passed; archive-only activity rebuild preserved SHA-bound surface observations. Linux and Windows remain unverified. |
+| Last verified end to end | needs re-check (2026-10-03) (macOS): macOS local roots: 72 transcript.jsonl files across CLI, IDE, and app collected and indexed. Archive push/readback verified full SHA-256 for every session; archive search and 72-document FTS check passed; archive-only activity rebuild preserved SHA-bound surface observations. Linux and Windows remain unverified. |
 
 | Source root | OS | Session path template | Format | Confidence | Status |
 |---|---|---|---|---|---|

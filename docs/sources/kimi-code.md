@@ -6,7 +6,7 @@
 | Id | `kimi-code` |
 | Surface | cli |
 | Status | verified end-to-end |
-| Last verified end to end | 2026-10-03 (macOS): Read-only copies of all 8 real sessions were collected, staged, pushed and read back with matching SHA-256; all 8 were indexed and rendered by the normalized reader (tested code git f636b57). |
+| Last verified end to end | needs re-check (2026-10-03) (macOS): Read-only copies of all 8 real sessions were collected, staged, pushed and read back with matching SHA-256; all 8 were indexed and rendered by the normalized reader (tested code git f636b57). |
 
 | OS | Session path template | Format | Confidence | Status |
 |---|---|---|---|---|

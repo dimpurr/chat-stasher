@@ -11,20 +11,20 @@ One page per source chat-stasher can archive: what it is, what we collect from i
 | [Claude Code](claude-code.md) | cli, desktop app (Cowork) | verified end-to-end | needs re-check (2026-09-25) |
 | [OpenAI Codex CLI](codex.md) | cli | verified end-to-end | needs re-check (2026-09-25) |
 | [Gemini CLI](gemini-cli.md) | cli | verified end-to-end | needs re-check (2026-09-25) |
-| [Google Antigravity](google-antigravity.md) | cli, ide, desktop app | verified end-to-end | 2026-10-03 (macOS) |
+| [Google Antigravity](google-antigravity.md) | cli, ide, desktop app | verified end-to-end | needs re-check (2026-10-03) (macOS) |
 | [opencode](opencode.md) | cli | verified end-to-end | needs re-check (2026-09-25) |
 | [Kilo](kilo.md) | cli | supported | not yet verified end to end |
 | [OpenClaw](openclaw.md) | cli | supported | not yet verified end to end |
 | [Hermes Agent](hermes-agent.md) | cli | verified end-to-end | 2026-10-06 (macOS) |
 | [Cursor](cursor.md) | ide | verified end-to-end | needs re-check (2026-09-25) |
 | [Grok Bot (desktop)](grok-bot.md) | desktop app | verified end-to-end | 2026-10-13 (macOS) |
-| [Grok (xAI CLI)](grok.md) | cli | verified end-to-end | 2026-10-03 (macOS) |
+| [Grok (xAI CLI)](grok.md) | cli | verified end-to-end | needs re-check (2026-10-03) (macOS) |
 | [GitHub Copilot CLI](github-copilot-cli.md) | cli | verified end-to-end | 2026-10-06 (macOS) |
 | [aider](aider.md) | cli | supported | not yet verified end to end |
 | [crush](crush.md) | cli | not supported | not yet verified end to end |
-| [Zed](zed.md) | ide | verified end-to-end | 2026-10-03 (macOS) |
+| [Zed](zed.md) | ide | verified end-to-end | needs re-check (2026-10-03) (macOS) |
 | [Continue](continue.md) | ide extension | supported | not yet verified end to end |
-| [Kimi Code](kimi-code.md) | cli | verified end-to-end | 2026-10-03 (macOS) |
+| [Kimi Code](kimi-code.md) | cli | verified end-to-end | needs re-check (2026-10-03) (macOS) |
 | [DeepSeek Harness](deepseek-harness.md) | cli, desktop app, web | verified end-to-end | 2026-10-06 (macOS) |
 | [Codebuff / Freebuff](codebuff.md) | cli | supported | not yet verified end to end |
 | [WorkBuddy](workbuddy.md) | desktop app | supported | not yet verified end to end |

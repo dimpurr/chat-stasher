@@ -103,20 +103,20 @@
 | Local | Claude Code | needs re-check (2026-09-25) | high | on Windows the long-path directory hash is case-sensitive, so sessions can seem to disappear; the drive-letter and backslash sanitization of short paths is still unmeasured |
 | Local | OpenAI Codex CLI | needs re-check (2026-09-25) | normal | - |
 | Local | Gemini CLI | needs re-check (2026-09-25) | normal | the tool's own 30-day cleanup can delete chats in the source before a first archive runs; archive often |
-| Local | Google Antigravity | 2026-10-03 | normal | - |
+| Local | Google Antigravity | needs re-check (2026-10-03) | normal | - |
 | Local | opencode | needs re-check (2026-09-25) | normal | incremental per-record writes ship 2026-10-23; the one-day real-session write-amplification gate is still pending |
 | Local | Kilo | - | normal | - |
 | Agent platform | OpenClaw | - | normal | Cold transcript matching rules are documented in docs-dev/openclaw-scanner.md. |
 | Agent platform | Hermes Agent | 2026-10-06 | normal | - |
 | Local | Cursor | needs re-check (2026-09-25) | normal | - |
 | Agent platform | Grok Bot (desktop) | 2026-10-13 | low | local transcript replicas are partial and can contain sequence gaps; the archive does not claim completeness |
-| Local | Grok (xAI CLI) | 2026-10-03 | low | the session_docs row preserves plain text and title but not speaker roles, turn boundaries, or per-message timestamps; the reader labels the speaker unknown and uses the session update time |
+| Local | Grok (xAI CLI) | needs re-check (2026-10-03) | low | the session_docs row preserves plain text and title but not speaker roles, turn boundaries, or per-message timestamps; the reader labels the speaker unknown and uses the session update time |
 | Local | GitHub Copilot CLI | 2026-10-06 | low | reader exports session-store.db (sessions+turns) per session; the reader has not been exercised against a real store (its schema comes from the v1.0.80 build artifacts, and the 2026-10-06 end-to-end run predates it), so conversation time is not claimed, and the per-session events.jsonl below session-state/ (turn-level cwd, event timestamps) is not read because its on-disk layout is unmeasured |
 | Local | aider | - | low | no reader extractor yet: archived sessions render as raw view only (git 41db2bf) |
 | Local | crush | - | low | not collected: crush.db is a WAL-mode SQLite database and this build has no reader for its schema, so a raw file copy would not be a consistent snapshot (W1064) |
-| Local | Zed | 2026-10-03 | low | image payloads, tool result contents, compaction summaries, per-message timestamps, and unrecognized content remain available in the raw archive and are not rendered |
+| Local | Zed | needs re-check (2026-10-03) | low | image payloads, tool result contents, compaction summaries, per-message timestamps, and unrecognized content remain available in the raw archive and are not rendered |
 | Local | Continue | - | low | no reader extractor yet: archived sessions render as raw view only (git 41db2bf) |
-| Local | Kimi Code | 2026-10-03 | normal | Activity bounds are inferred and partial when unrecognised wire operation types occur. |
+| Local | Kimi Code | needs re-check (2026-10-03) | normal | Activity bounds are inferred and partial when unrecognised wire operation types occur. |
 | Local | DeepSeek Harness | 2026-10-06 | normal | measured on one machine against a developer preview (app 0.2.0-rc.2, session format 4); attachments are not archived yet |
 | Local | Codebuff / Freebuff | - | normal | attachment bytes are not archived and per-message times stay unknown; sessions render through the reader, attachments stay in the raw transcript only |
 | Agent platform | WorkBuddy | - | normal | no official transcript schema exists, only third-party reverse-engineering; every read censuses the top-level event types and a new or vanished type is named as drift, never silently folded away |

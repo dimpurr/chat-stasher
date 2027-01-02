@@ -1,12 +1,8 @@
 | Source | Surface | Verified end to end | Verified on | Known issue | Page |
 |---|---|---|---|---|---|
-| Google Antigravity | Local | 2026-10-03 | macOS | - | [Google Antigravity](../../docs/sources/google-antigravity.md) |
 | Hermes Agent | Agent platform | 2026-10-06 | macOS | - | [Hermes Agent](../../docs/sources/hermes-agent.md) |
 | Grok Bot (desktop) | Agent platform | 2026-10-13 | macOS | local transcript replicas are partial and can contain sequence gaps; the archive does not claim completeness | [Grok Bot (desktop)](../../docs/sources/grok-bot.md) |
-| Grok (xAI CLI) | Local | 2026-10-03 | macOS | the session_docs row preserves plain text and title but not speaker roles, turn boundaries, or per-message timestamps; the reader labels the speaker unknown and uses the session update time | [Grok (xAI CLI)](../../docs/sources/grok.md) |
 | GitHub Copilot CLI | Local | 2026-10-06 | macOS | reader exports session-store.db (sessions+turns) per session; the reader has not been exercised against a real store (its schema comes from the v1.0.80 build artifacts, and the 2026-10-06 end-to-end run predates it), so conversation time is not claimed, and the per-session events.jsonl below session-state/ (turn-level cwd, event timestamps) is not read because its on-disk layout is unmeasured | [GitHub Copilot CLI](../../docs/sources/github-copilot-cli.md) |
-| Zed | Local | 2026-10-03 | macOS | image payloads, tool result contents, compaction summaries, per-message timestamps, and unrecognized content remain available in the raw archive and are not rendered | [Zed](../../docs/sources/zed.md) |
-| Kimi Code | Local | 2026-10-03 | macOS | Activity bounds are inferred and partial when unrecognised wire operation types occur. | [Kimi Code](../../docs/sources/kimi-code.md) |
 | DeepSeek Harness | Local | 2026-10-06 | macOS | measured on one machine against a developer preview (app 0.2.0-rc.2, session format 4); attachments are not archived yet | [DeepSeek Harness](../../docs/sources/deepseek-harness.md) |
 | DeepSeek | Web | 2026-12-24 | extension 0.2.0; OS not recorded | an account switch is not yet guarded: the new account list ids can land in the old run scope (see issue #4) | [DeepSeek](../../docs/sources/web-deepseek.md) |
 | ChatGPT | Web | 2026-12-24 | extension 0.2.0; OS not recorded | a workspace switch is not yet pinned to the run scope: the new workspace list ids can land in the old scope (see issue #4) | [ChatGPT](../../docs/sources/web-chatgpt.md) |
