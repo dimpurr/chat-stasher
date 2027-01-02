@@ -15,69 +15,87 @@
 
 apps/extension/.gitignore:11  6ef40595ec0a  lines=1
   <- docs-dev/install.md:427  :: .output
-apps/extension/entrypoints/background.ts:256-266  dc45c86302d7  lines=11
-  <- docs-dev/privacy.md:482, docs-dev/privacy.md:845  :: delete captured.chatgptAccountIdHeaderPresent;
-apps/extension/entrypoints/background.ts:268-270  9ecced09eafc  lines=3
-  <- docs-dev/threat-model.md:390, docs-dev/threat-model.md:405  :: sessionId,
-apps/extension/entrypoints/background.ts:287-290  a19cfcaebf10  lines=4
-  <- docs-dev/privacy.md:396, docs-dev/threat-model.md:115  :: parsed,
-apps/extension/entrypoints/background.ts:295-328  2c4667f903be  lines=34
+apps/extension/entrypoints/background.ts:256-266  807456837968  lines=11
+  <- docs-dev/privacy.md:482  :: delete captured.chatgptAccountIdHeader;
+apps/extension/entrypoints/background.ts:257-267  dc45c86302d7  lines=11
+  <- docs-dev/privacy.md:845  :: delete captured.chatgptAccountIdHeaderPresent;
+apps/extension/entrypoints/background.ts:268-270  f666e962362b  lines=3
+  <- docs-dev/threat-model.md:390  :: platform: platform?.id ?? 'deepseek',
+apps/extension/entrypoints/background.ts:269-271  9ecced09eafc  lines=3
+  <- docs-dev/threat-model.md:405  :: sessionId,
+apps/extension/entrypoints/background.ts:287-290  f8a4a6188e93  lines=4
+  <- docs-dev/privacy.md:396  :: capturedAt: new Date(captured.capturedAt).toISOString(),
+apps/extension/entrypoints/background.ts:288-291  a19cfcaebf10  lines=4
+  <- docs-dev/threat-model.md:115  :: parsed,
+apps/extension/entrypoints/background.ts:296-329  2c4667f903be  lines=34
   <- docs-dev/install.md:102  :: /**
-apps/extension/entrypoints/background.ts:330-349  0d6a6286b98c  lines=20
+apps/extension/entrypoints/background.ts:331-350  0d6a6286b98c  lines=20
   <- docs-dev/install.md:108  :: /**
-apps/extension/entrypoints/background.ts:402-404  3f10067ba479  lines=3
+apps/extension/entrypoints/background.ts:403-405  3f10067ba479  lines=3
   <- docs-dev/privacy.md:844  :: */
-apps/extension/entrypoints/background.ts:423  923515eede74  lines=1
+apps/extension/entrypoints/background.ts:424  923515eede74  lines=1
   <- docs-dev/privacy.md:844  :: //    (R69 §2). See `LiveCaptureRecord.count`.
-apps/extension/entrypoints/background.ts:434-451  1c15ab706ecb  lines=18
-  <- docs-dev/privacy.md:254, docs-dev/threat-model.md:34  :: // 🔴 ADR-025 §10 · **write-ahead**: get it into the outbox …
-apps/extension/entrypoints/background.ts:499  db15faf10a04  lines=1
+apps/extension/entrypoints/background.ts:434-451  890578b2df2d  lines=18
+  <- docs-dev/privacy.md:254  :: }
+apps/extension/entrypoints/background.ts:435-452  1c15ab706ecb  lines=18
+  <- docs-dev/threat-model.md:34  :: // 🔴 ADR-025 §10 · **write-ahead**: get it into the outbox …
+apps/extension/entrypoints/background.ts:500  db15faf10a04  lines=1
   <- docs-dev/privacy.md:844  :: //    as the time.
-apps/extension/entrypoints/background.ts:772-788  0f75a7829815  lines=17
+apps/extension/entrypoints/background.ts:773-789  0f75a7829815  lines=17
   <- docs-dev/install.md:503  :: * the only way it is still visible the next time the popup …
-apps/extension/entrypoints/background.ts:805-817  80bf34f05ed9  lines=13
+apps/extension/entrypoints/background.ts:806-818  80bf34f05ed9  lines=13
   <- docs-dev/privacy.md:980  :: if (s === null || s.pending === 0) return;
-apps/extension/entrypoints/background.ts:964-973  e84af6908271  lines=10
+apps/extension/entrypoints/background.ts:965-974  e84af6908271  lines=10
   <- docs-dev/privacy.md:832  :: const COORDINATION_UNAVAILABLE_KEY = 'cs_ext_coordination_u…
-apps/extension/entrypoints/background.ts:1328-1330  46f6e0774d37  lines=3
+apps/extension/entrypoints/background.ts:1329-1331  46f6e0774d37  lines=3
   <- docs-dev/install.md:138  :: * actually true on my side", with no inference.
-apps/extension/entrypoints/background.ts:1407-1437  0c2f86303f73  lines=31
-  <- docs-dev/privacy.md:828, docs-dev/privacy.md:1015  :: /**
-apps/extension/entrypoints/background.ts:1488-1544  2ad812f6a098  lines=57
+apps/extension/entrypoints/background.ts:1407-1437  affa7bf8583d  lines=31
+  <- docs-dev/privacy.md:828  :: export const UNRESOLVED_SCOPE = 'default';
+apps/extension/entrypoints/background.ts:1408-1438  0c2f86303f73  lines=31
+  <- docs-dev/privacy.md:1015  :: /**
+apps/extension/entrypoints/background.ts:1489-1545  2ad812f6a098  lines=57
   <- docs-dev/threat-model.md:574  :: */
-apps/extension/entrypoints/background.ts:1616-1632  f4ee93c9ca58  lines=17
+apps/extension/entrypoints/background.ts:1617-1633  f4ee93c9ca58  lines=17
   <- docs-dev/threat-model.md:574  :: }
-apps/extension/entrypoints/background.ts:1771-1775  dbb093d737cf  lines=5
+apps/extension/entrypoints/background.ts:1772-1776  dbb093d737cf  lines=5
   <- docs-dev/privacy.md:980  :: * 🔴 W44 · **A capability-class record is asked a third ques…
-apps/extension/entrypoints/background.ts:1793-1853  c1a6f7896115  lines=61
-  <- docs-dev/privacy.md:891, docs-dev/privacy.md:987, docs-dev/threat-model.md:1064  :: */
-apps/extension/entrypoints/background.ts:2117  853e1bc7bf8b  lines=1
-  <- docs-dev/privacy.md:1153, docs-dev/threat-model.md:351  :: const lease = await acquireBackfillLease(platform);
-apps/extension/entrypoints/background.ts:2138-2186  b92db8f7f6f2  lines=49
+apps/extension/entrypoints/background.ts:1793-1853  2f42d70f302d  lines=61
+  <- docs-dev/privacy.md:891, docs-dev/privacy.md:987  :: *    clock cannot be tested at its boundary.
+apps/extension/entrypoints/background.ts:1794-1854  c1a6f7896115  lines=61
+  <- docs-dev/threat-model.md:1064  :: */
+apps/extension/entrypoints/background.ts:2117  406a1b3b45e0  lines=1
+  <- docs-dev/privacy.md:1153  :: if (resolver) {
+apps/extension/entrypoints/background.ts:2118  853e1bc7bf8b  lines=1
+  <- docs-dev/threat-model.md:351  :: const lease = await acquireBackfillLease(platform);
+apps/extension/entrypoints/background.ts:2139-2187  b92db8f7f6f2  lines=49
   <- docs-dev/privacy.md:879  :: }
-apps/extension/entrypoints/background.ts:2145-2154  81c8835aa616  lines=10
+apps/extension/entrypoints/background.ts:2146-2155  81c8835aa616  lines=10
   <- docs-dev/privacy.md:980  :: /** Wait for the fire-and-forget tick to finish. The backfi…
-apps/extension/entrypoints/background.ts:2208-2220  b33c134498db  lines=13
-  <- docs-dev/privacy.md:907, docs-dev/privacy.md:1246, docs-dev/threat-model.md:361  :: * of the user's current conversation.
-apps/extension/entrypoints/background.ts:2445-2559  52adcf5e9546  lines=115
-  <- docs-dev/install.md:1282, docs-dev/privacy.md:1003, docs-dev/privacy.md:1019  :: /** What an organization answer says about the site; null =…
-apps/extension/entrypoints/background.ts:2562-2650  967a3f0c2c5b  lines=89
+apps/extension/entrypoints/background.ts:2208-2220  7e40b9bf8c3a  lines=13
+  <- docs-dev/privacy.md:907, docs-dev/privacy.md:1246  :: * throughout: any exception only reaches the log and never …
+apps/extension/entrypoints/background.ts:2209-2221  b33c134498db  lines=13
+  <- docs-dev/threat-model.md:361  :: * of the user's current conversation.
+apps/extension/entrypoints/background.ts:2445-2559  859dabbb2037  lines=115
+  <- docs-dev/install.md:1282, docs-dev/privacy.md:1003  :: }
+apps/extension/entrypoints/background.ts:2446-2560  52adcf5e9546  lines=115
+  <- docs-dev/privacy.md:1019  :: /** What an organization answer says about the site; null =…
+apps/extension/entrypoints/background.ts:2563-2651  967a3f0c2c5b  lines=89
   <- docs-dev/privacy.md:188  :: /**
-apps/extension/entrypoints/background.ts:2562-2594  466a6efd4da8  lines=33
+apps/extension/entrypoints/background.ts:2563-2595  466a6efd4da8  lines=33
   <- docs-dev/privacy.md:840  :: /**
-apps/extension/entrypoints/background.ts:3159-3229  9e45b4752f20  lines=71
+apps/extension/entrypoints/background.ts:3160-3230  9e45b4752f20  lines=71
   <- docs-dev/privacy.md:841  :: let pendingOutboxAlarmDrain: Promise<unknown> | null = null;
-apps/extension/entrypoints/background.ts:3189-3265  e373adb8fb62  lines=77
+apps/extension/entrypoints/background.ts:3190-3266  e373adb8fb62  lines=77
   <- docs-dev/privacy.md:841  :: */
-apps/extension/entrypoints/background.ts:3262-3317  472354c65072  lines=56
+apps/extension/entrypoints/background.ts:3263-3318  472354c65072  lines=56
   <- docs-dev/privacy.md:546, docs-dev/threat-model.md:764  :: });
-apps/extension/entrypoints/background.ts:3472-3483  49d27eadc22f  lines=12
+apps/extension/entrypoints/background.ts:3473-3484  49d27eadc22f  lines=12
   <- docs-dev/privacy.md:941, docs-dev/threat-model.md:538  :: if (message?.type === CHATGPT_WORKSPACE_OBSERVED_MESSAGE) {
-apps/extension/entrypoints/background.ts:3545-3564  08f3e87876f4  lines=20
+apps/extension/entrypoints/background.ts:3546-3565  08f3e87876f4  lines=20
   <- docs-dev/privacy.md:530, docs-dev/threat-model.md:825  :: * 🔴 EXT-13 · The repair, and the only caller of `rekeyInsta…
-apps/extension/entrypoints/background.ts:3615-3689  0b4e2ef69e46  lines=75
+apps/extension/entrypoints/background.ts:3616-3690  0b4e2ef69e46  lines=75
   <- docs-dev/privacy.md:842  :: * The two are idempotent — a second sync with the switch on…
-apps/extension/entrypoints/background.ts:3633-3702  e66f01483db9  lines=70
+apps/extension/entrypoints/background.ts:3634-3703  e66f01483db9  lines=70
   <- docs-dev/privacy.md:842  :: }
 apps/extension/entrypoints/dw-bridge.content.ts:160-177  99a14f374034  lines=18
   <- docs-dev/privacy.md:839  :: const siteHeld = async (): Promise<boolean> => {
@@ -305,17 +323,17 @@ apps/extension/lib/backfill/enumerate.ts:4999-5030  3de94e683edf  lines=32
   <- docs-dev/install.md:122, docs-dev/install.md:1285, docs-dev/privacy.md:1108  :: export function unsupportedBackfillFor(platform: string): U…
 apps/extension/lib/backfill/enumerate.ts:5051-5075  043d98acfa1d  lines=25
   <- docs-dev/privacy.md:1247, docs-dev/threat-model.md:362, docs-dev/threat-model.md:1030  :: export const BACKFILL_SUPPORTED_PLATFORMS: readonly string[…
-apps/extension/lib/backfill/keep-tab.ts:7-19  828fa37b3d73  lines=13
+apps/extension/lib/backfill/keep-tab.ts:7-20  53e05a8b03b0  lines=14
   <- docs-dev/privacy.md:826  :: export const KEEP_TAB_KEY = 'cs_keep_tab_v1';
 apps/extension/lib/backfill/keep-tab.ts:8  4c2b6a62166f  lines=1
   <- docs-dev/privacy.md:825  :: export const KEEP_TAB_ENABLED_KEY = 'cs_keep_tab_enabled_v1…
-apps/extension/lib/backfill/keep-tab.ts:28-35  4561b058e025  lines=8
+apps/extension/lib/backfill/keep-tab.ts:30-38  bf4dabc4a7db  lines=9
   <- docs-dev/privacy.md:825  :: export async function isKeepTabEnabled(store: BackfillStore…
-apps/extension/lib/backfill/keep-tab.ts:53-95  e685a2eee7a7  lines=43
-  <- docs-dev/privacy.md:826  :: if (options.liveChatGptTab) {
-apps/extension/lib/backfill/keep-tab.ts:97-160  dc956d934951  lines=64
+apps/extension/lib/backfill/keep-tab.ts:53-104  3fee227f96a6  lines=52
+  <- docs-dev/privacy.md:826  :: const raw = await store.load(KEEP_TAB_KEY);
+apps/extension/lib/backfill/keep-tab.ts:107-175  7be29108bec8  lines=69
   <- docs-dev/privacy.md:826  :: export async function keepTabAlarmStep(store: BackfillStore…
-apps/extension/lib/backfill/keep-tab.ts:144-152  054ac6fb66d1  lines=9
+apps/extension/lib/backfill/keep-tab.ts:159-167  054ac6fb66d1  lines=9
   <- docs-dev/privacy.md:848  :: const area = api?.storage?.session;
 apps/extension/lib/backfill/ledger.ts:768-779  649650412b1d  lines=12
   <- docs-dev/privacy.md:829  :: /**
